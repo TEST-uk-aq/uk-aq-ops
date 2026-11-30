@@ -20,6 +20,14 @@ const kind = "uk_aq_observation_history_publication_state";
 const shaPattern = /^[a-f0-9]{64}$/;
 const epochPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const scopePath = /^day_utc=(\d{4}-\d{2}-\d{2})(?:\/connector_id=([1-9]\d*)(?:\/pollutant_code=([a-z0-9_]+))?)?(?:\/(.*))?$/;
+const retainedProofs = new WeakMap();
+
+export function readV3RetainedPublicationProof(proof) {
+  const trusted = retainedProofs.get(proof);
+  if (!trusted) throw fail("Retained references require authenticated publication-state authority");
+  return trusted;
+}
+
 export function publicationTrackingEnabled(env = process.env) {
   const value = String(env.UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED ?? "").trim();
   if (!["", "false", "true"].includes(value)) throw new Error("Invalid v3 publication tracking configuration");
@@ -235,7 +243,7 @@ export function createV3PublicationState({
   getObject = r2GetObject, putConditional = r2PutObjectConditional,
 }) {
   if (typeof assertOwned !== "function") throw fail("Publication state requires the original global lock session");
-  let record, origins, declaration;
+  let record, origins, declaration, acceptedRevision;
   let started = false;
   let uncertain = false;
   let inFlight = 0;
@@ -350,6 +358,7 @@ export function createV3PublicationState({
     assertParentDelta,
     get started() { return started; },
     get dirtyScopeCount() { return declaration?.scopes?.length ?? 0; },
+    get incremental() { return record?.value.verification_mode === "incremental"; },
     get predecessor() { return origins; },
     get revision() { return record?.value.revision ?? null; },
     attempted(scopeValue) { return attemptedScopes.some(item => contains(scopeValue, item)); },
@@ -366,6 +375,7 @@ export function createV3PublicationState({
       if (record?.value.state !== "clean") throw fail("V3 publication authority needs locked recovery or baseline acceptance");
       origins = await pin();
       if (!samePair(record.value.accepted, origins, true)) throw fail("Accepted v3 predecessor differs from origin");
+      acceptedRevision = record.value.revision;
       declaration = coverage(declared);
       record = await transition(record, next({ state: "dirty", pending: {
         operation: operation(operationIdentity), coverage: declaration, prepared: null,
@@ -429,6 +439,40 @@ export function createV3PublicationState({
       } finally {
         inFlight--;
       }
+    },
+    retainedPredecessor(existingLatest) {
+      requireActive();
+      if (!this.incremental) return null;
+      if (!isDeepStrictEqual(exactIdentity(existingLatest, latestKey),
+        exactIdentity(origins.registry.artifact, latestKey))) throw fail("Latest predecessor changed before retained evidence admission");
+      return origins.registry;
+    },
+    retainReferences(existingLatest, references) {
+      const registry = this.retainedPredecessor(existingLatest);
+      if (!registry) throw fail("Retained evidence requires incremental authority");
+      const validate = () => {
+        const accepted = new Map(registry.roots.map(root => [root.key, root]));
+        return references.map(({ key, byte_size, sha256 }) => {
+          const current = accepted.get(key);
+          if (!current || current.byte_size !== byte_size || current.sha256 !== sha256 || this.affected(current)) {
+            throw fail(`Retained scoped root is changed or affected: ${key}`);
+          }
+          return Object.freeze({ key, byte_size, sha256 });
+        });
+      };
+      const proof = Object.freeze({});
+      retainedProofs.set(proof, Object.freeze({
+        basis: Object.freeze({ epoch_id: record.value.epoch_id, accepted_revision: acceptedRevision }),
+        references: Object.freeze(validate()),
+        assertCurrent: async planSha => {
+          if (!this.retainedPredecessor(existingLatest) || record.value.pending.prepared?.plan_sha256 !== planSha || uncertain) {
+            throw fail("Retained evidence lacks the prepared original operation");
+          }
+          validate();
+          await assertOwned();
+        },
+      }));
+      return proof;
     },
     async prepare({ canonical_root, latest_global, plan_sha256, authorizedChanges = null }) {
       requireActive();
@@ -501,9 +545,18 @@ export function createV3PublicationState({
         verification_mode: "strict", state: "clean", accepted: pair(live, true),
         baseline_proof_sha256: proofDigest, pending: null });
     },
-    async setVerification(prior, mode) {
-      if (!prior?.value || mode !== "strict") throw fail("Strict verification requires known authority");
-      return await transition(prior, { ...prior.value, revision: prior.value.revision + 1, verification_mode: mode });
+    async setVerification(prior, mode, activationEvidence) {
+      if (!prior?.value || (mode === "incremental" && prior.value.state !== "clean")) {
+        throw fail("Incremental verification requires clean authority");
+      }
+      if (mode === "incremental") {
+        if (!activationEvidence?.trim()) throw fail("Incremental verification requires operator approval");
+        const live = await pin();
+        if (!samePair(live, prior.value.accepted, true)) throw fail("Accepted predecessor differs from origin");
+      }
+      const { activation_evidence_sha256: _previousActivation, ...previous } = prior.value;
+      return await transition(prior, { ...previous, revision: previous.revision + 1, verification_mode: mode,
+        ...(mode === "incremental" ? { activation_evidence_sha256: sha256Hex(activationEvidence) } : {}) });
     },
     async assertAcceptedAuthority() {
       const current = await inspect();

@@ -4,7 +4,13 @@ import test from "node:test";
 
 import {
   buildObservationHistoryExactLeafIndexV3Latest as buildObservationHistoryIndexV3Latest,
+  validateObservationHistoryExactLeafIndexV3LatestRegistry,
 } from "../workers/shared/uk_aq_observation_history_exact_leaf_index_v3.mjs";
+import { buildObservationHistoryIndexV3PublicationPlan } from "../workers/shared/uk_aq_observation_history_index_v3.mjs";
+import { getObservationHistoryGeneration } from "../workers/shared/uk_aq_observation_history_generation.mjs";
+import { createV3PublicationState, v3PublicationOperation } from "../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
+import { buildR2HistoryV2ObservationsRootManifest, serializeR2HistoryV2ObservationsAggregateManifest }
+  from "../workers/shared/uk_aq_r2_observations_manifest_hierarchy.mjs";
 import {
   buildObservationHistoryV3SteadyStatePartition,
   createPruneDailyObservationHistoryV3RunLocalEvidenceCache,
@@ -1815,6 +1821,60 @@ test("unchanged strict latest references do not invoke Prune recovery", async ()
   });
   assert.equal(result.ok, true);
   assert.equal(recoveryCalls, 0);
+});
+
+test("incremental Prune verifies the replacement and removal and carries the accepted historical descriptor", async () => {
+  const fixture = buildFixture();
+  const generation = getObservationHistoryGeneration("v3");
+  const basePrefix = generation.observations_prefix;
+  const root = buildR2HistoryV2ObservationsRootManifest({ basePrefix,
+    yearManifests: [{ year: 2026, content_hash: "a".repeat(64) }] });
+  fixture.objects.set(generation.observations_root_key, serializeR2HistoryV2ObservationsAggregateManifest(root, { basePrefix }));
+  const origin = async ({ key }) => {
+    const body = fixture.objects.get(key);
+    return body ? { key, body, etag: `"${sha256(body)}"` } : { key, exists: false };
+  };
+  const state = createV3PublicationState({ r2: {}, assertOwned: async () => {}, getObject: origin,
+    putConditional: async ({ key, body, if_match, if_none_match }) => {
+      const existing = await origin({ key });
+      if (if_none_match) assert.equal(existing.exists, false);
+      else assert.equal(if_match, existing.etag);
+      fixture.objects.set(key, Buffer.from(body));
+      return await origin({ key });
+    },
+  });
+  const before = await state.pin();
+  const baseline = await state.acceptBaseline(null, before, "a".repeat(64));
+  await state.setVerification(baseline, "incremental", "explicit TEST approval fixture");
+  await state.begin(v3PublicationOperation({ owner: "prune_daily", runId: "incremental-fixture", writerGitSha: TARGET_GIT_SHA }),
+    { kind: "scopes", scopes: [{ day_utc: "2026-08-18", connector_id: 1 }] });
+  const connectorPublication = finalizationEvidence({ dayUtc: "2026-08-18", connectorId: 1, pollutantCode: "pm25",
+    timeseriesId: 101, objects: fixture.objects });
+  const diagnostics = [];
+  let after;
+  const result = await runPruneDailyObservationHistoryV3RunFinalization({
+    ...fixture.options, publicationState: state, connectorPublications: [connectorPublication],
+    finalizeCanonicalDayManifests: finalizeCanonicalDayV3,
+    diagnosticLog: (event, fields) => diagnostics.push({ event, fields }),
+    beforeLatestPublication: async (artifact, { allowedChanges, planSha }) => {
+      after = artifact;
+      assert.throws(() => buildObservationHistoryIndexV3PublicationPlan({ objects: [artifact],
+        acceptedRetained: { references: before.registry.roots, assertCurrent: async () => {} } }), /authenticated publication-state/);
+      await state.prepare({ canonical_root: before.canonical_root, latest_global: artifact,
+        authorizedChanges: allowedChanges, plan_sha256: planSha });
+    },
+    putIfChanged: artifact => state.publishLatest(artifact),
+  });
+  await state.finish();
+  assert.equal(result.ok, true);
+  const liveRoots = validateObservationHistoryExactLeafIndexV3LatestRegistry({ artifact: after }).roots;
+  const findRetained = roots => roots.find(root => root.key === fixture.unrelatedScopedKey);
+  assert.deepEqual(findRetained(liveRoots), findRetained(before.registry.roots));
+  assert.equal(fixture.getCalls.some(({ key }) => key === fixture.unrelatedScopedKey), false);
+  assert.equal(fixture.getCalls.filter(({ key }) => key === fixture.removedScopedKey).length, 1);
+  const { fields } = diagnostics.find(({ event }) => event === "latest_global_exact_v3_finalization_complete");
+  assert.equal(fields.accepted_historical_evidence_count, 1);
+  assert.equal(fields.latest_global_dependency_r2_get_count, 2);
 });
 
 test("a missing Prune latest dependency is not treated as recoverable", async () => {

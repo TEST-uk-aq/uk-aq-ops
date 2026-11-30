@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 
 import { getObservationHistoryGeneration, resolveObservationHistoryGeneration } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
 import {
-  assertScopedRootDescriptor, createV3PublicationState, v3PublicationOperation,
+  assertScopedRootDescriptor, createV3PublicationState, publicationTrackingEnabled, v3PublicationOperation,
 } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { updateObservationHistoryExactLeafIndexV3Latest, scopedRootDescriptor } from "../../workers/shared/uk_aq_observation_history_exact_leaf_index_v3.mjs";
 import { verifyObservationHistoryV3UnlistedScope } from "../../workers/shared/uk_aq_observation_history_operational_writer_v3.mjs";
@@ -188,16 +188,16 @@ async function verifyBaseline({ state, getObject, prior, settlement, scoped }) {
 export async function main({ argv = process.argv.slice(2), env = process.env } = {}) {
   const { positionals, values } = parseArgs({ args: argv, allowPositionals: true, options: {
     "approved-sha256": { type: "string" }, "settlement-evidence": { type: "string" },
-    reason: { type: "string" },
+    "activation-evidence": { type: "string" }, reason: { type: "string" },
     scope: { type: "string", multiple: true }, help: { type: "boolean" },
   } });
   const [command] = positionals;
   if (values.help) {
-    console.log("Usage: status|plan-baseline|accept-baseline|plan-recovery|accept-recovery|invalidate|strict [--approved-sha256 SHA] [--settlement-evidence REF] [--reason TEXT] [--scope YYYY-MM-DD[/CONNECTOR[/POLLUTANT]]]");
+    console.log("Usage: status|plan-baseline|accept-baseline|plan-recovery|accept-recovery|invalidate|strict|incremental [--approved-sha256 SHA] [--settlement-evidence REF] [--activation-evidence REF] [--reason TEXT] [--scope YYYY-MM-DD[/CONNECTOR[/POLLUTANT]]]");
     return;
   }
   if (positionals.length !== 1 || !["status", "plan-baseline", "accept-baseline", "plan-recovery",
-    "accept-recovery", "invalidate", "strict"].includes(command)) throw new Error("Use --help for supported operations");
+    "accept-recovery", "invalidate", "strict", "incremental"].includes(command)) throw new Error("Use --help for supported operations");
   if (resolveObservationHistoryGeneration(env).version !== "v3") throw new Error("Publication management requires selected v3 history");
   const { r2 } = resolveR2HistoryIndexConfig(env);
   if (!hasRequiredR2Config(r2)) throw new Error("Publication management requires selected R2 credentials");
@@ -253,7 +253,10 @@ export async function main({ argv = process.argv.slice(2), env = process.env } =
       if (!sha.test(approved ?? "") || approved !== prior?.identity.sha256) {
         throw new Error("Verification mode change requires the approved current control SHA-256");
       }
-      return await state.setVerification(prior, "strict");
+      if (command === "incremental" && !publicationTrackingEnabled(env)) {
+        throw new Error("Enable strict tracking across the writer fleet before incremental approval");
+      }
+      return await state.setVerification(prior, command, values["activation-evidence"]);
     }), { applicationName: owner });
   console.log(JSON.stringify(result, null, 2));
 }

@@ -1910,6 +1910,7 @@ export async function runObservationHistoryV3RunFinalization({
     latest_global_dependency_count: 0,
     latest_global_dependency_r2_get_count: 0,
     accepted_same_run_evidence_reuse_count: 0,
+    accepted_historical_evidence_count: 0,
     dirty_scope_count: publicationState?.dirtyScopeCount ?? 0,
     recovered_scoped_reference_count: 0,
     evidence_invalidation_count: runEvidenceCache?.takeInvalidationCount?.() || 0,
@@ -2239,6 +2240,9 @@ export async function runObservationHistoryV3RunFinalization({
               },
             );
           };
+          const retained = normalizedSource === OBSERVATION_HISTORY_V3_STEADY_STATE_SOURCES.pruneDaily
+            ? publicationState?.retainedPredecessor(existingLatest) : null;
+          const retainedKeys = new Set(retained?.roots.filter(root => !publicationState.affected(root)).map(root => root.key) ?? []);
           const allowedChanges = new Set(changedScopedEvidenceByKey.keys());
           const removedReferences = [];
           const removedIdentities = new Set(removedScopes.map(scopeIdentity));
@@ -2254,11 +2258,16 @@ export async function runObservationHistoryV3RunFinalization({
             absorbVerificationMetrics(removedVerification.metrics);
             if (removedVerification.has_failure) throw removedVerification.failure;
           }
+          const retainedReferences = latestReferences.filter(reference =>
+            retainedKeys.has(reference.key) && !allowedChanges.has(reference.key));
+          const retainedReferenceKeys = new Set(retainedReferences.map(reference => reference.key));
+          finalizationMetrics.accepted_historical_evidence_count = retainedReferences.length;
           const initialVerification = await verifyExternalReferencesBounded({
-            references: latestReferences,
+            references: latestReferences.filter(reference => !retainedReferenceKeys.has(reference.key)),
             getObject,
             evidenceCache: runEvidenceCache,
-            freshKeys: new Set(changedScopedEvidenceByKey.keys()),
+            freshKeys: new Set(retained ? latestReferences.filter(reference => !retainedReferenceKeys.has(reference.key))
+              .map(reference => reference.key) : changedScopedEvidenceByKey.keys()),
             onFailureBatch: async (batchFailures) => {
               for (const failure of batchFailures) {
                 await recoverLatestScopedReferenceFailure(failure);
@@ -2288,14 +2297,15 @@ export async function runObservationHistoryV3RunFinalization({
               latestKey,
             });
             latestExternalByKey.clear();
+            const affectedReferences = updatedLatest.dependencies.filter(reference => !retainedReferenceKeys.has(reference.key));
             const strictReverification = await verifyExternalReferencesBounded({
               references: [...new Map(
-                updatedLatest.dependencies.map((reference) => [reference.key, reference]),
+                affectedReferences.map((reference) => [reference.key, reference]),
               ).values()],
               getObject,
               evidenceCache: null,
               reuseEvidence: false,
-              freshKeys: new Set(updatedLatest.dependencies.map((reference) => reference.key)),
+              freshKeys: new Set(affectedReferences.map((reference) => reference.key)),
             });
             absorbVerificationMetrics(strictReverification.metrics);
             if (strictReverification.has_failure) {
@@ -2323,6 +2333,9 @@ export async function runObservationHistoryV3RunFinalization({
           const latestPlan = buildObservationHistoryIndexV3PublicationPlan({
             objects: [updatedLatest],
             externalReferences: [...latestExternalByKey.values()],
+            ...(retainedReferences.length ? {
+              acceptedRetained: publicationState.retainReferences(existingLatest, retainedReferences),
+            } : {}),
           });
           await beforeLatestPublication?.(updatedLatest, { allowedChanges, planSha: latestPlan.schedule_sha256 });
           const latestPublication = await finalizeV3Publication({

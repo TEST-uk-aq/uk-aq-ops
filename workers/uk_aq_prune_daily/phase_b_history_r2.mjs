@@ -497,6 +497,8 @@ export async function runBudgetedPhaseBStageForTest(args) {
 
 function stopPhaseBForBudget(summary, runtime, { operation, candidate = null } = {}) {
   summary.status = "stopped_budget";
+  summary.outcome = "stopped_budget";
+  summary.deletion_disposition = "blocked";
   summary.stopped_for_budget = true;
   summary.budget_stop = {
     operation: operation || "unknown",
@@ -4306,6 +4308,9 @@ async function finalizeSelectedObservationRun({ client, runtime, publishedCandid
   const diagnosticLog = (event, fields = {}) => {
     // The established writer calculates and validates these parent bodies
     // against a local overlay until the complete batch has been admitted.
+    if (["run_finalization_complete", "run_finalization_failed"].includes(event)) {
+      runtime.v3_finalization_metrics = { ...finalizationFields, ...fields };
+    }
     const reportedEvent = /^canonical_(day|aggregate)_finalization_/.test(event)
       ? event.replace("_finalization_", "_preparation_") : event;
     const severity = event.endsWith("_failed") ? "ERROR" : "INFO";
@@ -5276,7 +5281,16 @@ async function finalizeAndRecordPublishedPhaseBBatch({
     } else {
       summary.aggregate_day_failures.push({
         affected_days_utc: uniqueSorted(batch.map(({ candidate }) => candidate.day_utc)),
+        affected_candidate_count: batch.length,
         error: message,
+        error_code: error.code ?? null,
+        r2_status: error.status ?? error.cause?.status ?? null,
+        failing_key: error.attempted_key ?? error.key ?? (/\bkey=([^:\s]+)/.exec(message)?.[1] ?? null),
+        last_verified_key: error.last_verified_key ?? null,
+        scoped_publication_started: batch.length > 0,
+        parent_publication_started: Boolean(error.attempted_key),
+        publication_state_revision: runtime.publication_state?.revision ?? null,
+        deletion_disposition: "blocked",
       });
     }
     logStructured(
@@ -7484,6 +7498,7 @@ export async function runPhaseBBackup({
   if (!runtime.enabled) {
     return {
       enabled: false,
+      outcome: "skipped",
       run_id: runId,
       reason: "phase_b_disabled",
       timing: { clock: workerBudget ? "linux_proc_uptime" : "no_supervised_worker_deadline" },
@@ -7525,6 +7540,7 @@ export async function runPhaseBBackup({
   const summary = {
     enabled: true,
     status: "completed",
+    outcome: "succeeded",
     stopped_for_budget: false,
     timing,
     run_id: runId,
@@ -7738,6 +7754,14 @@ export async function runPhaseBBackup({
       if (batch.length === 0) {
         if (runtime.publication_state) {
           if (runtime.publication_state.started || runtime.publication_blocked) {
+            summary.publication_started = runtime.publication_state.started;
+            (summary.v3_finalization_batches ??= []).push({
+              affected_days_utc: [runtime.publication_scopes[0].day_utc],
+              dirty_scope_count: runtime.publication_state.dirtyScopeCount,
+              publication_started: runtime.publication_state.started,
+              failure_outcome: summary.stopped_for_budget ? "budget_stop" : "failed_closed",
+              deletion_disposition: "blocked",
+            });
             return { attempted: false, can_continue: false };
           }
           await runtime.publication_state.closeWithoutMutation();
@@ -7753,6 +7777,7 @@ export async function runPhaseBBackup({
         ),
         connector_publication_count: batch.length,
       });
+      runtime.v3_finalization_metrics = null;
       const outcome = await finalizeAndRecordPublishedPhaseBBatch({
         client: controlClient,
         runtime,
@@ -7763,6 +7788,11 @@ export async function runPhaseBBackup({
         logStructured,
         batchTrigger: trigger,
       });
+      summary.publication_started = true;
+      if (runtime.v3_finalization_metrics) {
+        (summary.v3_finalization_batches ??= []).push({ ...runtime.v3_finalization_metrics,
+          publication_started: runtime.publication_state?.started ?? true });
+      }
       publishedCandidates.splice(0, batch.length);
       if (outcome.can_continue === true) runtime.publication_state = null;
       if (runtime.prune_exact_only_writer && outcome.can_continue === true) {
@@ -8068,12 +8098,18 @@ export async function runPhaseBBackup({
         postgres_connection_timeout_ms: controlPgTimeouts.connection_timeout_ms,
       });
     } else {
+      summary.outcome = "failed";
+      summary.deletion_disposition = "blocked";
+      summary.publication_started ||= runtime.publication_state?.started === true;
+      error.prune_summary ??= { phase_b_history: summary, deletion_attempted: false };
       throw error;
     }
   }
   runtime.v3_run_local_evidence_cache?.clear?.();
 
   if (dryRun) {
+    if (blockedScopes.size && !summary.stopped_for_budget) summary.outcome = "attention_required";
+    summary.deletion_disposition = "dry_run";
     logStructured("INFO", "phase_b_history_run_summary", summary);
     return summary;
   }
@@ -8089,6 +8125,10 @@ export async function runPhaseBBackup({
   summary.blocked_days = dayStates.filter((state) => state.history_done !== true).length;
   summary.completed_preview = dayStates.slice(0, 25);
   summary.blocked_preview = dayStates.filter((state) => state.history_done !== true).slice(0, 25);
+  summary.outcome = summary.failed_candidates > 0 || summary.aggregate_day_failures.length > 0 || runtime.publication_blocked && !summary.stopped_for_budget
+    ? "failed" : summary.stopped_for_budget ? "stopped_budget" : blockedScopes.size ? "attention_required" : "succeeded";
+  summary.deletion_disposition = summary.outcome === "failed" || summary.outcome === "stopped_budget"
+    ? "blocked" : "requires_independent_source_identity_transaction";
   summary.aggregate_day_failures = summary.aggregate_day_failures.slice(0, 25);
   summary.failures = summary.failures.slice(0, 25);
 

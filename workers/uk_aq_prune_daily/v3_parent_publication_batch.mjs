@@ -144,7 +144,7 @@ export function createV3ParentPublicationBatch({
       await assertOwned();
       if (publicationState) {
         // Prepared transition and clean transition each need conditional PUT and GET.
-        const extraLockChecks = (latestUnchanged ? 0 : 1);
+        const extraLockChecks = (latestUnchanged ? 0 : 1) + (publicationState.incremental ? 1 : 0);
         admit(remainingRequests + 4, remainingLockChecks + 7 + extraLockChecks);
         const rootKey = parentKeys.at(-1);
         const canonical_root = staged.get(rootKey)?.object ?? { key: rootKey, ...predecessors.get(rootKey) };
