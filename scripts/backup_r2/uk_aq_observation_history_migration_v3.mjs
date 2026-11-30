@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { createV3PublicationState, publicationTrackingEnabled, v3PublicationOperation } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
+import { createPruneOriginalOperation } from "../operations/lib/uk_aq_prune_original_operation.mjs";
 import { migrationConcurrencyLimits, validateMigrationConcurrency, inspectEmptyV3Target, validateCleanStartEvidence, GCP_CLEAN_POLICY } from './lib/observation_history_migration_gcp.mjs';
 import { persistShardedMigrationPlan, readShardedMigrationPlan, sha256StableMigrationJson } from './lib/observation_history_migration_plan_store.mjs';
 import { r2GetMigrationObjectBounded } from './lib/observation_history_migration_bounded_r2.mjs';
@@ -2200,6 +2202,37 @@ export async function finalizeMigrationV3Publication({
   });
 }
 
+function fenceTrackedMigrationAdapters(adapters, { args, env, r2, context }) {
+  if (args.mode !== "migrate" && args.mode !== "locked-clean-build" || !publicationTrackingEnabled(env)) return adapters;
+  if (!context.valid) throw new Error("Tracked migration requires the original operation");
+  const original = createPruneOriginalOperation({ runId: context.run_id, nonce: context.nonce });
+  const state = createV3PublicationState({ r2, assertOwned: () => original.assertHeld("publication"), assertMutationOwnership: true,
+    log: fields => process.stderr.write(`${JSON.stringify({ event: "v3_publication_state", ...fields })}\n`),
+  });
+  let invalidated;
+  const openFence = async () => {
+    const prior = await state.inspect();
+    if (prior?.value.state === "dirty") throw new Error("Resolve outstanding v3 publication before migration");
+    if (prior?.value.state === "invalidated" && prior.value.pending.operation.run_id !== context.run_id) {
+      throw new Error("Resolve prior v3 authority invalidation before migration");
+    }
+    await state.invalidate(prior, v3PublicationOperation({ owner: context.owner, runId: context.run_id,
+      nonce: context.nonce, writerGitSha: args.targetWriterGitSha }),
+    { kind: "generation" }, "Selected v3 migration or rebuild requires a new strict baseline");
+  };
+  const target = getObservationHistoryGeneration("v3");
+  const guarded = { ...adapters, closePublicationFence: () => original.close() };
+  for (const name of ["putChecksumObject", "putJsonObject", "putIfChanged"]) {
+    guarded[name] = async object => {
+      invalidated ??= openFence();
+      await invalidated;
+      if (object.key.startsWith(`${target.timeseries_binding_index_prefix}/`)) return await adapters[name](object);
+      return await state.mutate([object.key], () => adapters[name](object), { generationInvalidated: true });
+    };
+  }
+  return guarded;
+}
+
 function buildR2Adapters({
   config,
   checkpointOut,
@@ -2546,6 +2579,7 @@ async function runSideBySideMigrationOperator({
   let initialSourceRoot = null;
   let postPlanApproval = null;
   let completePlanReference = null;
+  let guardedAdapters;
   const phaseDurations = {};
   reportObservationHistoryV3Memory({ phase: "planning_start" });
   const r2AdapterCalls = { reads: { attempted: 0, completed: 0, failed: 0, body_bytes: 0 },
@@ -2665,11 +2699,12 @@ async function runSideBySideMigrationOperator({
         assertSideBySideMigrationPlan(plan);
       }
     }
-    const adapters = guardSideBySideMigrationAdapters(plan, {
-      ...(recoveryProgress ? meterSideBySideR2Adapters(adapterFactory({
+    guardedAdapters = fenceTrackedMigrationAdapters(recoveryProgress ? meterSideBySideR2Adapters(adapterFactory({
         config, checkpointOut: args.checkpointOut || args.checkpointIn, env,
         recoveryProgress, publicationConcurrency: args.publicationConcurrency, runnerPermit, repositoryRoot, assertLockHeld,
-      }), r2AdapterCalls) : baseAdapters),
+      }), r2AdapterCalls) : baseAdapters, { args, env, r2: config.r2, context });
+    const adapters = guardSideBySideMigrationAdapters(plan, {
+      ...guardedAdapters,
       assertLockHeld,
     });
     await verifySideBySideSourceRoot({ plan, getObject: adapters.getObject });
@@ -2849,6 +2884,8 @@ async function runSideBySideMigrationOperator({
         clean_target_admission: error.clean_target_admission || checkpoint?.clean_target_admission || null },
     });
     throw error;
+  } finally {
+    guardedAdapters?.closePublicationFence?.();
   }
 }
 
@@ -3003,6 +3040,9 @@ export async function runObservationHistoryMigrationV3({
   const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
   const repositoryRoot = path.resolve(scriptDirectory, "../..");
   let v2RuntimeRollbackEvidence = null;
+  if (args.mode === "rollback" && publicationTrackingEnabled(env)) {
+    throw new Error("Deactivate and invalidate tracked v3 authority under the observations lock before legacy rollback");
+  }
   if (args.mode === "rollback") {
     v2RuntimeRollbackEvidence = readJsonFile(
       args.v2RuntimeRollbackRecord,
@@ -3136,7 +3176,7 @@ export async function runObservationHistoryMigrationV3({
       "Checkpoint identity does not match the requested run, writer, limits or backup generation",
     );
   }
-  const adapters = buildR2Adapters({
+  const adapters = fenceTrackedMigrationAdapters(buildR2Adapters({
     config,
     checkpointOut: args.checkpointOut || args.checkpointIn,
     env,
@@ -3151,7 +3191,7 @@ export async function runObservationHistoryMigrationV3({
           env,
         })
       : null,
-  });
+  }), { args, env, r2: config.r2, context: observationsGlobalOperationLockContext({ env }) });
   let result;
   let rollback = null;
   let reportPlan = plan;
@@ -3276,6 +3316,8 @@ export async function runObservationHistoryMigrationV3({
       checkpoint,
     }));
     throw error;
+  } finally {
+    adapters.closePublicationFence?.();
   }
   const completedAt = now();
   const audit = buildObservationHistoryV3MigrationAuditReport({

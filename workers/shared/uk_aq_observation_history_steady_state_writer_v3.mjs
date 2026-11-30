@@ -518,6 +518,7 @@ async function verifiedExternalReference(reference, getObject, {
     key: reference.key,
     byte_size: reference.byte_size,
     sha256: reference.sha256,
+    evidence_kind: "origin_verified",
     verified: true,
     durable: true,
   });
@@ -1847,6 +1848,7 @@ export async function runObservationHistoryV3RunFinalization({
   selectedScopeRemovalAuthority = null,
   runLocalReferenceEvidenceCache = null,
   globalOperationLockContext = null,
+  publicationState = null,
 }) {
   assertObservationHistoryGenerationPrefixes(getObservationHistoryGeneration("v3"), { observationsPrefix, indexRoot, latestKey });
   if (!client?.query) throw new Error("V3 run finalization requires PostgreSQL lock client");
@@ -1908,12 +1910,15 @@ export async function runObservationHistoryV3RunFinalization({
     latest_global_dependency_count: 0,
     latest_global_dependency_r2_get_count: 0,
     accepted_same_run_evidence_reuse_count: 0,
+    dirty_scope_count: publicationState?.dirtyScopeCount ?? 0,
     recovered_scoped_reference_count: 0,
     evidence_invalidation_count: runEvidenceCache?.takeInvalidationCount?.() || 0,
     maximum_active_verification_requests: 0,
   };
   const absorbVerificationMetrics = (metrics = {}) => {
-    finalizationMetrics.latest_global_dependency_count = metrics.dependency_count || 0;
+    if (!finalizationMetrics.latest_global_dependency_count) {
+      finalizationMetrics.latest_global_dependency_count = metrics.dependency_count || 0;
+    }
     finalizationMetrics.latest_global_dependency_r2_get_count += metrics.actual_r2_get_count || 0;
     finalizationMetrics.accepted_same_run_evidence_reuse_count =
       finalizationMetrics.accepted_same_run_evidence_reuse_count +
@@ -2234,6 +2239,21 @@ export async function runObservationHistoryV3RunFinalization({
               },
             );
           };
+          const allowedChanges = new Set(changedScopedEvidenceByKey.keys());
+          const removedReferences = [];
+          const removedIdentities = new Set(removedScopes.map(scopeIdentity));
+          for (const root of existingLatestRoots) {
+            if (!removedIdentities.has(scopeIdentity(root))) continue;
+            allowedChanges.add(root.key);
+            removedReferences.push(root);
+          }
+          if (publicationState && pruneRemovedScopes.length) {
+            const removedVerification = await verifyExternalReferencesBounded({
+              references: removedReferences, getObject, reuseEvidence: false,
+            });
+            absorbVerificationMetrics(removedVerification.metrics);
+            if (removedVerification.has_failure) throw removedVerification.failure;
+          }
           const initialVerification = await verifyExternalReferencesBounded({
             references: latestReferences,
             getObject,
@@ -2299,11 +2319,12 @@ export async function runObservationHistoryV3RunFinalization({
               );
             }
           }
+          for (const recovered of recoveredScopedManifests) allowedChanges.add(recovered.key);
           const latestPlan = buildObservationHistoryIndexV3PublicationPlan({
             objects: [updatedLatest],
             externalReferences: [...latestExternalByKey.values()],
           });
-          await beforeLatestPublication?.(updatedLatest);
+          await beforeLatestPublication?.(updatedLatest, { allowedChanges, planSha: latestPlan.schedule_sha256 });
           const latestPublication = await finalizeV3Publication({
             plan: latestPlan,
             putIfChanged,

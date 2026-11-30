@@ -8,6 +8,7 @@ const GENERATIONS = Object.freeze(Object.fromEntries(["v2", "v3"].map((version) 
     version,
     observations_prefix: observations,
     observations_root_key: `${observations}/_manifests/manifest.json`,
+    ...(version === "v3" ? { observations_publication_state_key: `history/${version}/_ops/observations/publication_state.json` } : {}),
     observations_runs_prefix: `history/${version}/_ops/observations/runs`,
     index_root_prefix: indexes,
     observations_timeseries_index_prefix: `${indexes}/observations_timeseries`,

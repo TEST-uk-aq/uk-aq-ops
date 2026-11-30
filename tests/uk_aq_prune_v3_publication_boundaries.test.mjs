@@ -192,3 +192,61 @@ test("v3 batch fails closed on a changed predecessor or original lock loss betwe
   assert.equal(interrupted.batch.lastVerified, "day");
   await assert.rejects(interrupted.batch.putIfChanged(interrupted.artifact(latestKey)), /outside the admitted/);
 });
+
+test("tracked publication durably declares mutations, rejects expansion, and leaves uncertain writes dirty", async () => {
+  const { PUBLICATION_STATE_KEY, createV3PublicationState, v3PublicationOperation } =
+    await import("../workers/shared/uk_aq_observation_history_publication_state_v3.mjs");
+  const { buildR2HistoryV2ObservationsRootManifest, serializeR2HistoryV2ObservationsAggregateManifest } =
+    await import("../workers/shared/uk_aq_r2_observations_manifest_hierarchy.mjs");
+  const { getObservationHistoryGeneration } = await import("../workers/shared/uk_aq_observation_history_generation.mjs");
+  const generation = getObservationHistoryGeneration("v3");
+  const rootKey = generation.observations_root_key;
+  const basePrefix = generation.observations_prefix;
+  const rootBody = serializeR2HistoryV2ObservationsAggregateManifest(buildR2HistoryV2ObservationsRootManifest({
+    basePrefix, yearManifests: [{ year: 2026, content_hash: "a".repeat(64) }],
+  }), { basePrefix });
+  const before = latest([scope(2)]).artifact;
+  const objects = new Map();
+  const calls = [];
+  const put = (key, body) => objects.set(key, { key, body: Buffer.from(body), etag: `"${sha256Hex(body)}"` });
+  put(rootKey, rootBody);
+  put(latestKey, before.body);
+  const io = {
+    r2: {}, assertOwned: async () => {},
+    getObject: async ({ key }) => objects.get(key) ?? { key, exists: false },
+    putConditional: async ({ key, body, if_match, if_none_match }) => {
+      calls.push({ key, if_match, if_none_match });
+      if (if_none_match) assert.equal(objects.has(key), false);
+      else assert.equal(if_match, objects.get(key).etag);
+      put(key, body);
+      return objects.get(key);
+    },
+  };
+  const state = createV3PublicationState(io);
+  const op = v3PublicationOperation({ owner: "prune_daily", runId: "a", writerGitSha: "b".repeat(40) });
+  const declared = { kind: "scopes", scopes: [{ day_utc: dayUtc, connector_id: 1 }] };
+  await assert.rejects(state.begin(op, declared), /baseline acceptance/);
+  await state.acceptBaseline(null, await state.pin(), "c".repeat(64));
+  await state.begin(op, declared);
+  let mutationCalls = 0;
+  await assert.rejects(state.mutate([scope(3).key], async () => mutationCalls++), /exceeds declared/);
+  assert.equal(mutationCalls, 0);
+  await state.extend([{ day_utc: dayUtc, connector_id: 3 }]);
+  await state.mutate([scope(3).key], async () => {
+    assert.equal(JSON.parse(objects.get(PUBLICATION_STATE_KEY).body).state, "dirty");
+    mutationCalls++;
+  });
+  assert.equal(mutationCalls, 1);
+  const after = latest([scope(2), scope(3)]).artifact;
+  await state.prepare({ canonical_root: state.predecessor.canonical_root, latest_global: after, plan_sha256: "d".repeat(64) });
+  await state.publishLatest(after);
+  await state.finish();
+  assert.equal((await state.inspect()).value.state, "clean");
+  assert.equal(calls.filter(call => call.key === latestKey).length, 1);
+  assert(calls.find(call => call.key === latestKey).if_match);
+  const retry = createV3PublicationState(io);
+  await retry.begin(op, declared);
+  await assert.rejects(retry.mutate([scope(1).key], async () => { throw new Error("lost R2 response"); }), /lost R2 response/);
+  await assert.rejects(retry.closeWithoutMutation(), /potentially mutated/);
+  await assert.rejects(createV3PublicationState(io).begin(op, declared), /locked recovery/);
+});

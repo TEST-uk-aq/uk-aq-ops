@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -138,6 +139,10 @@ function parseArgs(argv) {
 
   if (args.domains.some((domain) => domain === "observations" || domain === "core")) {
     const generation = resolveObservationHistoryGeneration(process.env);
+    if (!args.dry_run && generation.version === "v3" && args.domains.includes("observations") &&
+        publicationTrackingEnabled()) {
+      throw new Error("Generic Dropbox restore cannot mutate tracked v3 observations; use isolated restore and locked baseline recovery");
+    }
     args.domain_prefixes = {
       ...DEFAULT_DOMAIN_PREFIXES,
       observations: normalizePrefix(process.env.UK_AQ_R2_HISTORY_V2_OBSERVATIONS_PREFIX || generation.observations_prefix),

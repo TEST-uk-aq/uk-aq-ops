@@ -381,6 +381,7 @@ export async function runPersistedSosLightV3Apply({
   r2,
   adapters,
   persistenceIo = {},
+  beginPublicationTracking = null,
 }) {
   for (const name of [
     "getObject",
@@ -1016,6 +1017,11 @@ export async function runPersistedSosLightV3Apply({
       ...days.flatMap((day) => publicationPartitions.ordered_by_day.get(day)),
       ...publicationPartitions.ordered_shared_tail,
     ];
+    const publicationTracking = await beginPublicationTracking?.({
+      planSha: sha256Hex(JSON.stringify(orderedObjects.map(({ key, entry }) => [key, entry.sha256]))),
+      log: fields => { persistence.appendEvent({ event_type: "v3_publication_state", ...fields }); persistence.flush(); },
+    });
+    if (publicationTracking) adapters = publicationTracking.adapters(adapters);
     writeCompleteRunState();
     persistence.appendEvent({
       event_type: "canonical_apply_started",
@@ -1082,6 +1088,7 @@ export async function runPersistedSosLightV3Apply({
     if (pendingByKey.size !== 0) {
       throw new Error("SOS-light-v3 frozen proposal returned with unverified publications");
     }
+    if (publicationTracking) await publicationTracking.finish();
     const writerResult = {
       ok: true,
       status: "frozen_proposal_applied",

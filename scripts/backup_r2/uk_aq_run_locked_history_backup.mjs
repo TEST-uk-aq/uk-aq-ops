@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 
+import { createV3PublicationState, publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
+import { resolveR2HistoryIndexConfig } from "../../workers/shared/uk_aq_r2_history_index.mjs";
+import { createPruneOriginalOperation } from "../operations/lib/uk_aq_prune_original_operation.mjs";
 import { resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
 import { assertHistoryBackupSource, assertHistoryBackupDestination, assertHistoryBackupRemotes } from "./lib/history_backup_targets.mjs";
 import { spawnSync } from "node:child_process";
@@ -316,15 +319,25 @@ export function runLockedHistoryBackup({
   };
 }
 
-export function main({ argv = process.argv.slice(2), env = process.env } = {}) {
+export async function main({ argv = process.argv.slice(2), env = process.env } = {}) {
   const args = parseLockedHistoryBackupArgs(argv, env);
   assertHistoryBackupSource(args.sourceRoot, env);
   assertHistoryBackupDestination(args.destRoot, env);
   assertHistoryBackupRemotes({ env, rcloneBin: env.UK_AQ_R2_HISTORY_BACKUP_RCLONE_BIN || "rclone" });
-  const result = runLockedHistoryBackup({
-    args,
-    env,
-  });
+  if (!args.timeseriesBindingPacksOnly && (args.generation ?? env.UK_AQ_R2_HISTORY_VERSION) === "v3" &&
+      publicationTrackingEnabled(env)) {
+    const context = requireObservationsGlobalOperationLockContext({ env, expectedOwner: "r2_history_dropbox_backup" });
+    const original = createPruneOriginalOperation({ runId: context.run_id, nonce: context.nonce });
+    try {
+      await createV3PublicationState({
+        r2: resolveR2HistoryIndexConfig(env).r2,
+        assertOwned: () => original.assertHeld("publication"),
+      }).assertAcceptedAuthority();
+    } finally {
+      original.close();
+    }
+  }
+  const result = runLockedHistoryBackup({ args, env });
   process.stdout.write(`${JSON.stringify(result)}\n`);
   return 0;
 }
@@ -332,7 +345,7 @@ export function main({ argv = process.argv.slice(2), env = process.env } = {}) {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   try {
-    process.exitCode = main();
+    process.exitCode = await main();
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`);
     process.exitCode = Number(error?.exitCode || 1);

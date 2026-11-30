@@ -1,3 +1,4 @@
+import { createV3PublicationState, publicationTrackingEnabled, v3PublicationOperation } from "../shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { createV3ParentPublicationBatch } from "./v3_parent_publication_batch.mjs";
 import {
   buildR2HistoryV2ObservationsMonthManifestKey,
@@ -3924,8 +3925,29 @@ function createPhaseBPruneExactOnlyWriter({ runtime, client }) {
   });
 }
 
+function createPrunePublicationState(runtime) {
+  return createV3PublicationState({
+    r2: runtime.r2,
+    assertOwned: () => assertPruneOriginalOperation(runtime, "publication", true),
+    admit: (requests, key) => assertBudget(runtime, "v3_publication_state", { key },
+      requests * R2_REQUEST_WORST_CASE_DURATION_MS + R2_PUBLICATION_SAFETY_MARGIN_MS),
+    log: fields => logPhaseB(runtime, "INFO", "phase_b_history_v3_publication_state", fields),
+  });
+}
+
+async function beginPruneDayPublication(runtime) {
+  if (!runtime.publication_tracking || runtime.publication_state) return;
+  const state = createPrunePublicationState(runtime);
+  const context = runtime.global_operation_lock_context;
+  await state.begin(v3PublicationOperation({
+    owner: context.owner, runId: context.run_id, nonce: context.nonce, writerGitSha: runtime.writer_git_sha,
+  }), { kind: "scopes", scopes: runtime.publication_scopes });
+  runtime.publication_state = state;
+}
+
 async function publishFrozenV3Observations({ candidate, runtime, streamClient, rows, backedUpAtUtc }) {
   await assertPruneOriginalOperation(runtime, 'publication');
+  const state = runtime.publication_state;
   const metadataCapture = optionalJsongenMetadataCapture(runtime, candidate.connector_id);
   const byPollutant = new Map();
   for (const row of rows) {
@@ -3967,7 +3989,8 @@ async function publishFrozenV3Observations({ candidate, runtime, streamClient, r
       key: object?.key || null,
     });
     runtime.v3_run_local_evidence_cache?.invalidateKey(object?.key);
-    const result = await r2PutObjectIfChanged({ ...object, r2: runtime.r2 });
+    const write = () => r2PutObjectIfChanged({ ...object, r2: runtime.r2 });
+    const result = state ? await state.mutate([object.key], write, { body: object.body }) : await write();
     if (result?.ok !== false) metadataCapture?.recordPublishedObject(object);
     return result;
   };
@@ -4004,12 +4027,8 @@ async function publishFrozenV3Observations({ candidate, runtime, streamClient, r
       byte_size: Number(intent?.byte_size || intent?.body?.byteLength || 0),
     });
     try {
-      const verified = await putAndVerifyR2ObjectWithSha256({
-        r2,
-        intent,
-        putObject,
-        headObject,
-      });
+      const write = () => putAndVerifyR2ObjectWithSha256({ r2, intent, putObject, headObject });
+      const verified = state ? await state.mutate([intent.key], write) : await write();
       logPhaseB(runtime, "INFO", "phase_b_history_v3_parquet_object_complete", {
         ...publicationFields,
         key: verified.key,
@@ -4166,6 +4185,9 @@ async function finalizeSelectedObservationRun({ client, runtime, publishedCandid
   );
   await assertPruneOriginalOperation(runtime, "batch_finalization", true);
   const metadataCapture = optionalJsongenMetadataCapture(runtime);
+  const publicationState = runtime.publication_state ?? null;
+  if (runtime.publication_blocked) throw Object.assign(
+    new Error("V3 publication has unresolved candidate mutations"), { code: "V3_PUBLICATION_DIRTY" });
   const affectedDays = uniqueSorted(
     publishedCandidates.map(({ candidate }) => candidate.day_utc),
   );
@@ -4186,7 +4208,8 @@ async function finalizeSelectedObservationRun({ client, runtime, publishedCandid
     onR2GetAdmitted?.();
     // Keep only the exact bytes offered to the original writer, not unrelated
     // historical metadata bodies encountered during parent discovery.
-    return await r2GetObject({ r2: r2 || runtime.r2, key });
+    const object = await r2GetObject({ r2: r2 || runtime.r2, key });
+    return publicationState?.observe(object) ?? object;
   };
   const finalizationPutIfChanged = async (object) => {
     // HEAD + PUT + GET is one retry-safe idempotent publication operation.
@@ -4249,6 +4272,7 @@ async function finalizeSelectedObservationRun({ client, runtime, publishedCandid
       generation.observations_root_key,
     ],
     latestKey: generation.observations_timeseries_latest_key,
+    publicationState,
     getObject: finalizationGetObject,
     putIfChanged: finalizationPutIfChanged,
     putObject: finalizationPutObject,
@@ -4306,6 +4330,7 @@ async function finalizeSelectedObservationRun({ client, runtime, publishedCandid
         putIfChanged: parentBatch.putIfChanged,
         putObject: parentBatch.putObject,
         beforeLatestPublication: parentBatch.publishParents,
+        publicationState,
         finalizeV3Publication: async options => {
           const publication = await finalizeObservationHistoryIndexV3Publication(options);
           await parentBatch.finishLatest(publication);
@@ -5250,9 +5275,7 @@ async function finalizeAndRecordPublishedPhaseBBatch({
       });
     } else {
       summary.aggregate_day_failures.push({
-        affected_days_utc: uniqueSorted(
-          batch.map(({ candidate }) => candidate.day_utc),
-        ),
+        affected_days_utc: uniqueSorted(batch.map(({ candidate }) => candidate.day_utc)),
         error: message,
       });
     }
@@ -7453,6 +7476,9 @@ export async function runPhaseBBackup({
     v3_run_local_evidence_cache: null,
     original_operation: originalOperation,
     supervised_worker_deadline: Boolean(workerBudget),
+    publication_tracking: !dryRun && phaseB.enabled && phaseB.history_write_version === "v3" && publicationTrackingEnabled(),
+    publication_state: null,
+    publication_blocked: false,
   };
 
   if (!runtime.enabled) {
@@ -7697,6 +7723,9 @@ export async function runPhaseBBackup({
     });
     runtime.global_operation_lock_context = evidenceContext.lock_context;
     runtime.v3_run_local_evidence_cache = evidenceContext.evidence_cache;
+    if (runtime.publication_tracking && !pendingCandidates.length) {
+      await createPrunePublicationState(runtime).assertAcceptedAuthority();
+    }
     if (OBSERVATION_HISTORY_EXACT_ONLY_PUBLICATION_ACTIVE_V3) {
       await assertPruneOriginalOperation(runtime, 'publication', true);
       runtime.prune_exact_only_writer = createPhaseBPruneExactOnlyWriter({
@@ -7707,6 +7736,13 @@ export async function runPhaseBBackup({
     const finalizeAccumulatedBatch = async ({ trigger }) => {
       const batch = [...publishedCandidates];
       if (batch.length === 0) {
+        if (runtime.publication_state) {
+          if (runtime.publication_state.started || runtime.publication_blocked) {
+            return { attempted: false, can_continue: false };
+          }
+          await runtime.publication_state.closeWithoutMutation();
+          runtime.publication_state = null;
+        }
         return { attempted: false, can_continue: true };
       }
       logStructured("INFO", `phase_b_history_${runtime.history_write_version}_run_finalization_batch_start`, {
@@ -7728,6 +7764,7 @@ export async function runPhaseBBackup({
         batchTrigger: trigger,
       });
       publishedCandidates.splice(0, batch.length);
+      if (outcome.can_continue === true) runtime.publication_state = null;
       if (runtime.prune_exact_only_writer && outcome.can_continue === true) {
         runtime.prune_exact_only_writer = createPhaseBPruneExactOnlyWriter({
           runtime, client: controlClient,
@@ -7739,7 +7776,17 @@ export async function runPhaseBBackup({
     };
 
     for (let candidateIndex = 0; candidateIndex < pendingCandidates.length; candidateIndex += 1) {
+      if (runtime.publication_blocked) break;
       const candidate = pendingCandidates[candidateIndex];
+      if (runtime.publication_tracking && candidate.day_utc !== runtime.publication_scopes?.[0]?.day_utc) {
+        if (runtime.publication_state && !publishedCandidates.length) {
+          const settled = await finalizeAccumulatedBatch({ trigger: "utc_day_boundary" });
+          if (!settled.can_continue) break;
+        }
+        runtime.publication_scopes = pendingCandidates
+          .filter(item => item.day_utc === candidate.day_utc)
+          .map(({ day_utc, connector_id }) => ({ day_utc, connector_id }));
+      }
       const boundaryFinalization = await finalizeV3DayBoundaryIfNeeded({
         historyWriteVersion: runtime.history_write_version,
         publishedCandidates,
@@ -7749,7 +7796,8 @@ export async function runPhaseBBackup({
       if (boundaryFinalization.finalized && boundaryFinalization.can_continue !== true) {
         break;
       }
-      const candidateMinimum = phaseBCandidateStartMinimumMs(runtime.history_write_version);
+      const candidateMinimum = phaseBCandidateStartMinimumMs(runtime.history_write_version)
+        + (runtime.publication_tracking && !runtime.publication_state ? 5 * R2_REQUEST_WORST_CASE_DURATION_MS : 0);
       if (runtime.history_write_version === "v3" && hasBudgetFor(runtime, candidateMinimum)) {
         await assertPruneOriginalOperation(runtime, "publication", true);
       }
@@ -7766,6 +7814,7 @@ export async function runPhaseBBackup({
       }
       summary.processed_candidates += 1;
 
+      await beginPruneDayPublication(runtime);
       const claimed = await markCandidateInProgress(controlClient, candidate.day_utc, candidate.connector_id, runId);
       if (!claimed) {
         logPhaseB(runtime, "INFO", "phase_b_history_candidate_skipped", {
@@ -7878,6 +7927,8 @@ export async function runPhaseBBackup({
           duration_ms: durationMs,
         });
       } catch (error) {
+        if (runtime.publication_state?.attempted(candidate)) runtime.publication_blocked = true;
+
         cleanupPhaseBTargetDaySourceTemp(frozenSourceTemp);
         frozenSourceTemp = null;
         const message = error instanceof Error ? error.message : String(error);

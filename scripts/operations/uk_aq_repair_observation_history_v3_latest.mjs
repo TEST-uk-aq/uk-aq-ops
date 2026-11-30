@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import { createV3PublicationState, publicationTrackingEnabled, v3PublicationOperation } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
@@ -146,7 +148,7 @@ export function verifyAddOnlyLatestDiff(before, after, selected, dayUtc, connect
     added_scope_count: additions.length, added_row_count: addedRows };
 }
 
-async function verifyPlan({ getObject, assertOwned, generation, dayUtc, connectorId, evidence, target }) {
+async function verifyPlan({ getObject, assertOwned, generation, dayUtc, connectorId, evidence, settlement, target }) {
   await assertOwned();
   const rootKey = generation.observations_root_key;
   const latestKey = generation.observations_timeseries_latest_key;
@@ -191,6 +193,7 @@ async function verifyPlan({ getObject, assertOwned, generation, dayUtc, connecto
   if (diff.added_row_count !== Number(connector.row_count)) throw new Error("Canonical connector row count disagrees with the index proof");
   const plan = {
     version: 1, target, day_utc: dayUtc, connector_id: connectorId, interruption_evidence: evidence,
+    ...(settlement ? { settlement_evidence: settlement } : {}),
     canonical_root: { ...rootIdentity, content_hash: root.content_hash },
     canonical_connector: { key: connector.manifest_key, manifest_hash: connector.manifest_hash },
     predecessor, proposed: { key: proposed.key, byte_size: proposed.byte_size, sha256: proposed.sha256 },
@@ -234,10 +237,10 @@ export async function publishApprovedLatest({ verified, approvedPlanSha, getObje
 async function main() {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
     day: { type: "string" }, connector: { type: "string" }, evidence: { type: "string" },
-    "approved-plan-sha": { type: "string" }, help: { type: "boolean" },
+    "settlement-evidence": { type: "string" }, "approved-plan-sha": { type: "string" }, help: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("Usage: plan|apply --day YYYY-MM-DD --connector ID --evidence REF [--approved-plan-sha SHA256 (apply only)]");
+    console.log("Usage: plan|apply --day YYYY-MM-DD --connector ID --evidence REF [--settlement-evidence REF] [--approved-plan-sha SHA256 (apply only)]");
     return;
   }
   const [mode] = positionals;
@@ -267,8 +270,9 @@ async function main() {
   }
   const target = { bucket: r2.bucket, endpoint_sha256: sha256Hex(r2.endpoint), profile: env.UK_AQ_ENV_NAME ?? null,
     lock_database_sha256: sha256Hex(JSON.stringify([lockDatabase.host, lockDatabase.pathname, lockDatabase.username])) };
+  const runId = randomUUID();
   const locked = callback => withHistoryWriterClient(databaseUrl, client => withObservationsGlobalOperationLock({
-    client, owner: OWNER, runId: randomUUID(),
+    client, owner: OWNER, runId,
   }, (_identity, lock) => callback({
     assertOwned: lock.assertOwned,
     getObject: async ({ key }) => {
@@ -288,10 +292,41 @@ async function main() {
   let attempted;
   try {
     const result = await locked(async io => {
-      const verified = await verifyPlan({ ...io, generation, dayUtc, connectorId, evidence: values.evidence, target });
+      const settlement = values["settlement-evidence"]?.trim();
+      const verified = await verifyPlan({ ...io, generation, dayUtc, connectorId, evidence: values.evidence, settlement, target });
       if (mode === "plan") return { ...verified.plan, plan_sha256: verified.planSha };
+      const state = publicationTrackingEnabled(env) ? createV3PublicationState({ r2, assertOwned: io.assertOwned,
+        log: fields => console.error(JSON.stringify({ event: "v3_publication_state", ...fields })),
+      }) : null;
       const readback = await publishApprovedLatest({ ...io, verified, approvedPlanSha: approved,
+        ...(state ? { putConditional: async () => {
+          const { plan, proposed } = verified;
+          const identity = v3PublicationOperation({ owner: OWNER, runId, nonce: `${runId}:${await io.assertOwned()}`,
+            writerGitSha: execFileSync("git", ["rev-parse", "HEAD"], { cwd: new URL("../..", import.meta.url), encoding: "utf8" }).trim() });
+          const prior = await state.inspect();
+          if (prior?.value.state === "clean") {
+            await state.begin(identity, { kind: "scopes", scopes: [{ day_utc: dayUtc, connector_id: connectorId }] });
+          } else {
+            const pending = prior?.value.pending;
+            if (!settlement || pending?.coverage.kind !== "scopes" ||
+                pending.coverage.scopes.some(scope => scope.day_utc !== dayUtc || scope.connector_id !== connectorId) ||
+                !isDeepStrictEqual(prior.value.accepted?.latest_global, plan.predecessor) ||
+                pending.prepared?.canonical_root.sha256 !== plan.canonical_root.sha256) {
+              throw new Error("Tracked repair requires settled single-connector coverage and the exact prepared canonical root");
+            }
+            const { content_hash: _contentHash, ...canonical_root } = plan.canonical_root;
+            await state.beginScopedRecovery(prior, identity, { canonical_root, latest_global: plan.predecessor });
+          }
+          if (state.predecessor.latest_global.etag !== plan.predecessor.etag ||
+              state.predecessor.canonical_root.sha256 !== plan.canonical_root.sha256) {
+            throw new Error("Tracked repair predecessor diverged from the approved plan");
+          }
+          await state.prepare({ canonical_root: plan.canonical_root, latest_global: proposed,
+            plan_sha256: verified.planSha, authorizedChanges: new Set(verified.scopes.map(artifact => artifact.key)) });
+          return await state.publishLatest(proposed);
+        } } : {}),
         onAttempt: plan => { attempted = plan; } });
+      if (state) await state.finish();
       return { status: "verified", ...verified.plan, plan_sha256: verified.planSha, readback };
     });
     console.log(JSON.stringify(result, null, 2));

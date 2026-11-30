@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { serveOriginalOperationAssertions } from './lib/uk_aq_prune_original_operation.mjs';
@@ -261,7 +262,10 @@ export async function runCommandWithObservationsGlobalOperationLock({
           acquired = true;
           // Pin the actual backend before exposing the original session to the
           // child. Other owners retain their existing supervisor protocol.
-          if (owner === 'prune_daily' && typeof lock.assertOwned === 'function') await lock.assertOwned();
+          const trackedDirectWriter = (owner.startsWith("observation_history_migration_") ||
+            ["ukair_bc_observation_reconciler", "r2_history_dropbox_backup"].includes(owner)) && publicationTrackingEnabled(env);
+          const directAssertion = owner === "prune_daily" || trackedDirectWriter;
+          if (directAssertion && typeof lock.assertOwned === "function") await lock.assertOwned();
           const integrity = owner === 'integrity' && isIntegrityCoordinator({ command, commandArgs });
           const integrityBinding = integrity ? Object.freeze({
             owner: 'integrity', run_id: String(runId), nonce,
@@ -306,7 +310,7 @@ export async function runCommandWithObservationsGlobalOperationLock({
             commandArgs,
             env: childEnv,
             lockSignal: lock.signal,
-            ...(owner === 'prune_daily' ? { originalOperation: {
+            ...(directAssertion ? { originalOperation: {
               runId: String(runId), nonce,
               assertOwned: async () => { lock.assertHeld(); return await lock.assertOwned(); },
             } } : {}),

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { publicationTrackingEnabled, v3PublicationOperation } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 
 import process from "node:process";
 import { execFileSync } from "node:child_process";
@@ -491,6 +492,12 @@ async function applyPlan(args, env, plan, report) {
         env,
         client: lockClient,
         partitions: plan.partitions,
+        ...(publicationTrackingEnabled(env) ? { publicationOperation: {
+          assertOwned: () => held.assertOwned(),
+          identity: v3PublicationOperation({ owner: LOCK_OWNER, runId: args.runId,
+            nonce: `${args.runId}:${await held.assertOwned()}`, writerGitSha: args.targetWriterGitSha }),
+          log: fields => console.log(JSON.stringify({ event: "v3_publication_state", ...fields })),
+        } } : {}),
         targetWriterGitSha: args.targetWriterGitSha,
         observationsPrefix: config.observations_prefix_v2,
         r2: config.r2,
