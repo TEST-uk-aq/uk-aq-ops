@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs
@@ -14,15 +15,10 @@ import uk_aq_dashboard_r2_billing as r2_billing
 
 PRODUCT_SECONDS = {"dashboard": 300, "metric_context": 300, "storage_coverage": 21600,
                    "r2_metrics": 3600, "daily_task_runs": 300}
+R2_ACCOUNT_SECONDS = 3600
+R2_MANUAL_MARKER = "refresh-r2-account-manual"
 STORAGE_COVERAGE_REQUEST_RETENTION_SECONDS = 86400
 _STORAGE_COVERAGE_REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
-METRIC_KEYS = ("db_size_metrics", "schema_size_metrics", "r2_domain_size_metrics",
-               "db_size_metrics_error", "schema_size_metrics_error", "r2_domain_size_metrics_error",
-               "r2_usage", "r2_usage_error", "service_egress_metrics", "service_egress_daily_metrics", "service_egress_daily_status",
-               "service_egress_daily_overview", "service_egress_history_days", "service_egress_metrics_error",
-               "service_egress_minute_error", "service_egress_daily_error",
-               "r2_backup_window", "r2_backup_window_error", "r2_history_days_bucket", "r2_history_days_error",
-               "r2_history_read_version", "r2_history_read_version_effective")
 _WRITER = False
 _INGEST_OVERRIDE_LOCK = threading.Lock()
 
@@ -84,18 +80,40 @@ def request_dir():
     return Path.home() / "Library/Caches/uk-aq" / f"dashboard-{environment}"
 
 
-def request_refresh(product="dashboard", minimum_age=0):
+def request_refresh(product="dashboard"):
     try:
         if _WRITER or not enabled(): return
-        if product not in PRODUCT_SECONDS: return
+        if product not in PRODUCT_SECONDS or product == "r2_metrics": return
         directory = request_dir()
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         marker = directory / f"refresh-{product}"
-        if minimum_age and marker.exists() and time.time() - marker.stat().st_mtime < minimum_age:
-            return
         marker.touch(mode=0o600)
     except (OSError, CacheConfigurationError):
         pass
+
+
+@contextmanager
+def r2_refresh_coordination():
+    import fcntl
+
+    directory = request_dir()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (directory / "r2-account-request.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield directory
+
+
+def request_r2_account_refresh():
+    with r2_refresh_coordination() as directory:
+        (directory / R2_MANUAL_MARKER).touch(mode=0o600)
+
+
+def r2_manual_request_at():
+    try:
+        stamp = (request_dir() / R2_MANUAL_MARKER).stat().st_mtime
+    except OSError:
+        return None
+    return datetime.fromtimestamp(stamp, timezone.utc).replace(tzinfo=None)
 
 
 def request_daily_task_refresh(day_value: date):
@@ -133,20 +151,6 @@ def read_product(product, version, role="reader"):
     if version != "none" and payload.get("r2_history_read_version", {}).get("version") != version:
         raise RuntimeError("Cached product descriptor does not match row generation")
     stale = row["expires_at"] <= utcnow() or bool(row["last_error_code"])
-    if product in {"r2_metrics", "metric_context"} and isinstance(payload.get("r2_usage"), dict):
-        usage = payload["r2_usage"]
-        if r2_billing.operations_error(usage):
-            if product == "r2_metrics":
-                stale = True
-            # Do not keep moving the acceptance time while a slow collection is
-            # already pending. Invalid static configuration requires correction.
-            if not _WRITER and r2_billing.configuration_valid():
-                marker = request_dir() / "refresh-r2_metrics"
-                source_time = r2_billing.timestamp(usage.get("as_of_utc"))
-                pending = marker.exists() and (source_time is None or source_time.timestamp() < marker.stat().st_mtime)
-                if not pending:
-                    request_refresh("r2_metrics", minimum_age=60)
-        payload["r2_usage"] = r2_billing.guard_usage(usage)
     meta = {"source": "local_mysql", "state": "stale" if stale else "fresh", "history_version": version,
             "source_generated_at": iso(row["source_generated_at"]), "refreshed_at": iso(row["refreshed_at"]),
             "expires_at": iso(row["expires_at"]), "last_error_code": row["last_error_code"]}
@@ -169,10 +173,32 @@ def write_storage_coverage_request(state):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(directory, 0o700)
     path = _storage_coverage_request_path(state["request_id"])
-    temporary = directory / f".{state['request_id']}-{os.getpid()}-{time.time_ns()}"
-    temporary.write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+    _write_coordination_state(path, state)
+
+
+def _write_coordination_state(path, state):
+    temporary = path.with_name(f".{path.name}-{os.getpid()}-{time.time_ns()}")
+    try:
+        with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as handle:
+            json.dump(state, handle, separators=(",", ":"))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_egress_history_state():
+    path = request_dir() / "egress-history-state.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(state, dict):
+        raise ValueError("Invalid local egress history state")
+    return state
+
+
+def write_egress_history_state(state):
+    _write_coordination_state(request_dir() / "egress-history-state.json", state)
 
 
 def create_storage_coverage_request(version):
@@ -220,7 +246,7 @@ def provenance(product):
         "dashboard": "ingestdb_dashboard_adapters_plus_local_rolling_ingest_runs",
         "metric_context": "local_rolling_db_schema_egress_plus_cloudflare_history_metadata",
         "storage_coverage": "ingestdb_obsaqidb_selected_history_dropbox_adapters",
-        "r2_metrics": "cloudflare_account_and_selected_history_days",
+        "r2_metrics": "cloudflare_selected_history_days",
         "daily_task_runs": "local_rolling_copy_of_operational_postgresql",
     }[product]}
 
@@ -250,8 +276,7 @@ def assert_complete(product, payload):
         raise RuntimeError("upstream_product_shape")
 
 
-def publish(product, version, payload, expires):
-    assert_complete(product, payload)
+def encode_cache_payload(payload):
     encoded = json.dumps(payload, allow_nan=False, separators=(",", ":"))
     if len(encoded.encode()) > 8 * 1024 * 1024:
         raise RuntimeError("dashboard_product_too_large")
@@ -267,6 +292,12 @@ def publish(product, version, payload, expires):
     for key, value in os.environ.items():
         if len(value) >= 8 and any(word in key.upper() for word in ("PASSWORD", "SECRET", "TOKEN", "SERVICE_ROLE")) and (value in encoded or json.dumps(value)[1:-1] in encoded):
             raise RuntimeError("dashboard_product_secret_value")
+    return encoded
+
+
+def publish(product, version, payload, expires):
+    assert_complete(product, payload)
+    encoded = encode_cache_payload(payload)
     now = utcnow()
     source = payload.get("generated_at")
     source = datetime.fromisoformat(source.replace("Z", "+00:00")).astimezone(timezone.utc).replace(tzinfo=None) if source else None
@@ -304,33 +335,17 @@ def _build_dashboard_with_local_ingest(core, base_url, service_role_key):
             core._get_ingest_runs_cached = original
 
 
-def _build_local_metric_context(core):
+def _build_local_metric_context(core, role="writer"):
     import uk_aq_dashboard_rolling_cache as rolling
     version = core._resolve_r2_history_read_version()["version"]
-    r2_row = read_product("r2_metrics", version, role="writer")
-    r2_payload = r2_row[0] if r2_row else {}
-    r2_usage = r2_billing.guard_usage(rolling.read_latest_r2_usage(role="writer") or r2_payload.get("r2_usage"))
     payload = {
-        "db_size_metrics": rolling.read_db_size_metrics(role="writer", lookback_days=30),
-        "schema_size_metrics": rolling.read_schema_size_metrics(role="writer", lookback_days=30),
+        "db_size_metrics": rolling.read_db_size_metrics(role=role, lookback_days=30),
+        "schema_size_metrics": rolling.read_schema_size_metrics(role=role, lookback_days=30),
         "r2_domain_size_metrics": [],
         "db_size_metrics_error": None,
         "schema_size_metrics_error": None,
         "r2_domain_size_metrics_error": None,
-        "r2_usage": r2_usage,
-        "r2_usage_error": r2_payload.get("r2_usage_error"),
-        "service_egress_metrics": rolling.read_service_egress(role="writer"),
-        "service_egress_daily_metrics": rolling.read_service_egress_daily(role="writer", days=28),
-        "service_egress_daily_status": rolling.read_service_egress_status(role="writer", days=28),
-        "service_egress_daily_overview": rolling.read_service_egress_overview(role="writer", days=28),
-        "service_egress_history_days": 28,
-        "service_egress_metrics_error": None,
-        "r2_backup_window": r2_payload.get("r2_backup_window"),
-        "r2_backup_window_error": r2_payload.get("r2_backup_window_error"),
-        "r2_history_days_bucket": r2_payload.get("r2_history_days_bucket"),
-        "r2_history_days_error": r2_payload.get("r2_history_days_error"),
         "r2_history_read_version": core._resolve_r2_history_read_version(),
-        "r2_usage_history": rolling.read_r2_usage_history(role="writer", lookback_days=30),
         "generated_at": iso(utcnow()),
     }
     if version == "v3":
@@ -342,22 +357,21 @@ def build_product(core, product, base_url, service_role_key):
     if product == "dashboard":
         return _build_dashboard_with_local_ingest(core, base_url, service_role_key) if _WRITER else core._build_dashboard(base_url, service_role_key, include_storage_coverage=False, include_metric_context=False)
     if product == "metric_context":
-        return _build_local_metric_context(core) if _WRITER else {
-            key: core._build_dashboard(base_url, service_role_key, include_storage_coverage=False, include_metric_context=True, include_ingest_context=False).get(key)
-            for key in (*METRIC_KEYS, "generated_at")
-        }
+        return _build_local_metric_context(core)
     if product == "storage_coverage":
         result = core._build_storage_coverage_payload(base_url, service_role_key, force_refresh=True)
         if core._resolve_r2_history_read_version()["version"] == "v3":
             result.get("upstream_refresh_errors", {}).pop("r2_domain_size_metrics_error", None)
         return result
     if product == "r2_metrics":
-        # A scheduled or manually signalled writer collection must reach Cloudflare.
-        usage, usage_error = core._get_r2_usage_cached(force_refresh=_WRITER)
         _, window, bucket, error = core._get_r2_history_days_cached(base_url=base_url, service_role_key=service_role_key)
-        return {"r2_usage": usage, "r2_usage_error": usage_error, "r2_backup_window": window,
-                "r2_backup_window_error": error, "r2_history_days_bucket": bucket, "r2_history_days_error": error,
-                "r2_history_read_version": core._resolve_r2_history_read_version(), "generated_at": iso(utcnow())}
+        result = {"r2_backup_window": window, "r2_backup_window_error": error,
+                  "r2_history_days_bucket": bucket, "r2_history_days_error": error,
+                  "r2_history_read_version": core._resolve_r2_history_read_version(), "generated_at": iso(utcnow())}
+        if not _WRITER:
+            usage, usage_error = core._get_r2_usage_cached()
+            result.update(r2_usage=usage, r2_usage_error=usage_error)
+        return result
     if product == "daily_task_runs":
         import uk_aq_dashboard_rolling_cache as rolling
         today = datetime.now(timezone.utc).date()
@@ -423,14 +437,60 @@ def _serve_rolling_daily_tasks(handler, query):
     return True
 
 
+def _read_r2_metrics(resolution):
+    import uk_aq_dashboard_rolling_cache as rolling
+
+    version = resolution.get("version")
+    try:
+        history = read_product("r2_metrics", version) if version else None
+    except Exception:
+        history = None
+    history_payload, history_meta = history or ({}, {})
+    history_warning = (
+        "Local R2 history window is unavailable" if not history
+        else "Local R2 history window may be stale" if history_meta["state"] == "stale"
+        else None
+    )
+    usage, state = rolling.read_r2_account_snapshot()
+    # A checkout upgraded from the mixed product may still have a last-known
+    # account snapshot in that product. Apply the same billing guard to it.
+    if usage is None:
+        usage = r2_billing.guard_usage(history_payload.get("r2_usage"))
+    requested = r2_manual_request_at()
+    attempt = state.get("last_attempt_at")
+    success = state.get("last_success_at")
+    error = state.get("last_error_code")
+    pending = requested is not None and (attempt is None or requested > attempt)
+    expires = success + timedelta(seconds=R2_ACCOUNT_SECONDS) if success else None
+    stale = not expires or expires <= utcnow() or error or r2_billing.operations_error(usage)
+    payload = {
+        "r2_usage": usage,
+        "r2_usage_error": None if usage else "Cloudflare R2 account metrics unavailable in local cache",
+        "r2_refresh_pending": pending,
+        "r2_refresh_error": None if pending else error,
+        "r2_refresh_interval_seconds": R2_ACCOUNT_SECONDS,
+        "r2_storage_stale": bool(usage and (not expires or expires <= utcnow() or error)),
+        "r2_backup_window": history_payload.get("r2_backup_window"),
+        "r2_backup_window_error": history_payload.get("r2_backup_window_error") or history_warning,
+        "r2_history_days_bucket": history_payload.get("r2_history_days_bucket"),
+        "r2_history_days_error": history_payload.get("r2_history_days_error") or history_warning,
+    }
+    meta = {"source": "local_mysql", "state": "stale" if stale else "fresh", "history_version": version,
+            "source_generated_at": (usage or {}).get("as_of_utc"), "refreshed_at": iso(success),
+            "expires_at": iso(expires), "last_error_code": error}
+    return payload, meta
+
+
 def serve_cached_request(handler, parsed):
     import uk_aq_dashboard_api_core as core
+
     if parsed.path not in {"/api/dashboard", "/api/storage_coverage", "/api/r2_metrics", "/api/daily_task_runs"}:
         return False
     query = parse_qs(parsed.query)
     flag = lambda name, default="1": (query.get(name) or [default])[0].lower() not in {"0", "false", "no", "off"}
     try:
-        if not enabled(): return False
+        if not enabled():
+            return False
         configuration("reader")
     except CacheConfigurationError:
         handler._send_cache_json({"error": "Invalid local dashboard cache configuration"}, 503)
@@ -439,19 +499,33 @@ def serve_cached_request(handler, parsed):
     if parsed.path == "/api/daily_task_runs":
         return _serve_rolling_daily_tasks(handler, query)
 
-    products = {
-        "/api/dashboard": ["dashboard"], "/api/storage_coverage": ["storage_coverage"],
-        "/api/r2_metrics": ["r2_metrics"],
-    }.get(parsed.path)
-    if products is None: return False
-    if parsed.path == "/api/dashboard":
-        if flag("include_metric_context") or flag("include_storage_coverage"): products.append("metric_context")
-        if flag("include_storage_coverage"): products.append("storage_coverage")
     force_requested = flag("force", "0")
-    if force_requested and parsed.path != "/api/storage_coverage":
-        for product in products: request_refresh(product)
-        if "metric_context" in products:
-            request_refresh("r2_metrics")
+    if parsed.path == "/api/r2_metrics":
+        try:
+            if force_requested:
+                request_r2_account_refresh()
+            try:
+                resolution = core._ensure_history_generation()
+            except RuntimeError:
+                resolution = {}
+            payload, meta = _read_r2_metrics(resolution)
+            generated_at = meta["refreshed_at"]
+            payload.update(generated_at=generated_at, r2_history_read_version=resolution,
+                           r2_history_read_version_effective=resolution, local_cache={"r2_metrics": meta})
+            handler._send_cache_json(payload)
+        except Exception:
+            handler._send_cache_json({"error": "Local R2 metrics cache unavailable"}, 503)
+        return True
+
+    products = ["storage_coverage"] if parsed.path == "/api/storage_coverage" else ["dashboard"]
+    if parsed.path == "/api/dashboard":
+        if flag("include_metric_context") or flag("include_storage_coverage"):
+            products.append("metric_context")
+        if flag("include_storage_coverage"):
+            products.append("storage_coverage")
+        if force_requested:
+            for product in products:
+                request_refresh(product)
     refresh_request_id = (query.get("refresh_request_id") or [None])[0]
     if parsed.path == "/api/storage_coverage" and refresh_request_id:
         try:
@@ -471,7 +545,8 @@ def serve_cached_request(handler, parsed):
             state = create_storage_coverage_request(version)
             handler._send_cache_json({"refresh_request_id": state["request_id"], "status": "pending"}, 202)
             return True
-        payload = {}; metadata = {}
+        payload = {}
+        metadata = {}
         for product in products:
             try:
                 row = read_product(product, version)
@@ -479,15 +554,33 @@ def serve_cached_request(handler, parsed):
                 raise
             except Exception:
                 row = None
-            if row is None:
+            if row is not None:
+                result, meta = row
+            elif product == "metric_context":
+                result = _build_local_metric_context(core, role="reader")
+                meta = {"source": "local_mysql", "state": "cache_unavailable_or_missing", "history_version": version}
+            else:
                 result = build_product(core, product, handler.server.base_url, handler.server.service_role_key)
                 meta = {"source": "direct_upstream", "state": "cache_unavailable_or_missing", "history_version": version}
                 request_refresh(product)
-            else:
-                result, meta = row
             result = copy.deepcopy(result)
-            if payload: result.pop("generated_at", None)
-            payload.update(result); metadata[product] = meta
+            if payload:
+                result.pop("generated_at", None)
+            payload.update(result)
+            metadata[product] = meta
+        if "metric_context" in products:
+            import uk_aq_dashboard_rolling_cache as rolling
+
+            history_days = 365 if (query.get("egress_history_days") or [""])[0] == "365" else 28
+            payload.update(rolling.read_service_egress_snapshot(history_days))
+            r2_payload, r2_meta = _read_r2_metrics(resolution)
+            if "storage_coverage" in products:
+                for key in ("r2_backup_window", "r2_backup_window_error", "r2_history_days_bucket", "r2_history_days_error"):
+                    if key in payload:
+                        r2_payload[key] = payload[key]
+            payload.update(r2_payload)
+            payload["r2_usage_history"] = rolling.read_r2_usage_history()
+            metadata["r2_metrics"] = r2_meta
         if core._ensure_history_generation()["version"] != version:
             raise RuntimeError("generation_changed_during_read")
         payload["r2_history_read_version"] = resolution
@@ -496,61 +589,9 @@ def serve_cached_request(handler, parsed):
             payload["r2_domain_size_metrics"] = []
             payload["r2_domain_size_metrics_error"] = None
             payload["r2_domain_size_metrics_warning"] = "Historical domain byte metrics have no generation identity; unavailable for v3. Account usage remains account-wide."
-        if parsed.path == "/api/dashboard" and "metric_context" in products:
-            import uk_aq_dashboard_rolling_cache as rolling
-            metric_meta = metadata.get("metric_context") or {}
-            snapshot_fresh = metric_meta.get("state") == "fresh"
-            local_snapshot = metric_meta.get("source") == "local_mysql"
-            snapshot_time = rolling._parse_ts(metric_meta.get("refreshed_at"))
-            history_days = 365 if (query.get("egress_history_days") or [""])[0] == "365" else 28
-            now = utcnow()
-            def egress_error(dataset):
-                warning = f"Local {dataset} egress source sync is stale or incomplete; showing last-known data"
-                try:
-                    state = rolling._state(f"service_egress_metrics_{dataset}", role="reader") or {}
-                    success = state.get("last_success_at")
-                    if not success or (now - success).total_seconds() > 900 or state.get("last_error_code"):
-                        return warning
-                    needs_read = not snapshot_fresh or not snapshot_time or success > snapshot_time
-                    if needs_read and not local_snapshot:
-                        return warning
-                    # A failed product attempt preserves its old payload; a
-                    # newer dataset sync can also precede product publication.
-                    # In either case, read only the healthy dataset's local rows.
-                    reads = []
-                    if dataset == "minute" and needs_read:
-                        reads.append(("service_egress_metrics", lambda: rolling.read_service_egress(role="reader")))
-                    if dataset == "daily":
-                        if needs_read:
-                            reads.append(("service_egress_daily_metrics", lambda: rolling.read_service_egress_daily(role="reader", days=28)))
-                        if needs_read or history_days == 365:
-                            reads.extend([
-                                ("service_egress_daily_status", lambda: rolling.read_service_egress_status(role="reader", days=history_days)),
-                                ("service_egress_daily_overview", lambda: rolling.read_service_egress_overview(role="reader", days=history_days)),
-                                ("service_egress_history_days", lambda: history_days),
-                            ])
-                    refreshed = {key: read() for key, read in reads}
-                    payload.update(refreshed)
-                    return None
-                except Exception:
-                    return warning
-
-            source_error = payload.get("service_egress_metrics_error")
-            payload["service_egress_minute_error"] = source_error or egress_error("minute")
-            payload["service_egress_daily_error"] = source_error or egress_error("daily")
-            payload["service_egress_metrics_error"] = source_error or "; ".join(
-                error for error in (payload["service_egress_minute_error"], payload["service_egress_daily_error"]) if error
-            ) or None
         if parsed.path == "/api/dashboard" and not flag("include_ingest_context"):
-            payload["pollutants"] = []; payload["connectors_settings"] = []
-        if "r2_usage" in payload:
-            payload["r2_usage"] = r2_billing.guard_usage(payload["r2_usage"])
-            marker = request_dir() / "refresh-r2_metrics"
-            source_time = r2_billing.timestamp((payload.get("r2_usage") or {}).get("as_of_utc"))
-            payload["r2_refresh_pending"] = marker.exists() and (
-                source_time is None or source_time.timestamp() < marker.stat().st_mtime
-            )
-            payload["r2_refresh_error"] = (metadata.get("r2_metrics") or {}).get("last_error_code")
+            payload["pollutants"] = []
+            payload["connectors_settings"] = []
         payload["local_cache"] = metadata
         handler._send_cache_json(payload)
     except Exception:

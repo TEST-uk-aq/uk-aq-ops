@@ -2160,7 +2160,7 @@
       let storageCoverageMonthCursor = null;
       let storageCoverageMode = "month";
       let latestDashboardData = null;
-      let r2MetricsRequestInFlight = false;
+      let r2MetricsRequest = null;
       let r2RefreshPollTimer = null;
       let r2PeriodTimer = null;
       let latestR2ConnectorCounts = null;
@@ -3790,18 +3790,30 @@
         else if (container) container.appendChild(panel);
       }
 
+      function r2BillingDeadline() {
+        const usage = latestDashboardData?.r2_usage;
+        const freshUntil = Date.parse(usage?.billing_period_fresh_until_utc || "");
+        const periodEnd = Date.parse(usage?.billing_period_end_utc || "");
+        return latestDashboardData?.r2_refresh_interval_seconds && Number.isFinite(periodEnd)
+          ? Math.min(freshUntil, periodEnd)
+          : freshUntil;
+      }
+
       function scheduleR2BillingRollover() {
         clearTimeout(r2PeriodTimer);
-        const deadline = Date.parse(latestDashboardData?.r2_usage?.billing_period_fresh_until_utc || "");
         if (activeMode !== "operations") return;
+        const deadline = r2BillingDeadline();
         const usage = latestDashboardData?.r2_usage;
-        const retry = usage?.billing_period_status !== "verified" || usage?.billing_period_error;
-        const wait = retry || !Number.isFinite(deadline) ? 60_000 : deadline > Date.now() ? deadline - Date.now() + 10 : 60_000;
+        const localInterval = latestDashboardData?.r2_refresh_interval_seconds;
+        const hostedRetry = !localInterval && (usage?.billing_period_status !== "verified" || usage?.billing_period_error);
+        const wait = !hostedRetry && Number.isFinite(deadline) && deadline > Date.now()
+          ? deadline - Date.now() + 10
+          : (localInterval || 60) * 1000;
         r2PeriodTimer = setTimeout(checkR2BillingRollover, Math.min(wait, 2147483647));
       }
 
       function checkR2BillingRollover() {
-        const deadline = Date.parse(latestDashboardData?.r2_usage?.billing_period_fresh_until_utc || "");
+        const deadline = r2BillingDeadline();
         if (activeMode === "operations" && (!Number.isFinite(deadline) || Date.now() >= deadline
           || latestDashboardData?.r2_usage?.billing_period_status !== "verified")) {
           // Re-render first: a failed request must never leave old-period bars visible.
@@ -3818,8 +3830,10 @@
         if (!latestDashboardData) {
           return;
         }
-        if (r2MetricsRequestInFlight) return;
-        r2MetricsRequestInFlight = true;
+        if (r2MetricsRequest && (!forceRefresh || r2MetricsRequest.forceRefresh)) return;
+        r2MetricsRequest?.controller.abort();
+        const request = { controller: new AbortController(), forceRefresh };
+        r2MetricsRequest = request;
         clearTimeout(r2RefreshPollTimer);
         const loadId = operationsLoadSequence;
         setError("");
@@ -3830,7 +3844,7 @@
             params.set("force", "1");
             params.set("t", String(Date.now()));
           }
-          const resp = await fetch(buildApiUrl("r2_metrics", params));
+          const resp = await fetch(buildApiUrl("r2_metrics", params), { signal: request.controller.signal });
           const text = await resp.text();
           let payload = null;
           try {
@@ -3842,33 +3856,41 @@
             const message = buildResponseErrorMessage(resp, payload, text);
             throw new Error(message);
           }
-          if (activeMode !== "operations" || loadId !== operationsLoadSequence) return;
+          if (r2MetricsRequest !== request || activeMode !== "operations") return;
+          if (loadId !== operationsLoadSequence && !latestDashboardData?.r2_refresh_interval_seconds) return;
           latestDashboardData.r2_usage = payload ? payload.r2_usage : null;
           latestDashboardData.r2_usage_error = payload ? payload.r2_usage_error : null;
           latestDashboardData.r2_backup_window = payload ? payload.r2_backup_window : null;
           latestDashboardData.r2_backup_window_error = payload ? payload.r2_backup_window_error : null;
           latestDashboardData.r2_refresh_pending = Boolean(payload?.r2_refresh_pending);
           latestDashboardData.r2_refresh_error = payload?.r2_refresh_error || null;
+          latestDashboardData.r2_refresh_interval_seconds = payload?.r2_refresh_interval_seconds;
+          latestDashboardData.r2_storage_stale = payload?.r2_storage_stale;
           replaceR2MetricsPanel();
           scheduleR2BillingRollover();
           if (payload?.r2_refresh_error) {
-            setStatus("R2 collection failed; showing the previous snapshot with its original timestamp.");
-          } else if (payload?.r2_refresh_pending && !payload?.r2_usage_error) {
-            setStatus("R2 refresh pending; showing the previous storage snapshot and any valid current-period operations.");
+            setStatus(payload.r2_usage
+              ? "R2 collection failed. Showing the previous snapshot with its original timestamp."
+              : "R2 collection failed.");
+          } else if (payload?.r2_refresh_pending && (payload?.r2_refresh_interval_seconds || !payload?.r2_usage_error)) {
             if (Date.now() < pollDeadline) {
+              setStatus("R2 refresh pending.");
               r2RefreshPollTimer = setTimeout(() => {
                 if (isPageActive()) void refreshR2MetricsOnly({ forceRefresh: false, pollDeadline });
               }, 2000);
+            } else {
+              setStatus("R2 collection is still pending.");
             }
           } else {
             const sourceTime = payload?.r2_usage?.as_of_utc;
             setStatus(payload?.r2_usage_error ? "R2 metrics refresh unavailable" : `R2 metrics collected ${formatDateTimeLocalWithTimezone(sourceTime)}`);
           }
         } catch (err) {
+          if (err.name === "AbortError" || r2MetricsRequest !== request) return;
           setError(err.message || String(err));
           setStatus("Error");
         } finally {
-          r2MetricsRequestInFlight = false;
+          if (r2MetricsRequest === request) r2MetricsRequest = null;
         }
       }
 
@@ -4391,8 +4413,11 @@
             ${operationsCurrent ? `<div class="r2-usage-sub">Operations queried through: ${escapeHtml(utcText(queryCutoff))}. Analytics may lag.</div>` : ""}
             <div class="r2-usage-meta">
               ${latestDashboardData?.r2_refresh_pending ? '<div class="r2-usage-sub">R2 refresh pending.</div>' : ""}
-              ${latestDashboardData?.r2_refresh_error ? '<div class="r2-usage-sub">Last R2 collection failed; previous storage snapshot retained.</div>' : ""}
-              <div class="r2-usage-sub">R2 metrics: hourly when verified; renewal retries every minute. Last update: ${escapeHtml(r2LastUpdate)}</div>
+              ${latestDashboardData?.r2_refresh_error ? '<div class="r2-usage-sub">Last R2 collection failed.</div>' : ""}
+              ${latestDashboardData?.r2_storage_stale && !latestDashboardData?.r2_refresh_error ? '<div class="r2-usage-sub">Showing the last available storage snapshot.</div>' : ""}
+              <div class="r2-usage-sub">${latestDashboardData?.r2_refresh_interval_seconds
+                ? "R2 metrics and renewal retries run hourly."
+                : "R2 metrics: hourly when verified; renewal retries every minute."} Last update: ${escapeHtml(r2LastUpdate)}</div>
               ${r2BackupWindowError ? `<div class="r2-usage-sub">Backup window source warning: ${escapeHtml(r2BackupWindowError)}</div>` : ""}
               <button class="settings-button r2-refresh-button" id="refresh-r2-metrics" type="button">Refresh R2 metrics</button>
             </div>
@@ -5067,6 +5092,8 @@
       function renderServiceEgressPanel(minuteRows, sourceError, dailyRows, statusRows, overviewRows, freshness = {}) {
         const minuteError = freshness.minute !== undefined ? freshness.minute : sourceError;
         const dailyError = freshness.daily !== undefined ? freshness.daily : sourceError;
+        const historyError = freshness.history !== undefined ? freshness.history : dailyError;
+        const localFreshness = freshness.history !== undefined;
         const panel = document.createElement("section");
         panel.className = "panel";
         panel.dataset.panel = "service-egress";
@@ -5079,8 +5106,14 @@
         const daily = (Array.isArray(dailyRows) ? dailyRows : []).filter(row => row && String(row.day_utc || "") < today);
         const statuses = new Map((Array.isArray(statusRows) ? statusRows : []).map(row => [String(row.day_utc || ""), row]));
         const overview = new Map((Array.isArray(overviewRows) ? overviewRows : []).map(row => [String(row.day_utc || ""), row]));
-        const verified = day => ["verified", "finalized"].includes(String(statuses.get(day)?.state || ""))
-          && (Number(statuses.get(day)?.aggregate_rows || 0) === 0 || overview.has(day));
+        const verified = day => {
+          const status = statuses.get(day);
+          if (!["verified", "finalized"].includes(status?.state)) return false;
+          const aggregateRows = Number(status.aggregate_rows || 0);
+          return localFreshness
+            ? Number(overview.get(day)?.row_count || 0) === aggregateRows
+            : aggregateRows === 0 || overview.has(day);
+        };
         const numeric = (row, field) => {
           const value = Number(row?.[field]);
           return Number.isFinite(value) && value >= 0 ? value : 0;
@@ -5107,7 +5140,7 @@
         const unknownDays = days.filter(day => !verified(day));
         const historicalBytes = days.filter(verified).reduce((total, day) => total + numeric(overview.get(day), "response_bytes_est"), 0);
         const historicalRequests = days.filter(verified).reduce((total, day) => total + numeric(overview.get(day), "request_count"), 0);
-        const historyComplete = !dailyError && unknownDays.length === 0;
+        const historyComplete = !dailyError && !historyError && unknownDays.length === 0;
         const breakdownDays = serviceEgressBreakdown === "week" ? 7 : serviceEgressBreakdown === "month" ? 28 : 0;
         const breakdownStart = breakdownDays ? new Date(Date.now() - breakdownDays * 86400000).toISOString().slice(0,10) : "";
         const selectedRows = serviceEgressBreakdown === "today" ? minutes
@@ -5124,6 +5157,7 @@
         }
         const selectedIncomplete = (serviceEgressBreakdown === "today" ? !!minuteError : !!dailyError)
           || (serviceEgressBreakdown === "today" && !minutes.length)
+          || (breakdownDays > 3 && !!historyError)
           || selectedDays.some(day => !verified(day));
         const selectedTotal = sum(selectedRows, "response_bytes_est");
         const share = bytes => selectedTotal > 0 ? `${((bytes / selectedTotal) * 100).toFixed(1)}%` : "—";
@@ -5159,10 +5193,10 @@
           <h2>Measured Supabase Egress <span class="chip">beta</span></h2>
           <div class="meta-note">Application-attributed Supabase response measurements. Useful for attribution; not Supabase billed egress totals.</div>
           <div class="egress-summary">
-            <div class="egress-summary-card"><div class="egress-summary-label">Today (UTC)</div><div class="egress-summary-value">${minuteError || !minutes.length ? "Unavailable" : formatBytesBestFit(todayBytes)}</div>
-              <div class="footnote">${minutes.length ? `${formatCount(sum(minutes,"request_count"))} requests · ${formatCount(sum(minutes,"error_count"))} errors` : "No current-day measurements yet"}</div></div>
-            <div class="egress-summary-card"><div class="egress-summary-label">Yesterday (UTC)</div><div class="egress-summary-value">${yesterdayBytes === null || dailyError ? "Unavailable" : formatBytesBestFit(yesterdayBytes)}</div>
-              <div class="footnote">${verified(yesterday) ? "Verified daily aggregate" : "Awaiting verified daily aggregate"}</div></div>
+            <div class="egress-summary-card"><div class="egress-summary-label">Today (UTC)</div><div class="egress-summary-value">${!minutes.length || (minuteError && !localFreshness) ? "Unavailable" : formatBytesBestFit(todayBytes)}</div>
+              <div class="footnote">${minutes.length ? `${minuteError && localFreshness ? "Last available · " : ""}${formatCount(sum(minutes,"request_count"))} requests · ${formatCount(sum(minutes,"error_count"))} errors` : "No current-day measurements yet"}</div></div>
+            <div class="egress-summary-card"><div class="egress-summary-label">Yesterday (UTC)</div><div class="egress-summary-value">${yesterdayBytes === null || (dailyError && !localFreshness) ? "Unavailable" : formatBytesBestFit(yesterdayBytes)}</div>
+              <div class="footnote">${verified(yesterday) ? (dailyError && localFreshness ? "Last available verified daily aggregate" : "Verified daily aggregate") : "Awaiting verified daily aggregate"}</div></div>
             <div class="egress-summary-card"><div class="egress-summary-label">Last 1 hour</div><div class="egress-summary-value">${fullHour ? formatBytesBestFit(sum(hourRows,"response_bytes_est")) : "Unavailable"}</div>
               <div class="footnote">${new Date().getUTCHours() < 1 ? "Incomplete current-day window before 01:00 UTC" : "Exact only with a complete current-day source read"}</div></div>
           </div>
@@ -6962,7 +6996,7 @@
               data.service_egress_daily_metrics,
               data.service_egress_daily_status,
               data.service_egress_daily_overview,
-              { minute: data.service_egress_minute_error, daily: data.service_egress_daily_error },
+              { minute: data.service_egress_minute_error, daily: data.service_egress_daily_error, history: data.service_egress_history_error },
             ),
           ];
           operationsContainer.replaceChildren(...nextPanels);
@@ -6981,7 +7015,9 @@
           }
           modeLastLoadedAtMs.operations = Date.now();
           modeIsLoading.operations = false;
-          setStatus(`Updated ${formatDateTimeLocalWithTimezone(data.generated_at)}${Object.values(data.local_cache || {}).some(entry => entry && entry.state === "stale") ? " · cached data stale; refresh pending" : ""}`);
+          const staleProducts = Object.entries(data.local_cache || {}).some(([product, entry]) =>
+            product !== "r2_metrics" && entry?.state === "stale");
+          setStatus(`Updated ${formatDateTimeLocalWithTimezone(data.generated_at)}${staleProducts ? " · cached data stale" : ""}`);
           setDataMeta(data);
           startOperationsDropboxPolling();
           if (!manualStorageCoverageRefresh) {
