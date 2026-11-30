@@ -12,6 +12,7 @@ github_repo = "TEST-uk-aq/uk-aq-ops"
 github_workflow_file = "uk_aq_observs_partition_maintenance.yml"
 github_ref = "main"
 dry_run = false
+github_dispatch_retry_enabled = true
 notes = "Observations partition maintenance via GitHub Actions"
 
 [jobs.uk_aq_prune_daily]
