@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { classifyV3PublicationKey, publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { pathToFileURL } from "node:url";
 import {
   hasRequiredR2Config,
@@ -661,6 +662,10 @@ export async function runDayManifestRebuild({ argv = process.argv.slice(2), env 
     ? (args.domain === "observations" ? config.observations_prefix_v2 : config.aqilevels_hourly_data_prefix_v2)
     : (args.domain === "observations" ? config.observations_prefix : config.aqilevels_prefix);
   const manifestKey = dayManifestKey(domainPrefix, args.dayUtc);
+  if (writeR2 && classifyV3PublicationKey(manifestKey) && publicationTrackingEnabled(env)) {
+    throw new Error("Direct v3 day rebuild is outside tracked publication; use the coordinated Integrity repair path");
+  }
+
   const existingRead = await getOptionalR2Json({ r2: config.r2, key: manifestKey });
   const connectorManifestKeys = await listConnectorManifestKeys({
     r2: config.r2,

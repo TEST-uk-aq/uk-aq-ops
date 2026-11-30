@@ -245,6 +245,11 @@ function compactPruneHealthSummary(summary = {}) {
         ok: summary.phase_b_history.ok,
         run_id: summary.phase_b_history.run_id,
         status: summary.phase_b_history.status,
+        outcome: summary.phase_b_history.outcome,
+        deletion_disposition: summary.phase_b_history.deletion_disposition,
+        publication_started: summary.phase_b_history.publication_started,
+        v3_finalization_batches: summary.phase_b_history.v3_finalization_batches,
+        aggregate_day_failures: summary.phase_b_history.aggregate_day_failures,
         timing: summary.phase_b_history.timing,
         run_manifest: summary.phase_b_history.run_manifest,
         stopped_for_budget: summary.phase_b_history.stopped_for_budget,
@@ -3027,7 +3032,7 @@ async function runPrune(config, adapters = {}) {
 
   const phaseBRunId = resolvePrunePhaseBRunId();
   const phaseBHistorySummary = phaseARecentSummary.status === "deferred_budget"
-    ? { enabled: Boolean(config.phaseB?.enabled), status: "stopped_budget", stopped_for_budget: true,
+    ? { enabled: Boolean(config.phaseB?.enabled), status: "stopped_budget", outcome: "stopped_budget", stopped_for_budget: true,
       budget_stop: { operation: "before_phase_b", worker_stage: workerBudget.report().deferred.stage } }
     : await runPhaseBBackupAdapter({
     dryRun: config.dryRun,
@@ -3049,6 +3054,7 @@ async function runPrune(config, adapters = {}) {
     || (phaseBHistorySummary?.aggregate_day_failures?.length || 0) > 0
     || Number(phaseBHistorySummary?.error_count || 0) > 0
     || phaseBHistorySummary?.ok === false
+    || phaseBHistorySummary?.outcome === "failed"
     || phaseBHistorySummary?.status === "failed";
   if (phaseBFailed) {
     const error = new Error(

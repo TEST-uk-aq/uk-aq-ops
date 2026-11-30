@@ -43,6 +43,7 @@ export async function runCanonicalObservationsGlobalFinalizer({
   maxKeys = 1000,
   writeR2 = true,
   finalizeExistingIndexes,
+  afterHierarchy = null,
   runCanonicalGlobalIndexFinalizerAdapter = runCanonicalGlobalIndexFinalizer,
   hierarchyFinalizerAdapter = finalizeR2HistoryV2ObservationsManifestHierarchy,
 }) {
@@ -95,6 +96,7 @@ export async function runCanonicalObservationsGlobalFinalizer({
         maxKeys,
         writeR2,
       });
+      await afterHierarchy?.();
       const existingFields = objectFields(indexFinalization);
       const combined = {
         ...existingFields,

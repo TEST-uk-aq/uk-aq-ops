@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import {
+  beginFrozenV3Publication, publicationTrackingEnabled, v3PublicationOperation,
+} from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
+import { getObservationHistoryGeneration } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
+import { finalizeR2HistoryV2ObservationsManifestHierarchy } from "../../workers/shared/uk_aq_r2_observations_manifest_hierarchy_finalizer.mjs";
+import { integrityOriginalOperationForApply } from "../operations/lib/uk_aq_integrity_original_operation.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -2940,7 +2947,7 @@ export async function applyValidatedProposal({
       `UK_AQ_INTEGRITY_PROGRESS ${JSON.stringify(event)}`,
     )
     : undefined;
-  const resolvedAdapters = {
+  let resolvedAdapters = {
     deleteObjects: adapters.deleteObjects || r2DeleteObjects,
     getObject: ({ phase, ...request }) => getIntegrityR2ObjectWithRetry({
       getObject: baseGetObject,
@@ -3349,6 +3356,21 @@ export async function applyValidatedProposal({
         globalOperations.push(operation);
       }
     }
+    const generationDefinition = generation === "v3" ? getObservationHistoryGeneration("v3") : null;
+    let publicationTracking = null;
+    if (generationDefinition && publicationTrackingEnabled(env)) {
+      const context = requireObservationsGlobalOperationLockContext({ env, expectedOwner: "integrity" });
+      const original = integrityOriginalOperationForApply({ env, expectedRunId: context.run_id });
+      if (!original) throw new Error("Tracked Integrity APPLY requires the original lock assertion channel");
+      publicationTracking = await beginFrozenV3Publication({
+        r2, proposal, planSha: publicationSchedule.schedule_sha256,
+        assertOwned: () => original.assertOriginalIntegrityOperationHeld(),
+        operationIdentity: v3PublicationOperation({ owner: context.owner, runId: context.run_id, nonce: context.nonce,
+          writerGitSha: execFileSync("git", ["rev-parse", "HEAD"], { cwd: new URL("../..", import.meta.url), encoding: "utf8" }).trim() }),
+        log: fields => { persistence.appendEvent({ event_type: "v3_publication_state", ...fields }); persistence.flush(); },
+      });
+      resolvedAdapters = publicationTracking.adapters(resolvedAdapters);
+    }
     const scheduleByKey = new Map(publicationSchedule.entries.map((entry) => [entry.canonical_key, entry]));
     let nextSchedulePosition = 1;
     const executeOperation = async (operation, verifiedBodyCache = null) => {
@@ -3498,6 +3520,11 @@ export async function applyValidatedProposal({
       persistence.flush();
       await checkpoint("before_affected_index_publication");
       report({ message: progressMessage("index publication started"), completedObjects: counts.completed_writes, force: true });
+      const latestOperation = publicationTracking
+        ? globalOperations.find(operation => operation.key === generationDefinition.observations_timeseries_latest_key) : null;
+      if (latestOperation && globalOperations.at(-1) !== latestOperation) {
+        throw new Error("Tracked Integrity publication requires latest to be last in its frozen schedule");
+      }
       runState.global_index_finalization = await runCanonicalObservationsGlobalFinalizer({
         client: historyWriterClient,
         diagnosticEnvironment: runState.environment,
@@ -3509,9 +3536,15 @@ export async function applyValidatedProposal({
         affectedDaysUtc: affectedDays,
         absentAffectedDaysUtc: absentAffectedDays,
         maxKeys: indexConfig.max_keys || 1000,
-        hierarchyFinalizerAdapter: adapters.observationsHierarchyFinalizer,
+        hierarchyFinalizerAdapter: publicationTracking
+          ? options => (adapters.observationsHierarchyFinalizer ?? finalizeR2HistoryV2ObservationsManifestHierarchy)(
+            { ...options, adapters: resolvedAdapters })
+          : adapters.observationsHierarchyFinalizer,
+        afterHierarchy: latestOperation ? () => executeOperation(latestOperation) : null,
         finalizeExistingIndexes: async () => {
-          for (const operation of globalOperations) await executeOperation(operation);
+          for (const operation of globalOperations) {
+            if (operation !== latestOperation) await executeOperation(operation);
+          }
           return {
             status: "succeeded",
             mode: dedicatedSosProposal.dedicated ? "sos-light" : "canonical-preflight",
@@ -3608,6 +3641,7 @@ export async function applyValidatedProposal({
       || nextSchedulePosition !== publicationSchedule.total_positions + 1) {
       throw new Error(`Publication schedule execution incomplete: completed ${counts.completed_scheduled_objects}/${publicationSchedule.total_positions}`);
     }
+    if (publicationTracking) await publicationTracking.finish();
     progressState.status = "succeeded";
     progressState.current_phase = "canonical_apply_completed";
     progressState.current_day_utc = null;

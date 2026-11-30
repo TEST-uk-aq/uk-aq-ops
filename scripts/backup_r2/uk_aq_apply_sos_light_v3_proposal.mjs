@@ -1,5 +1,9 @@
 #!/usr/bin/env node
 /** Fixed-v3 SOS-light canonical apply bridge. */
+import { execFileSync } from "node:child_process";
+import {
+  beginFrozenV3Publication, publicationTrackingEnabled, v3PublicationOperation,
+} from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -60,7 +64,7 @@ export async function applyValidatedSosLightV3Proposal({
   requireNoSchema2PreparationExecution(runState);
   if (runState.execution_path !== "sos_light") throw new Error("Fixed-v3 bridge accepts SOS-light proposals only");
   const lockRunId = String(runState?.observations_global_operation_lock?.run_id || "").trim();
-  requireObservationsGlobalOperationLockContext({ env, expectedOwner: "integrity", expectedRunId: lockRunId });
+  const context = requireObservationsGlobalOperationLockContext({ env, expectedOwner: "integrity", expectedRunId: lockRunId });
   const originalOperation = integrityOriginalOperationForApply({ env, expectedRunId: lockRunId });
   try {
     if (!hasRequiredR2Config(r2)) throw new Error("SOS-light-v3 requires complete R2 configuration");
@@ -118,6 +122,15 @@ export async function applyValidatedSosLightV3Proposal({
       proposal,
       r2,
       adapters,
+      ...(publicationTrackingEnabled(env) ? { beginPublicationTracking: ({ planSha, log }) => {
+        if (!originalOperation) throw new Error("Tracked SOS-light APPLY requires the original lock assertion channel");
+        return beginFrozenV3Publication({
+          r2, proposal, planSha, log,
+          assertOwned: () => originalOperation.assertOriginalIntegrityOperationHeld(),
+          operationIdentity: v3PublicationOperation({ owner: context.owner, runId: context.run_id, nonce: context.nonce,
+            writerGitSha: execFileSync("git", ["rev-parse", "HEAD"], { cwd: new URL("../..", import.meta.url), encoding: "utf8" }).trim() }),
+        });
+      } } : {}),
     });
   } finally {
     await originalOperation?.complete();

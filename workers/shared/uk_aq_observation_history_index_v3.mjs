@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { encodeObservationHistoryIndexV3Json } from "./uk_aq_observation_history_index_v3_json.mjs";
 export { encodeObservationHistoryIndexV3Json };
 import { exactLeafFormatV3 } from "./uk_aq_observation_history_exact_leaf_format_v3.mjs";
+import { readV3RetainedPublicationProof } from "./uk_aq_observation_history_publication_state_v3.mjs";
 
 // Deliberately no environment switch or caller override. Compatible consumers,
 // original evidence and reconstruction require separate acceptance first.
@@ -2443,8 +2444,11 @@ function normalizeExternalReference(raw) {
       `External v3 reference lacks verified durable evidence: ${identity.key}`,
     );
   }
-  return { ...identity, verified: true, durable: true };
+  return { ...identity, verified: true, durable: true,
+    ...(raw.evidence_kind === "origin_verified" ? { evidence_kind: raw.evidence_kind } : {}) };
 }
+
+const retainedPublicationGuards = new WeakMap();
 
 function scheduleSha256(plan) {
   const payload = {
@@ -2457,6 +2461,7 @@ function scheduleSha256(plan) {
       plan.changed_order_prerequisite_edge_count,
     external_reference_count: plan.external_reference_count,
     external_references: canonicalArrayView(plan.external_references, identityDescriptor),
+    ...(plan.retained_references ? { retained_references: plan.retained_references, retained_basis: plan.retained_basis } : {}),
     entries: canonicalArrayView(plan.entries, (entry) => ({
       position: entry.position,
       key: entry.key,
@@ -2496,6 +2501,7 @@ function scheduleSha256(plan) {
 export function buildObservationHistoryIndexV3PublicationPlan({
   objects,
   externalReferences = [],
+  acceptedRetained = null,
   onProgress = null,
   onPhase = null,
 }) {
@@ -2531,6 +2537,21 @@ export function buildObservationHistoryIndexV3PublicationPlan({
     }
     externalByKey.set(reference.key, reference);
   }
+  const retainedByKey = new Map();
+  const retainedProof = acceptedRetained ? readV3RetainedPublicationProof(acceptedRetained) : null;
+  if (retainedProof) {
+    if (normalizedObjects.length !== 1 ||
+        normalizedObjects[0].key !== DEFAULT_OBSERVATION_HISTORY_INDEX_V3_LATEST_KEY) {
+      throw new Error("Retained authority is restricted to the latest-global publication");
+    }
+    for (const raw of retainedProof.references) {
+      const identity = identityDescriptor(raw);
+      if (externalByKey.has(identity.key) || byKey.has(identity.key) || retainedByKey.has(identity.key)) {
+        throw new Error(`Duplicate retained reference: ${identity.key}`);
+      }
+      retainedByKey.set(identity.key, { ...identity, evidence_kind: "retained_accepted" });
+    }
+  }
   const indegree = new Map(normalizedObjects.map((object) => [object.key, 0]));
   const outgoing = new Map(normalizedObjects.map((object) => [object.key, []]));
   let changedContentEdgeCount = 0;
@@ -2543,7 +2564,8 @@ export function buildObservationHistoryIndexV3PublicationPlan({
       for (const reference of references) {
         const changedReference = byKey.get(reference.key);
         const externalReference = externalByKey.get(reference.key);
-        const resolved = changedReference || externalReference;
+        const retained = relationship === "content dependency" ? retainedByKey.get(reference.key) : null;
+        const resolved = changedReference || externalReference || retained;
         if (!resolved) {
           throw new Error(
             `Missing required v3 publication ${relationship}: ${reference.key} -> ${object.key}`,
@@ -2642,15 +2664,16 @@ export function buildObservationHistoryIndexV3PublicationPlan({
     external_references: [...externalByKey.values()].sort((left, right) =>
       bytewiseCompare(left.key, right.key)
     ),
+    ...(retainedByKey.size ? { retained_basis: retainedProof.basis,
+      retained_references: [...retainedByKey.values()].sort((left, right) => bytewiseCompare(left.key, right.key)) } : {}),
     entries,
   };
   reportPhase?.("v3_schedule_hashing_start");
   const scheduleSha = scheduleSha256(plan);
   reportPhase?.("v3_schedule_hashing_complete");
-  return Object.freeze({
-    ...plan,
-    schedule_sha256: scheduleSha,
-  });
+  const result = Object.freeze({ ...plan, schedule_sha256: scheduleSha });
+  if (retainedByKey.size) retainedPublicationGuards.set(result, retainedProof.assertCurrent);
+  return result;
 }
 
 function validatePublicationPlan(plan) {
@@ -2766,6 +2789,12 @@ export async function finalizeObservationHistoryIndexV3Publication({
   const externalByKey = new Map(
     plan.external_references.map((entry) => [entry.key, entry]),
   );
+  const retainedByKey = new Map((plan.retained_references ?? []).map(entry => [entry.key, entry]));
+  if (retainedByKey.size) {
+    const assertCurrent = retainedPublicationGuards.get(plan);
+    if (!assertCurrent) throw new Error("Retained publication authority is not bound to the original operation");
+    await assertCurrent(plan.schedule_sha256);
+  }
   const unresolved = new Map();
   const dependants = new Map(plan.entries.map((entry) => [entry.key, []]));
   const ready = new PublicationPositionMinHeap();
@@ -2785,6 +2814,9 @@ export async function finalizeObservationHistoryIndexV3Publication({
         dependants.get(reference.key).push(entry);
         continue;
       }
+      const retained = relationship === "content dependency" && entry.key === DEFAULT_OBSERVATION_HISTORY_INDEX_V3_LATEST_KEY
+        ? retainedByKey.get(reference.key) : null;
+      if (retained && retained.byte_size === reference.byte_size && retained.sha256 === reference.sha256) continue;
       const externalDependency = externalByKey.get(reference.key);
       if (
         externalDependency?.verified !== true ||

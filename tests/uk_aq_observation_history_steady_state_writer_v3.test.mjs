@@ -4,7 +4,23 @@ import test from "node:test";
 
 import {
   buildObservationHistoryExactLeafIndexV3Latest as buildObservationHistoryIndexV3Latest,
+  encodeObservationHistoryIndexV3Json,
+  latestArtifactFromRoots,
+  scopedRootDescriptor,
 } from "../workers/shared/uk_aq_observation_history_exact_leaf_index_v3.mjs";
+import { buildObservationHistoryIndexV3PublicationPlan } from "../workers/shared/uk_aq_observation_history_index_v3.mjs";
+import { getObservationHistoryGeneration } from "../workers/shared/uk_aq_observation_history_generation.mjs";
+import { createV3PublicationState, v3PublicationOperation } from "../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
+import {
+  buildR2HistoryV2ObservationsMonthManifest, buildR2HistoryV2ObservationsMonthManifestKey,
+  buildR2HistoryV2ObservationsRootManifest, buildR2HistoryV2ObservationsYearManifest,
+  buildR2HistoryV2ObservationsYearManifestKey, serializeR2HistoryV2ObservationsAggregateManifest,
+} from "../workers/shared/uk_aq_r2_observations_manifest_hierarchy.mjs";
+import {
+  buildHistoryV2ConnectorManifest, buildHistoryV2ConnectorManifestKey, buildHistoryV2DayManifest, buildHistoryV2DayManifestKey,
+} from "../workers/shared/uk_aq_r2_history_canonical.mjs";
+import { createV3ParentPublicationBatch } from "../workers/uk_aq_prune_daily/v3_parent_publication_batch.mjs";
+import { verifyBaseline, verifyHistoricalAuthority } from "../scripts/operations/uk_aq_manage_observation_history_v3_publication.mjs";
 import {
   buildObservationHistoryV3SteadyStatePartition,
   createPruneDailyObservationHistoryV3RunLocalEvidenceCache,
@@ -98,6 +114,7 @@ function buildFixture({
   afterConnectorRelease = null,
   currentPollutantsFor = null,
   currentConnectorIdsFor = null,
+  unrelatedDayUtc = "2026-08-01",
 } = {}) {
   const events = [];
   const objects = new Map();
@@ -112,7 +129,7 @@ function buildFixture({
   const unrelated = buildObservationHistoryV3SteadyStatePartition({
     source: "integrity",
     rows: rows({
-      dayUtc: "2026-08-01",
+      dayUtc: unrelatedDayUtc,
       connectorId: 99,
       pollutantCode: "o3",
       timeseriesId: 9901,
@@ -1815,6 +1832,207 @@ test("unchanged strict latest references do not invoke Prune recovery", async ()
   });
   assert.equal(result.ok, true);
   assert.equal(recoveryCalls, 0);
+});
+
+function trackedFixtureOrigin(objects, onWrite = () => {}) {
+  const getObject = async ({ key }) => {
+    const body = objects.get(key);
+    return body ? { key, body, etag: `"${sha256(body)}"` } : { key, exists: false };
+  };
+  const state = createV3PublicationState({ r2: {}, assertOwned: async () => {}, getObject,
+    putConditional: async ({ key, body, if_match, if_none_match }) => {
+      const existing = await getObject({ key });
+      if (if_none_match) assert.equal(existing.exists, false);
+      else assert.equal(if_match, existing.etag);
+      objects.set(key, Buffer.from(body));
+      onWrite(key);
+      return await getObject({ key });
+    },
+  });
+  return { getObject, state };
+}
+
+function reviewFixturePartition(dayUtc, connectorId, pollutantCode, timeseriesId) {
+  return buildObservationHistoryV3SteadyStatePartition({
+    source: "prune_daily", rows: rows({ dayUtc, connectorId, pollutantCode, timeseriesId }),
+    writerLimits: LIMITS, targetWriterGitSha: TARGET_GIT_SHA, backedUpAtUtc: BACKED_UP_AT_UTC,
+  });
+}
+
+function reviewFixtureHierarchy(dayUtc, partitions) {
+  const generation = getObservationHistoryGeneration("v3");
+  const basePrefix = generation.observations_prefix;
+  const connectorManifests = partitions.map(({ canonical_pollutant_manifest: { payload } }) => {
+    const connectorId = payload.connector_id;
+    return buildHistoryV2ConnectorManifest({ domain: "observations", dayUtc, connectorId,
+      manifestKey: buildHistoryV2ConnectorManifestKey(basePrefix, dayUtc, connectorId),
+      pollutantManifests: [payload], writerGitSha: TARGET_GIT_SHA, backedUpAtUtc: BACKED_UP_AT_UTC });
+  });
+  const day = buildHistoryV2DayManifest({ domain: "observations", dayUtc,
+    manifestKey: buildHistoryV2DayManifestKey(basePrefix, dayUtc), connectorManifests,
+    writerGitSha: TARGET_GIT_SHA, backedUpAtUtc: BACKED_UP_AT_UTC });
+  const year = Number(dayUtc.slice(0, 4));
+  const month = dayUtc.slice(5, 7);
+  const monthKey = buildR2HistoryV2ObservationsMonthManifestKey(basePrefix, year, month);
+  const yearKey = buildR2HistoryV2ObservationsYearManifestKey(basePrefix, year);
+  const monthManifest = buildR2HistoryV2ObservationsMonthManifest({ basePrefix, year, month,
+    dayManifests: [{ day_utc: dayUtc, manifest_key: day.manifest_key, manifest_hash: day.manifest_hash }] });
+  const yearManifest = buildR2HistoryV2ObservationsYearManifest({ basePrefix, year,
+    monthManifests: [{ year, month, manifest_key: monthKey, content_hash: monthManifest.content_hash }] });
+  const root = buildR2HistoryV2ObservationsRootManifest({ basePrefix,
+    yearManifests: [{ year, manifest_key: yearKey, content_hash: yearManifest.content_hash }] });
+  const canonicalJson = manifest => ({ key: manifest.manifest_key, body: Buffer.from(JSON.stringify(manifest)) });
+  const aggregate = (key, payload) => ({ key, body: serializeR2HistoryV2ObservationsAggregateManifest(payload, { basePrefix }) });
+  return {
+    connectors: connectorManifests.map(canonicalJson),
+    parents: [canonicalJson(day), aggregate(monthKey, monthManifest),
+      aggregate(yearKey, yearManifest),
+      aggregate(generation.observations_root_key, root)],
+  };
+}
+
+test("incremental Prune keeps a same-day peer through staged parent publication", async () => {
+  const dayUtc = "2026-08-18";
+  const fixture = buildFixture({ unrelatedDayUtc: dayUtc });
+  const peer = reviewFixturePartition(dayUtc, 99, "o3", 9901);
+  const previous = reviewFixturePartition(dayUtc, 1, "o3", 103);
+  const changed = reviewFixturePartition(dayUtc, 1, "pm25", 101);
+  const beforeParents = reviewFixtureHierarchy(dayUtc, [previous, peer]).parents;
+  const { parents } = reviewFixtureHierarchy(dayUtc, [changed, peer]);
+  for (const { key, body } of beforeParents) fixture.objects.set(key, body);
+  const writes = [];
+  const { getObject: origin, state } = trackedFixtureOrigin(fixture.objects, key => {
+    if (key === fixture.latestKey) writes.push(key);
+  });
+  const before = await state.pin();
+  const baseline = await state.acceptBaseline(null, before, "a".repeat(64));
+  await state.setVerification(baseline, "incremental", "explicit TEST approval fixture");
+  await state.begin(v3PublicationOperation({ owner: "prune_daily", runId: "incremental-fixture", writerGitSha: TARGET_GIT_SHA }),
+    { kind: "scopes", scopes: [{ day_utc: "2026-08-18", connector_id: 1 }] });
+  const connectorPublication = finalizationEvidence({ dayUtc, connectorId: 1, pollutantCode: "pm25",
+    timeseriesId: 101, objects: fixture.objects });
+  const diagnostics = [];
+  const admissions = [];
+  let allowance = 15;
+  const writeParent = async ({ key, body, byte_size, sha256 }) => {
+    writes.push(key);
+    fixture.objects.set(key, body);
+    return { key, byte_size, sha256, verified: true, post_put_get_verified: true };
+  };
+  const parentBatch = createV3ParentPublicationBatch({
+    parentKeys: parents.map(({ key }) => key), latestKey: fixture.latestKey, publicationState: state,
+    getObject: async request => {
+      fixture.getCalls.push({ key: request.key });
+      return state.observe(await origin(request));
+    },
+    putIfChanged: writeParent, putObject: object => writeParent(object), assertOwned: async () => {}, log: () => {},
+    admit: (requests, locks) => {
+      admissions.push([requests, locks]);
+      if (locks > allowance) throw new Error("controlled budget stop");
+    },
+  });
+  const stageParent = async (parent, put) => {
+    await parentBatch.getObject(parent);
+    await put(parent);
+    assert.deepEqual((await parentBatch.getObject(parent)).body, parent.body);
+  };
+  const result = await runPruneDailyObservationHistoryV3RunFinalization({
+    ...fixture.options, publicationState: state, connectorPublications: [connectorPublication],
+    finalizeCanonicalDayManifests: async args => {
+      await stageParent(parents[0], parentBatch.putIfChanged);
+      return { ...await finalizeCanonicalDayV3(args), current_connector_ids: [1, 99], final_connector_ids: [1, 99] };
+    },
+    finalizeCanonicalAggregateManifests: async args => {
+      for (const parent of parents.slice(1)) await stageParent(parent, parentBatch.putObject);
+      return await fixture.options.finalizeCanonicalAggregateManifests(args);
+    },
+    diagnosticLog: (event, fields) => diagnostics.push({ event, fields }),
+    beforeLatestPublication: async (artifact, plan) => {
+      assert.throws(() => buildObservationHistoryIndexV3PublicationPlan({ objects: [artifact],
+        acceptedRetained: { references: before.registry.roots, assertCurrent: async () => {} } }), /authenticated publication-state/);
+      await assert.rejects(parentBatch.publishParents(artifact, plan), /controlled budget stop/);
+      assert.deepEqual(writes, []);
+      assert.equal((await state.inspect()).value.state, "dirty");
+      allowance = 16;
+      await parentBatch.publishParents(artifact, plan);
+    },
+    getObject: parentBatch.getObject,
+    putIfChanged: parentBatch.putIfChanged,
+  });
+  await parentBatch.finishLatest(result.v3_publication.latest_global);
+  assert.equal(result.ok, true);
+  assert.deepEqual(writes, [...parents.map(parent => parent.key), fixture.latestKey]);
+  assert.deepEqual(admissions, [[16, 16], [16, 16], [14, 11]]);
+  assert.equal((await state.inspect()).value.state, "clean");
+  const liveRoots = (await state.pin()).registry.roots;
+  const findRetained = roots => roots.find(root => root.key === fixture.unrelatedScopedKey);
+  assert.deepEqual(findRetained(liveRoots), findRetained(before.registry.roots));
+  assert.equal(fixture.getCalls.some(({ key }) => key === fixture.unrelatedScopedKey), false);
+  assert.equal(fixture.getCalls.filter(({ key }) => key === fixture.removedScopedKey).length, 1);
+  const { fields } = diagnostics.find(({ event }) => event === "latest_global_exact_v3_finalization_complete");
+  assert.equal(fields.accepted_historical_evidence_count, 1);
+  assert.equal(fields.latest_global_dependency_r2_get_count, 2);
+});
+
+test("baseline verifies the canonical source chain and a settled interruption's affected closure", async () => {
+  const dayUtc = "2026-08-18";
+  const partition = reviewFixturePartition(dayUtc, 1, "pm25", 101);
+  const { parents, connectors } = reviewFixtureHierarchy(dayUtc, [partition]);
+  const latest = buildObservationHistoryIndexV3Latest({ scopedHierarchies: [partition.v3_hierarchy] });
+  const artifacts = [...parents, ...connectors, partition.canonical_pollutant_manifest,
+    ...partition.v3_hierarchy.publication_objects, ...partition.file_intents, latest];
+  const objects = new Map(artifacts.map(({ key, body }) => [key, Buffer.from(body)]));
+  const { getObject, state } = trackedFixtureOrigin(objects);
+  const authority = await state.pin();
+  const strict = await state.acceptBaseline(null, authority, "a".repeat(64));
+  const valid = await verifyBaseline({ state, getObject, prior: strict });
+  assert.equal(valid.proof.verified_scoped_roots, 1);
+  assert.equal(valid.proof.verified_affected_closures, 0);
+
+  const { key: alignedKey } = partition.v3_hierarchy.scoped_manifest.payload.source_aligned_scoped_manifest;
+  const aligned = objects.get(alignedKey);
+  const fakeOrigin = new Map(objects);
+  fakeOrigin.set(alignedKey, Buffer.from("{}"));
+  const invalidating = trackedFixtureOrigin(fakeOrigin);
+  const operation = v3PublicationOperation({ owner: "prune_daily", runId: "review-interrupted", writerGitSha: TARGET_GIT_SHA });
+  const declaration = { kind: "scopes", scopes: [partition.scope] };
+  const finding = await verifyHistoricalAuthority({ ...invalidating, prior: strict, operationIdentity: async () => operation });
+  assert.equal(finding.status, "invalidated");
+  assert.match(finding.finding, /contradictory aligned source/);
+  await assert.rejects(invalidating.state.begin(operation, declaration), /locked recovery or baseline acceptance/);
+
+  const otherAligned = JSON.parse(aligned);
+  otherAligned.canonical_source_manifest.sha256 = "0".repeat(64);
+  const otherAlignedBody = Buffer.from(encodeObservationHistoryIndexV3Json(otherAligned));
+  const scoped = structuredClone(partition.v3_hierarchy.scoped_manifest.payload);
+  scoped.source_aligned_scoped_manifest = { key: alignedKey, sha256: sha256(otherAlignedBody), byte_size: otherAlignedBody.length };
+  const scopedBody = Buffer.from(encodeObservationHistoryIndexV3Json(scoped));
+  const generation = getObservationHistoryGeneration("v3");
+  const alternate = latestArtifactFromRoots([scopedRootDescriptor({ payload: scoped, key: scoped.key,
+    sha256: sha256(scopedBody), byte_size: scopedBody.length })], generation.observations_timeseries_index_prefix, latest.key);
+  const repinned = new Map(objects);
+  repinned.set(alignedKey, otherAlignedBody);
+  repinned.set(scoped.key, scopedBody);
+  repinned.set(latest.key, Buffer.from(alternate.body));
+  const repinnedOrigin = trackedFixtureOrigin(repinned);
+  const repinnedPrior = await repinnedOrigin.state.acceptBaseline(await repinnedOrigin.state.inspect(),
+    await repinnedOrigin.state.pin(), "b".repeat(64));
+  await assert.rejects(verifyBaseline({ ...repinnedOrigin, prior: repinnedPrior }), /does not authenticate the committed canonical/);
+
+  await state.begin(operation, declaration);
+  const dirty = await state.inspect();
+  const settlement = "reviewed settled PUT";
+  const reconciled = await verifyBaseline({ state, getObject, prior: dirty, settlement });
+  assert.equal(reconciled.proof.verified_affected_closures, 1);
+  assert.equal(reconciled.proof.closure_coverage, "declared_scopes");
+  assert.equal((await verifyBaseline({ state, getObject, prior: null })).proof.closure_coverage, "generation");
+  assert.deepEqual(objects.get(alignedKey), aligned);
+
+  const fileKey = partition.file_intents[0].key;
+  objects.set(fileKey, Buffer.from("overwritten child while parents were still current"));
+  assert.deepEqual(await state.pin(), authority);
+  await assert.rejects(verifyBaseline({ state, getObject, prior: dirty, settlement }), /canonical Parquet identity disagrees/);
+  await assert.rejects(verifyBaseline({ state, getObject, prior: null }), /canonical Parquet identity disagrees/);
 });
 
 test("a missing Prune latest dependency is not treated as recoverable", async () => {

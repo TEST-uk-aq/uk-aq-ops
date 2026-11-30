@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { sha256Hex } from "../shared/r2_sigv4.mjs";
+import { V3_STATE_TRANSITION_BUDGET } from "../shared/uk_aq_observation_history_publication_state_v3.mjs";
 
 function identifies(identity, expected) {
   return identity?.byte_size === expected.byte_size && identity?.sha256 === expected.sha256;
@@ -12,6 +13,7 @@ function verifiedPublication(result, expected) {
 
 export function createV3ParentPublicationBatch({
   parentKeys, latestKey, getObject, putIfChanged, putObject, assertOwned, admit, log, recordReused = () => {},
+  publicationState = null,
 }) {
   const order = new Map(parentKeys.map((key, index) => [key, index]));
   const staged = new Map();
@@ -98,7 +100,12 @@ export function createV3ParentPublicationBatch({
         throw new Error(`Publication is outside the admitted v3 latest plan: ${object.key}`);
       }
       await beginPublication(latestKey);
-      if (!approvedLatest.unchanged) return await putIfChanged(object);
+      if (!approvedLatest.unchanged) {
+        if (!publicationState) return await putIfChanged(object);
+        const result = await publicationState.publishLatest(object);
+        recordReused(object); // Retain the exact published bytes for the original handover.
+        return result;
+      }
       await verifyReadback(approvedLatest);
       recordReused(object);
       return { key: latestKey, byte_size: object.byte_size, sha256: object.sha256,
@@ -107,7 +114,7 @@ export function createV3ParentPublicationBatch({
     putObject(object) {
       return stage(object, putObject, 2); // Aggregate PUT and exact GET.
     },
-    async publishParents(latest) {
+    async publishParents(latest, { allowedChanges, planSha } = {}) {
       if (applying) throw new Error("V3 parent batch was already admitted");
       if (preparationError) throw preparationError;
       const complete = latest?.key === latestKey && predecessors.get(latestKey) &&
@@ -119,19 +126,35 @@ export function createV3ParentPublicationBatch({
       }
       // These origin GETs finish before the remaining allowance is calculated.
       for (const [key, expected] of predecessors) {
-        const { identity } = await readPredecessor({ key });
+        const { identity, object } = await readPredecessor({ key });
         if (!isDeepStrictEqual(identity, expected)) throw new Error(`V3 batch predecessor changed: ${key}`);
+        if (publicationState && object) publicationState.assertPredecessorObject(object);
+        const planned = staged.get(key);
+        if (publicationState && planned?.requestBound > 0) {
+          await publicationState.assertParentDelta(key, planned.object.body, object ?? null);
+        }
       }
       const latestUnchanged = identifies(predecessors.get(latestKey), latest);
       const remainingRequests = [...staged.values()].reduce(
-        (count, entry) => count + entry.requestBound, latestUnchanged ? 2 : 4,
+        (count, entry) => count + entry.requestBound, latestUnchanged ? 2 : publicationState ? 3 : 4,
       );
       // Unchanged latest needs an exact GET and the existing durability GET.
       // Changed latest needs HEAD/PUT/verified GET and the durability GET.
       const remainingLockChecks = [...staged.values()].filter(entry => entry.requestBound > 0).length + 1;
       const latestBody = Buffer.from(latest.body);
       await assertOwned();
-      admit(remainingRequests, remainingLockChecks);
+      if (publicationState) {
+        const { requests, lockChecks } = V3_STATE_TRANSITION_BUDGET;
+        // Include both control transitions and the assertion between them
+        // and the first parent/latest mutation.
+        const extraLockChecks = (latestUnchanged ? 0 : 1) + (publicationState.incremental ? 1 : 0);
+        admit(remainingRequests + 2 * requests, remainingLockChecks + 2 * lockChecks + 1 + extraLockChecks);
+        const rootKey = parentKeys.at(-1);
+        const canonical_root = staged.get(rootKey)?.object ?? { key: rootKey, ...predecessors.get(rootKey) };
+        await publicationState.prepare({ canonical_root, latest_global: latest, plan_sha256: planSha, authorizedChanges: allowedChanges });
+        await assertOwned();
+        admit(remainingRequests + requests, remainingLockChecks + lockChecks + extraLockChecks);
+      } else admit(remainingRequests, remainingLockChecks);
       applying = true;
       log("admitted", { remaining_r2_request_bound: remainingRequests,
         remaining_lock_check_bound: remainingLockChecks,
@@ -141,7 +164,8 @@ export function createV3ParentPublicationBatch({
           recordReused(entry.object);
         } else {
           await beginPublication(key);
-          const result = await entry.put(entry.object);
+          const write = () => entry.put(entry.object);
+          const result = publicationState ? await publicationState.mutate([key], write) : await write();
           if (result?.ok === false) throw new Error(`V3 parent PUT failed: ${key}`);
           if (entry.put === putIfChanged && result?.status !== "skipped_unchanged") {
             if (!verifiedPublication(result, entry.object)) {
@@ -165,6 +189,7 @@ export function createV3ParentPublicationBatch({
       }
       lastVerified = latestKey;
       await assertOwned();
+      if (publicationState) await publicationState.finish({ requireObserved: true });
     },
     get attemptedKey() { return attemptedKey; },
     get lastVerified() { return lastVerified; },
