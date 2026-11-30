@@ -18,6 +18,9 @@ DEFAULT_CONFIG_VERSION = 1
 DEFAULT_SCHEDULER_NAME = "uk-aq-cron-scheduler-ops"
 DEFAULT_TIMEZONE = "UTC"
 DEFAULT_GITHUB_REF = "main"
+RETRY_JOB_KEY = "uk_aq_observs_partition_maintenance"
+RETRY_WORKFLOW_FILE = "uk_aq_observs_partition_maintenance.yml"
+SCHEDULER_SLOT_INPUT = "scheduler_due_at"
 DEFAULT_CLOUD_RUN_METHOD = "POST"
 DEPLOYMENT_PENDING_CLOUD_RUN_URL = "https://deployment-pending.invalid/run"
 DEPLOYMENT_PENDING_WORKER_HTTP_URL = "https://deployment-pending.invalid/scheduler/run"
@@ -68,6 +71,7 @@ SQL_COLUMNS = [
     "dry_run",
     "notes",
     "recovery_lookback_minutes",
+    "github_dispatch_retry_enabled",
 ]
 
 
@@ -279,6 +283,7 @@ def validate_job(job_key: str, raw_job: Any) -> dict[str, Any]:
         "dry_run",
         "notes",
         "recovery_lookback_minutes",
+        "github_dispatch_retry_enabled",
     }
     unknown_keys = sorted(set(raw_job) - allowed_keys)
     if unknown_keys:
@@ -299,6 +304,13 @@ def validate_job(job_key: str, raw_job: Any) -> dict[str, Any]:
         raise JobsConfigError(f"Invalid recovery_lookback_minutes for {job_key}: expected 0–360")
     if lookback and target_type != "github_workflow":
         raise JobsConfigError(f"Recovery requires a GitHub workflow target for {job_key}")
+
+    retry_enabled = require_bool(
+        raw_job.get("github_dispatch_retry_enabled", False),
+        f"scheduler_jobs.github_dispatch_retry_enabled for {job_key}",
+    )
+    if retry_enabled and (job_key != RETRY_JOB_KEY or target_type != "github_workflow"):
+        raise JobsConfigError(f"GitHub dispatch retries are unavailable for {job_key}")
 
     job = {
         "job_key": trim_text(job_key),
@@ -321,6 +333,7 @@ def validate_job(job_key: str, raw_job: Any) -> dict[str, Any]:
         "dry_run": dry_run,
         "notes": notes,
         "recovery_lookback_minutes": lookback,
+        "github_dispatch_retry_enabled": retry_enabled,
         "cloud_run_url_managed_by_deploy": False,
         "worker_http_url_managed_by_deploy": False,
     }
@@ -357,6 +370,10 @@ def validate_job(job_key: str, raw_job: Any) -> dict[str, Any]:
             raw_job.get("github_inputs"),
             f"scheduler_jobs.github_inputs for {job_key}",
         )
+        if retry_enabled and job["github_workflow_file"] != RETRY_WORKFLOW_FILE:
+            raise JobsConfigError(f"GitHub dispatch retries require {RETRY_WORKFLOW_FILE} for {job_key}")
+        if job_key == RETRY_JOB_KEY and SCHEDULER_SLOT_INPUT in (raw_job.get("github_inputs") or {}):
+            raise JobsConfigError(f"GitHub input {SCHEDULER_SLOT_INPUT} is reserved for the scheduler")
     elif target_type == "cloud_run":
         forbidden = (github_fields | worker_http_fields) & set(raw_job)
         if forbidden:
@@ -468,9 +485,10 @@ def sql_literal(value: Any) -> str:
 
 
 def render_upsert_statement(job: dict[str, Any]) -> str:
-    columns = SQL_COLUMNS + ["updated_at"]
+    columns = SQL_COLUMNS + ["github_dispatch_retry_generation", "updated_at"]
     timestamp = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')" if job["recovery_lookback_minutes"] else "current_timestamp"
-    values = [job[column] for column in SQL_COLUMNS] + [SqlExpression(timestamp)]
+    generation = SqlExpression("lower(hex(randomblob(16)))") if job["github_dispatch_retry_enabled"] else None
+    values = [job[column] for column in SQL_COLUMNS] + [generation, SqlExpression(timestamp)]
     insert_values = ",\n  ".join(sql_literal(value) for value in values)
 
     cloud_run_url_update = (
@@ -486,13 +504,13 @@ def render_upsert_statement(job: dict[str, Any]) -> str:
         if job.get("worker_http_url_managed_by_deploy")
         else "  worker_http_url = excluded.worker_http_url"
     )
-    # Only uninterrupted matching policy is evidence that a past slot was eligible.
-    recovery_config = (
+    # Keep recovery timestamps and retry generations only for continuous policy.
+    target_config = (
         "enabled", "dry_run", "target_type", "cron_expr", "timezone", "github_repo",
-        "github_workflow_file", "github_ref", "github_inputs_json", "recovery_lookback_minutes",
+        "github_workflow_file", "github_ref", "github_inputs_json",
     )
-    same_recovery_config = " and ".join(
-        f"scheduler_jobs.{column} is excluded.{column}" for column in recovery_config
+    same_target_config = " and ".join(
+        f"scheduler_jobs.{column} is excluded.{column}" for column in target_config
     )
     update_lines = [
         "  enabled = excluded.enabled",
@@ -513,8 +531,15 @@ def render_upsert_statement(job: dict[str, Any]) -> str:
         "  dry_run = excluded.dry_run",
         "  notes = excluded.notes",
         "  recovery_lookback_minutes = excluded.recovery_lookback_minutes",
-        "  updated_at = case when excluded.recovery_lookback_minutes > 0 and "
-        + same_recovery_config + " then scheduler_jobs.updated_at else excluded.updated_at end",
+        "  github_dispatch_retry_enabled = excluded.github_dispatch_retry_enabled",
+        "  github_dispatch_retry_generation = case when excluded.github_dispatch_retry_enabled = 1"
+        " and scheduler_jobs.github_dispatch_retry_enabled = 1"
+        " and scheduler_jobs.github_dispatch_retry_generation is not null and "
+        + same_target_config
+        + " then scheduler_jobs.github_dispatch_retry_generation else excluded.github_dispatch_retry_generation end",
+        "  updated_at = case when excluded.recovery_lookback_minutes > 0"
+        " and scheduler_jobs.recovery_lookback_minutes = excluded.recovery_lookback_minutes and "
+        + same_target_config + " then scheduler_jobs.updated_at else excluded.updated_at end",
     ]
 
     statement_lines = [
@@ -548,7 +573,7 @@ def build_expected_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
         "config_version": manifest["config_version"],
         "scheduler_name": manifest["scheduler_name"],
         "job_count": manifest["job_count"],
-        "scheduler_jobs_required_columns": SQL_COLUMNS + ["updated_at"],
+        "scheduler_jobs_required_columns": SQL_COLUMNS + ["github_dispatch_retry_generation", "updated_at"],
         "jobs": [
             {column: job[column] for column in SQL_COLUMNS}
             for job in manifest["jobs"]

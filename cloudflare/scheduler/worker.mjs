@@ -1,5 +1,8 @@
 import { jsonResponse, logJson, nowIso, readSecret } from "./shared.mjs";
 import { retryD1 } from "./d1.mjs";
+import {
+  dispatchInitialGitHubAttempt, githubRetryPolicy, initialGitHubRetrySlot, processGitHubRetrySlot,
+} from "./github_retries.mjs";
 
 export const SCHEDULER_NAME = "uk-aq-cron-scheduler-ops";
 export const WORKER_NAME = "uk-aq-cron-scheduler-ops";
@@ -371,6 +374,8 @@ function parseSchedulerJobRow(row) {
     timezone,
     dry_run: dryRun,
     notes: trimText(row.notes) || null,
+    github_dispatch_retry_enabled: row.github_dispatch_retry_enabled ?? 0,
+    github_dispatch_retry_generation: row.github_dispatch_retry_generation ?? null,
   };
 
   if (targetType === "github_workflow") {
@@ -494,6 +499,13 @@ export function createSchedulerStore(db) {
     );
   }
 
+  const retryPolicyGuard = `exists (
+    select 1 from scheduler_jobs j
+    where j.job_key = scheduler_dispatches.job_key and j.enabled = 1 and j.dry_run = 0
+      and j.github_dispatch_retry_enabled = 1
+      and j.github_dispatch_retry_generation = scheduler_dispatches.retry_generation
+  )`;
+
   return {
     async claimMinute(run) {
       const { row, owned } = await writeClaim(
@@ -526,19 +538,20 @@ export function createSchedulerStore(db) {
                 github_repo, github_workflow_file, github_ref, github_inputs_json,
                 cloud_run_url, cloud_run_method, cloud_run_headers_json, cloud_run_body_json,
                 worker_http_url, worker_http_secret_binding, worker_http_body_json,
-                dry_run, recovery_lookback_minutes, updated_at
+                dry_run, recovery_lookback_minutes, updated_at,
+                github_dispatch_retry_enabled, github_dispatch_retry_generation
          from scheduler_jobs where enabled = 1 order by job_key`,
         [], context, "list_jobs",
       );
     },
 
-    async claimDispatch(claim, context, recoveryPolicy) {
+    async claimDispatch(claim, context, recoveryPolicy, retrySlot) {
       const values = [
         claim.job_key, claim.due_at, claim.claimed_at, claim.target_type, claim.dry_run,
       ];
       // For recovery the policy read and claim can span a config sync. Recheck it
       // in the INSERT itself so a stale policy cannot authorise a new claim.
-      const insertion = recoveryPolicy
+      let insertion = recoveryPolicy
         ? `select ?, ?, ?, ?, ?, 'claimed', 'recovery_checking_history', input.token
            from scheduler_jobs, (select ? as job_key, ? as updated_at, ? as lookback, ? as token) input
            where scheduler_jobs.job_key = input.job_key and enabled = 1 and dry_run = 0
@@ -548,9 +561,24 @@ export function createSchedulerStore(db) {
       if (recoveryPolicy) {
         values.push(claim.job_key, recoveryPolicy.updated_at, recoveryPolicy.recovery_lookback_minutes);
       }
+      let retryColumns = "";
+      if (retrySlot) {
+        retryColumns = `, retry_generation, retry_state, retry_deadline_at, retry_next_at,
+                        retry_write_token, retry_attempts_json, retry_reason`;
+        insertion = `select ?, ?, ?, ?, ?, 'claimed', null, input.token, input.generation,
+                            'submitting', input.deadline, input.next_at, input.write_token,
+                            input.attempts, 'initial_submission_claimed'
+                     from scheduler_jobs j, (select ? as job_key, ? as generation, ? as deadline,
+                          ? as next_at, ? as write_token, ? as attempts, ? as token) input
+                     where j.job_key = input.job_key and j.enabled = 1 and j.dry_run = 0
+                       and j.github_dispatch_retry_enabled = 1
+                       and j.github_dispatch_retry_generation = input.generation`;
+        values.push(claim.job_key, retrySlot.retry_generation, retrySlot.retry_deadline_at,
+          retrySlot.retry_next_at, retrySlot.retry_write_token, retrySlot.retry_attempts_json);
+      }
       const { row, owned } = await writeClaim(
         `insert into scheduler_dispatches (
-          job_key, due_at, claimed_at, target_type, dry_run, dispatch_status, reason, claim_token
+          job_key, due_at, claimed_at, target_type, dry_run, dispatch_status, reason, claim_token${retryColumns}
         ) ${insertion}
         on conflict(job_key, due_at) do nothing`,
         values,
@@ -566,6 +594,48 @@ export function createSchedulerStore(db) {
       return transition("scheduler_dispatches", dispatchId, "dispatch_status", "claimed", patch, {
         ...context, dispatch_id: dispatchId, phase: "update_dispatch",
       });
+    },
+
+    listGitHubRetrySlots(now, context) {
+      return read(
+        `select id, job_key, due_at, retry_generation, retry_state, retry_deadline_at, retry_next_at,
+                retry_write_token, retry_attempts_json, retry_reason
+         from scheduler_dispatches
+         where retry_state in ('pending', 'submitting') and retry_next_at <= ?
+         order by retry_next_at, due_at limit 8`,
+        [now], context, "list_github_retries",
+      );
+    },
+
+    async updateGitHubRetry(slot, patch, context, claiming = false) {
+      const token = crypto.randomUUID();
+      const fields = Object.keys(patch);
+      const values = Object.values(patch);
+      const reconcile = async () => {
+        // The base D1 binding reads from the primary without a replica session.
+        const row = await dbFirst(schedulerDb,
+          "select retry_write_token from scheduler_dispatches where id = ?", [slot.id]);
+        if (row?.retry_write_token === slot.retry_write_token) return undefined;
+        return row?.retry_write_token === token;
+      };
+      const updated = await retryD1(
+        async () => {
+          const guard = claiming ? `and retry_state = 'pending'
+            and retry_next_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            and retry_deadline_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+            and ${retryPolicyGuard}` : "";
+          const result = await dbRun(schedulerDb,
+            `update scheduler_dispatches set ${fields.map((field) => `${field} = ?`).join(", ")},
+                     retry_write_token = ?
+             where id = ? and retry_write_token = ? ${guard}`,
+            [...values, token, slot.id, slot.retry_write_token],
+          );
+          return result.changes === 1;
+        },
+        { ...context, dispatch_id: slot.id, phase: claiming ? "claim_github_retry" : "update_github_retry" },
+        reconcile,
+      );
+      return updated ? { ...slot, ...patch, retry_write_token: token } : null;
     },
 
     finishRun(runId, patch, context) {
@@ -847,8 +917,10 @@ export async function dispatchDueJobsForWindow(
     const jobContext = { scheduler_name: SCHEDULER_NAME, ...context, job_key: trimText(rawJob?.job_key) };
     let job;
     let dueTimes;
+    let retryGeneration;
     try {
       job = parseSchedulerJobRow(rawJob);
+      retryGeneration = githubRetryPolicy(job);
       dueTimes = dueSlotsForJob(job, windowStartMs, windowEndMs);
     } catch {
       summary.jobs_failed += 1;
@@ -861,12 +933,18 @@ export async function dispatchDueJobsForWindow(
       const slotContext = { ...jobContext, due_at: dueAt };
       let phase = "claim_dispatch";
       try {
-        const dispatchId = await store.claimDispatch(dispatchClaim(job, dueAt), slotContext);
+        const claim = dispatchClaim(job, dueAt);
+        const retrySlot = retryGeneration ? initialGitHubRetrySlot(retryGeneration, dueAt, claim.claimed_at) : null;
+        const dispatchId = await store.claimDispatch(claim, slotContext, undefined, retrySlot);
         if (!dispatchId) continue;
 
         summary.jobs_claimed += 1;
         phase = "update_dispatch";
-        const status = await submitDispatch(store, dispatchId, job, env, slotContext);
+        const status = retrySlot
+          ? await dispatchInitialGitHubAttempt(
+            store, { ...retrySlot, id: dispatchId }, job, env, slotContext, githubWorkflowRequest,
+          )
+          : await submitDispatch(store, dispatchId, job, env, slotContext);
         if (status === "dispatched") summary.jobs_dispatched += 1;
         if (status === "failed") summary.jobs_failed += 1;
       } catch (error) {
@@ -940,6 +1018,44 @@ async function recoverMissedDispatch(store, jobs, env, context, failures, nowMs)
   }
 }
 
+async function retryGitHubDispatches(store, jobs, env, context, failures) {
+  let slots;
+  try {
+    slots = await store.listGitHubRetrySlots(nowIso(), context);
+  } catch (error) {
+    failures.push(logSchedulerFailure(error, context, "list_github_retries"));
+    return;
+  }
+  for (const slot of slots) {
+    const slotContext = { ...context, job_key: slot.job_key, due_at: slot.due_at };
+    let submitted = false;
+    try {
+      const rawJob = jobs.find((row) => row.job_key === slot.job_key);
+      const { patch, submit } = await processGitHubRetrySlot(
+        store, slot, rawJob && parseSchedulerJobRow(rawJob), env, slotContext, githubWorkflowRequest,
+      );
+      if (submit) {
+        submitted = true;
+        await submit();
+        return;
+      }
+      if (patch && await store.updateGitHubRetry(slot, patch, slotContext)) {
+        logJson(WORKER_NAME, "scheduler_github_retry_decision", {
+          ...slotContext,
+          dispatch_id: slot.id,
+          disposition: patch.retry_state ?? slot.retry_state,
+          reason: patch.retry_reason,
+          next_eligible_at: patch.retry_next_at,
+          github_run_id: patch.retry_github_run_id ?? null,
+        });
+      }
+    } catch (error) {
+      failures.push(logSchedulerFailure(error, slotContext, "github_retry"));
+      if (submitted) return;
+    }
+  }
+}
+
 export async function runScheduler(
   store,
   env = {},
@@ -987,6 +1103,7 @@ export async function runScheduler(
     const jobs = await store.listEnabledJobs(context);
     summary = await dispatchDueJobsForWindow(store, jobs, env, window.startMs, window.endMs, context, failures);
     await recoverMissedDispatch(store, jobs, env, context, failures, Date.now());
+    await retryGitHubDispatches(store, jobs, env, context, failures);
   } catch (error) {
     fatal = error;
     failures.push(logSchedulerFailure(error, context, "evaluate_minute"));

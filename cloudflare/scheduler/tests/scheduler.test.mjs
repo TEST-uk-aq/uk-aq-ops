@@ -73,6 +73,10 @@ function createMemorySchedulerStore({ jobs = [], previousRuns = [] } = {}) {
       return state.jobs.filter((job) => Number(job.enabled) === 1).map((job) => ({ ...job }));
     },
 
+    async listGitHubRetrySlots() {
+      return [];
+    },
+
     async claimDispatch(claim) {
       const duplicate = state.dispatches.find(
         (dispatch) => dispatch.job_key === claim.job_key && dispatch.due_at === claim.due_at,
