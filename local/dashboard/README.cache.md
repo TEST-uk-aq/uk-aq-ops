@@ -188,10 +188,12 @@ git switch main
 git merge --ff-only origin/main
 .venv/bin/python3 -m py_compile \
   local/dashboard/server/uk_aq_dashboard_{api_core,cache,cache_refresh,rolling_cache}.py
-launchctl kickstart -k "gui/$(id -u)/co.uk.chronicillnesschannel.aq.dashboard-cache.test"
-launchctl kickstart -k "gui/$(id -u)/co.uk.chronicillnesschannel.aq.dashboard.test"
+launchctl kickstart -k "gui/$(id -u)/uk.co.ukaq.dashboard-cache.test"
+launchctl kickstart -k "gui/$(id -u)/uk.co.ukaq.dashboard.test"
 tail -F logs/dashboard_cache_test.log logs/dashboard_test.log
 ```
+
+These are the installed MacBook Pro TEST LaunchAgent labels, verified by the operator on 30 November 2026. The older `co.uk.chronicillnesschannel.aq.*` plist templates elsewhere in this runbook are legacy installation examples, not the labels of the currently installed services. Do not bootstrap a second copy alongside the existing agents. Use `launchctl list | grep -i dashboard` to confirm the installed labels before restarting.
 
 Record the previously deployed revision before updating. For rollback, restore
 the frontend and Python files from that approved revision together and restart
