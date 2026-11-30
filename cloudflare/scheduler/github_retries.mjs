@@ -108,9 +108,9 @@ async function noGitHubAcceptance(response) {
   };
 }
 
-async function submitGitHubAttempt(request, job, slot) {
+async function submitGitHubAttempt(request, job, slot, { original = false } = {}) {
   const submittedAt = nowIso();
-  if (slot.retry_deadline_at <= submittedAt) {
+  if (!original && slot.retry_deadline_at <= submittedAt) {
     return { classification: "deadline_before_submission" };
   }
   let response;
@@ -231,7 +231,7 @@ async function prepareRequest(githubWorkflowRequest, job, env) {
 
 export async function dispatchInitialGitHubAttempt(store, slot, job, env, context, githubWorkflowRequest) {
   const request = await prepareRequest(githubWorkflowRequest, job, env);
-  const result = request ? await submitGitHubAttempt(request, job, slot)
+  const result = request ? await submitGitHubAttempt(request, job, slot, { original: true })
     : { classification: "dispatch_configuration_invalid_or_unavailable" };
   return recordGitHubAttempt(store, slot, JSON.parse(slot.retry_attempts_json), result, context);
 }
