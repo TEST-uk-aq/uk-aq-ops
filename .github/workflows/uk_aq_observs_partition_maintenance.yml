@@ -1,4 +1,5 @@
 name: UK AQ Observs Partition Maintenance
+run-name: ${{ inputs.scheduler_due_at != '' && format('Observs partition maintenance · {0}', inputs.scheduler_due_at) || 'UK AQ Observs Partition Maintenance' }}
 
 on:
   workflow_dispatch:
@@ -8,6 +9,10 @@ on:
         required: false
         default: false
         type: boolean
+      scheduler_due_at:
+        description: "Reserved for the Ops scheduler. Leave empty for an ordinary manual run."
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -40,6 +45,7 @@ jobs:
       DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
       DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
       DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+      INPUT_SCHEDULER_DUE_AT: ${{ inputs.scheduler_due_at }}
       INPUT_DROP_DRY_RUN: ${{ github.event.inputs.drop_dry_run == 'true' && 'true' || '' }}
 
     steps:

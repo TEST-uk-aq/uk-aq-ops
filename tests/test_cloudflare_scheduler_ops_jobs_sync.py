@@ -231,7 +231,7 @@ class CloudflareSchedulerOpsJobsSyncTests(unittest.TestCase):
             self.assertEqual(len(manifest["jobs"]), 16)
             self.assertEqual(
                 set(manifest["scheduler_jobs_required_columns"]),
-                set(sync_jobs.SQL_COLUMNS + ["updated_at"]),
+                set(sync_jobs.SQL_COLUMNS + ["github_dispatch_retry_generation", "updated_at"]),
             )
             self.assertEqual(
                 manifest["deployment_managed_cloud_run_url_job_keys"],

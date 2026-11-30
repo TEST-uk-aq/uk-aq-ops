@@ -390,3 +390,170 @@ allow any already claimed recovery to settle. If necessary, roll back to the
 recorded deployed Worker version and revert the Ops code/workflows through
 the normal TEST release process. Keep the additive columns and indexes,
 and retain all dispatch/minute receipts for operator reconciliation.
+
+## Bounded GitHub dispatch retries in TEST
+
+This rollout operates the
+[central scheduler reliability contract](https://github.com/TEST-uk-aq/uk-aq-system-docs/blob/ac9dc0d76c424a35ed3b4e68d3f2d1730b65f7af/system_docs/scheduling/ops_scheduler_reliability_contract.md#bounded-transient-github-dispatch-retries-approved-future-test-30-november-2026).
+The only initial opt-in is `github_dispatch_retry_enabled = true` in the
+TEST `[jobs.uk_aq_observs_partition_maintenance]` entry. An omitted setting
+defaults to off. Keep the configured ref on the version that supplies
+`scheduler_due_at` to the fenced entry point. That input is reserved for the
+scheduler and the duplicate-admission exercise below. Ordinary manual
+maintenance leaves it empty.
+
+### Apply, deploy and activate
+
+These are operator steps for authorised TEST operation. The source PRs
+implement the change with the policy disabled.
+
+1. Merge the reviewed TEST Schema PR. From the TEST Ops repository root, with
+   the established TEST Cloudflare credentials and the reviewed TEST Schema
+   checkout next to it, apply the D1 migration once. The 24 November D1
+   reliability migration is a prerequisite.
+
+   ```bash
+   npx --yes wrangler@4.130.0 d1 execute uk_aq_cron_scheduler_ops_db \
+     --remote --config cloudflare/scheduler/wrangler.toml \
+     --file ../uk-aq-schema/schemas/migrations/20261130_001_cloudflare_d1_ops_github_dispatch_retries.sql
+   npx --yes wrangler@4.130.0 d1 execute uk_aq_cron_scheduler_ops_db \
+     --remote --config cloudflare/scheduler/wrangler.toml \
+     --command "select job_key, github_dispatch_retry_enabled, github_dispatch_retry_generation from scheduler_jobs where job_key = 'uk_aq_observs_partition_maintenance'; select retry_state, retry_attempts_json from scheduler_dispatches limit 0;"
+   ```
+
+   Verify the policy is `0` and its generation is `NULL`.
+
+2. Use the approved administrative connection URL for the **TEST Obs AQI DB**
+   in `TEST_OBS_AQIDB_ADMIN_URL`. Apply and verify the execution-claim
+   migration. This migration refreshes the PostgREST schema cache.
+
+   ```bash
+   psql "$TEST_OBS_AQIDB_ADMIN_URL" -X -v ON_ERROR_STOP=1 \
+     -f ../uk-aq-schema/schemas/migrations/20261130_002_obs_aqidb_partition_maintenance_claim.sql
+   psql "$TEST_OBS_AQIDB_ADMIN_URL" -X -v ON_ERROR_STOP=1 \
+     -c "select to_regclass('uk_aq_observs.observs_partition_maintenance_claims'), has_function_privilege('service_role', 'uk_aq_public.uk_aq_rpc_observs_claim_partition_maintenance(timestamptz,text,integer)', 'EXECUTE'), has_function_privilege('authenticated', 'uk_aq_public.uk_aq_rpc_observs_claim_partition_maintenance(timestamptz,text,integer)', 'EXECUTE');"
+   ```
+
+   Expect the table, `t` and `f` respectively.
+
+3. Merge the reviewed TEST Ops PR only after both schemas are ready. The merge
+   publishes the workflow on the configured `main` ref and triggers **Deploy
+   UK AQ Ops Cloudflare Cron Scheduler**. Verify the run for the merge commit
+   passed the D1 prerequisite check and deployed successfully. If a manual
+   rerun is needed, use `gh workflow run uk_aq_cloudflare_scheduler_ops_deploy.yml
+   --repo TEST-uk-aq/uk-aq-ops --ref main`. The config-sync push job validates
+   source-only changes when `jobs.toml` is unchanged.
+4. Sync the baseline TEST configuration explicitly with
+   `gh workflow run uk_aq_cloudflare_scheduler_ops_config_sync.yml --repo TEST-uk-aq/uk-aq-ops --ref main`.
+   Wait for its D1 verification and confirm the policy is still off. Verify
+   ordinary scheduler minutes before activation.
+5. In a separately reviewed TEST configuration change, add only
+   `github_dispatch_retry_enabled = true` to the maintenance job in TEST
+   `cloudflare/scheduler/jobs.toml`. Leave the schedule, inputs and recovery
+   look-back as configured. The push to TEST `main` syncs changed TOML, or use
+   the explicit sync command from step 4 if that run needs a manual rerun.
+   Verify D1 shows `1` and a 32-character generation. A config sync that
+   leaves the job unchanged preserves the generation. Disablement or a change
+   to the dispatch configuration invalidates pending retry eligibility.
+
+### TEST acceptance and evidence
+
+Use separate scheduled days for the exercises below. Plan the slots ahead of
+03:00 UTC and record the TEST Worker version, original UTC due time, pertinent
+D1 rows, Actions run IDs, and maintenance report for each exercise. Keep the
+per-environment schedule and maintenance behaviour as configured.
+
+1. Let the first ordinary 03:00 UTC slot after activation run without fault
+   instrumentation. Expect a single D1 dispatch row with initial HTTP 204,
+   `retry_state = 'accepted'`, and one attempt. Match the Actions run named
+   `Observs partition maintenance · <due_at>` to one claim row and an
+   `admitted` log. Verify the real maintenance report and its ordinary
+   Supabase Daily Task Health result. HTTP 204 records request acceptance.
+2. On a separate day, use an operator-reviewed temporary TEST Worker build.
+   In `submitGitHubAttempt` in `github_retries.mjs`, scope the change to the
+   exact planned `slot.due_at` and the first attempt (the attempt JSON array
+   has length 1). Replace the boundary fetch result with a 503 for that
+   submission so it cannot reach GitHub. Let subsequent submissions use the
+   real fetch. Deploy the temporary build to TEST only through the existing
+   deploy workflow with
+   `gh workflow run uk_aq_cloudflare_scheduler_ops_deploy.yml --repo TEST-uk-aq/uk-aq-ops --ref "$TEST_FAULT_BRANCH"`.
+   Expect an initial 503 in D1, a
+   next-eligible timestamp at or after 03:02 UTC, an unfiltered Actions
+   history read, then a **real** retry POST and one admitted maintenance
+   execution. The original 503 remains in the legacy receipt, and the
+   retry ledger contains the HTTP 204 acceptance. Restore the reviewed
+   `main` Worker after the exercise.
+3. Where approved, use the same one-slot, first-attempt scope on a new day
+   to forward the real first POST and discard its 204 by throwing a simulated
+   transport error. Keep the Actions history read real. Expect original
+   submission evidence classified as unknown and either `observed` with
+   the matching or plausible Actions run ID, or a retry if GitHub listing
+   has yet to expose the run. In either case verify one durable admission.
+   To exercise the receiver directly after the first run finishes, submit a
+   second TEST run for the **exact** admitted timestamp using
+   `gh workflow run uk_aq_observs_partition_maintenance.yml --repo TEST-uk-aq/uk-aq-ops --ref main -f scheduler_due_at="$TEST_SLOT_DUE_AT" -f drop_dry_run=true`.
+   It must show `duplicate_suppressed`, no maintenance start, and no
+   producer health row for that Actions run. Restore the reviewed Worker
+   after the exercise.
+4. For exhaustion, use one separate exact slot and return a 429 at the
+   dispatch boundary for all four attempts, with no outbound submission.
+   Verify no attempt precedes the 2, 5 and 15 minute minimums, and no fifth
+   attempt occurs. Expect `rejected` with `attempt_budget_exhausted`.
+   For a provider-delay exercise, add a valid longer `Retry-After` and
+   verify the persisted next eligibility or a terminal disposition when
+   the provider delay would cross 03:30 UTC. For inconclusive history on
+   a separate exact slot, return 503 at its first dispatch boundary and
+   make only that slot's history reads unavailable. Expect defer evidence,
+   no retry POST, and `needs_operator_review` by the deadline. Restore the
+   reviewed Worker after each exercise.
+5. Use existing scheduler and receiver logs to verify ordinary current-minute
+   jobs continued through the exercise, including any due in the same
+   minutes. Check non-opted-in dispatches have no retry state and compare the
+   existing 07:00 and 10:00 TEST Daily Task Health reports with actual
+   Supabase producer rows. A failed exercise with no producer still follows
+   the existing Missing deadline. Record which failure classes were
+   exercised.
+
+Use the following diagnostics, substituting the scheduled UTC slot in
+canonical ISO form (for example, `2026-12-01T03:00:00.000Z`).
+
+```sql
+-- TEST Ops scheduler D1
+select id, due_at, dispatch_status, response_status, response_preview,
+       retry_state, retry_reason, retry_next_at, retry_deadline_at,
+       retry_github_run_id, retry_attempts_json
+from scheduler_dispatches
+where job_key = 'uk_aq_observs_partition_maintenance' and due_at = '<due_at>';
+
+-- TEST Obs AQI DB admin connection
+select due_at, claimed_at, github_run_id, github_run_attempt
+from uk_aq_observs.observs_partition_maintenance_claims
+where due_at = '<due_at>'::timestamptz;
+
+-- Actual producer records for the corresponding UTC date
+select task_key, scheduled_for_date, platform_run_id, status, started_at, finished_at
+from uk_aq_ops.daily_task_runs
+where task_key = 'ops.observs_partition_maintenance'
+  and scheduled_for_date = '<UTC date>'::date
+order by started_at;
+```
+
+### Rollback
+
+1. Remove the opt-in or set it to `false` in TEST TOML and sync. For an
+   immediate pause before the TOML change can sync, run the following from
+   the TEST Ops root. Avoid syncing stale enabled TOML during the pause.
+   Verify the D1 policy is off. A POST already in flight may still be accepted.
+
+   ```bash
+   npx --yes wrangler@4.130.0 d1 execute uk_aq_cron_scheduler_ops_db \
+     --remote --config cloudflare/scheduler/wrangler.toml \
+     --command "update scheduler_jobs set github_dispatch_retry_enabled = 0, github_dispatch_retry_generation = null where job_key = 'uk_aq_observs_partition_maintenance';"
+   ```
+2. Restore the previous approved TEST Worker version if needed. Keep the
+   receiver fence and both additive schemas in place, including the claim
+   rows, while queued Actions runs or manual reruns can still carry a slot.
+   Inspect the persisted attempt and Actions evidence before deciding whether
+   to run ordinary manual maintenance for an unresolved slot.
+3. There is no down-migration in this rollback. Keep dispatch and claim
+   evidence for operator reconciliation and future duplicate suppression.

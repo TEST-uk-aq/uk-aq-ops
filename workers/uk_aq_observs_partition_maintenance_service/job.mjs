@@ -1,4 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
+import { createClient } from "@supabase/supabase-js";
 import {
   buildObservsConfig,
   executeObservsPartitionMaintenance,
@@ -36,10 +37,53 @@ async function writeReport(payload) {
   await writeFile(REPORT_PATH, `${JSON.stringify(boundedValue(payload), null, 2)}\n`, "utf8");
 }
 
+async function admitScheduledSlot(dueAt) {
+  const runId = process.env.GITHUB_RUN_ID;
+  const attempt = Number(process.env.GITHUB_RUN_ATTEMPT);
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z$/.test(dueAt)
+      || !Number.isFinite(Date.parse(dueAt)) || new Date(dueAt).toISOString() !== dueAt
+      || !/^[1-9]\d{0,19}$/.test(runId ?? "")
+      || !Number.isInteger(attempt) || attempt < 1 || attempt > 2_147_483_647) {
+    throw new Error("Invalid scheduled maintenance identity");
+  }
+
+  const client = createClient(process.env.OBS_AQIDB_SUPABASE_URL, process.env.OBS_AQIDB_SECRET_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    db: { schema: "uk_aq_public" },
+  });
+  const { data, error } = await client.rpc("uk_aq_rpc_observs_claim_partition_maintenance", {
+    p_due_at: dueAt,
+    p_github_run_id: runId,
+    p_github_run_attempt: attempt,
+  }).abortSignal(AbortSignal.timeout(10_000));
+  if (error || typeof data !== "boolean") throw new Error("Scheduled maintenance admission unconfirmed");
+  return data;
+}
+
 async function main() {
   const url = new URL("http://localhost/");
   if (process.env.INPUT_DROP_DRY_RUN === "true") {
     url.searchParams.set("dropDryRun", "true");
+  }
+
+  const dueAt = process.env.INPUT_SCHEDULER_DUE_AT ?? "";
+  if (dueAt !== "") {
+    let disposition;
+    try {
+      disposition = await admitScheduledSlot(dueAt) ? "admitted" : "duplicate_suppressed";
+    } catch {
+      disposition = "admission_unconfirmed";
+      process.exitCode = 1;
+    }
+    console.log(JSON.stringify({
+      event: "observs_partition_maintenance_admission",
+      disposition,
+      ...(disposition !== "admission_unconfirmed" && { scheduler_due_at: dueAt }),
+    }));
+    if (disposition !== "admitted") {
+      await writeReport({ disposition });
+      return;
+    }
   }
 
   try {
