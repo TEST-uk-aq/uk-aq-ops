@@ -195,17 +195,74 @@
         article.source_image_policy === "local_copy_permitted") {
       return article.local_image?.exists || article.local_image_exists
         ? ["retained", "Retained local copy"]
-        : ["unavailable", "Image unavailable · retained copy required"];
+        : ["unavailable", article.og_image_url ? "Retained image bytes missing" : "Publisher image URL missing"];
     }
     if (article.image_policy === "remote_preview" &&
         article.source_image_policy === "remote_preview" && article.og_image_url) {
       return ["remote", "Publisher remote preview"];
     }
-    return ["unavailable", "Image unavailable"];
+    return ["unavailable", article.image_policy === "remote_preview" && article.source_image_policy === "remote_preview"
+      ? "Publisher image URL missing" : "Image delivery is restricted by policy"];
   }
 
   function message(text, kind = "") {
     return `<div class="media-message${kind ? ` media-message--${kind}` : ""}" role="status">${esc(text)}</div>`;
+  }
+
+  function metadataReason(code) {
+    const reasons = {
+      metadata_complete_or_unchanged: "Publisher metadata matches the saved values.",
+      metadata_identity_conflict: "Publisher metadata identifies a different article in part of the response. Review the fields Media could verify independently.",
+      metadata_identity_unusable: "Media could not verify some publisher URL declarations. Only independently supported fields are shown.",
+      metadata_identity_slash_verified: "The publisher’s trailing-slash URL was verified as the same article.",
+      preview_image_metadata_missing: "The bounded publisher response did not supply an image URL.",
+      invalid_preview_image_url: "The publisher supplied an invalid or unsupported image URL.",
+      preview_image_domain_blocked: "The publisher image is on a blocked domain.",
+      invalid_local_copy_publisher_image_url: "Use a valid HTTPS image URL on the publisher’s domain or a Media-approved publisher image host.",
+      publisher_restriction: "The publisher marked this article as restricted. Recheck publisher availability if access changes.",
+      metadata_image_policy_not_permitted: "Metadata retrieval needs matching remote-preview or local-copy permissions. Check the source and article image policies.",
+      article_head_not_permitted: "This publisher’s policy restricts article-page metadata retrieval.",
+      article_head_timeout: "The publisher metadata request timed out. Try reloading later.",
+      article_head_fetch_failed: "Media could not reach the publisher. Try reloading later.",
+      article_head_read_failed: "Media could not finish reading the publisher response. Try reloading later.",
+      article_head_not_html: "The publisher response was not HTML.",
+      article_head_incomplete: "The publisher response ended before usable presentation metadata was found.",
+      article_head_too_large: "Media reached the publisher metadata byte limit.",
+      article_head_redirect_not_permitted: "The publisher redirected to a destination outside the permitted HTTPS metadata route.",
+      article_head_redirect_limit: "The publisher exceeded the redirect limit.",
+      metadata_rss_article_not_found: "The exact article was absent from the publisher’s current configured RSS window.",
+      metadata_rss_unavailable: "The publisher’s configured RSS could not be read. Try reloading later.",
+      guardian_article_not_in_current_rss_window: "The exact Guardian article was absent from the current configured RSS window.",
+      guardian_rss_image_missing: "The exact Guardian article was found, but its RSS entries supplied no permitted image.",
+      guardian_rss_image_ambiguous: "The Guardian feeds supplied equally ranked, conflicting image URLs. The saved image was left in place.",
+      guardian_rss_recovery_incomplete: "Some configured Guardian feeds were unavailable. Try reloading later for a complete check.",
+      guardian_rss_preview_unavailable: "Guardian RSS could not be checked. Check the configured routes or try again later.",
+      guardian_image_refresh_blocked: "The Guardian source and article both require remote-preview permission for RSS recovery.",
+      guardian_image_refresh_stale_proposal: "The Guardian RSS image or route changed. Reload metadata to review the current proposal.",
+      guardian_image_refresh_stale_current_image: "The saved Guardian image changed. Reopen the detail and reload metadata.",
+      metadata_proposal_changed: "The publisher values changed since preview. Reload metadata to review the current proposal.",
+      metadata_image_proposal_changed: "The publisher image URL changed since preview. Reload metadata to review it again.",
+      local_copy_not_permitted: "Record local-copy permission on both the source and the article before retaining an image.",
+      local_copy_image_identity_missing: "Reload metadata or confirm a publisher image URL before uploading a retained copy.",
+      article_revision_changed: "The article changed. Reopen its detail and review the current values.",
+    };
+    if (!code) return "";
+    if (Object.hasOwn(reasons, code)) return reasons[code];
+    const invalidHost = /^invalid_preview_image_host:([a-z0-9.-]+)$/i.exec(code);
+    if (invalidHost) return `The publisher supplied an image on ${invalidHost[1]}, outside this source’s permitted image hosts.`;
+    const status = /^article_head_http_(\d{3})$/.exec(code);
+    if (status) return `The publisher returned HTTP ${status[1]} for the metadata request.`;
+    return String(code);
+  }
+
+  function metadataDiagnostics(data) {
+    const metadata = data.metadata || {};
+    return [
+      metadataReason(data.metadata_error || metadata.image_error || data.reason),
+      metadataReason(metadata.identity_diagnostic),
+      metadata.partial_failure ? "Only part of the publisher response could be read." : "",
+      metadata.published_at_conflict ? "The publisher supplied conflicting publication dates." : "",
+    ].filter(Boolean).map(text => message(text)).join("");
   }
 
   function possibleDuplicateReasonLabel(reason) {
@@ -1070,7 +1127,7 @@
       }
       const metadata = data.metadata || {};
       const proposedPublication = publicationDateInputs(metadata.published_at);
-      result.innerHTML = `${data.metadata_error ? message(`Automatic metadata unavailable: ${data.metadata_error}. Supply the missing public fields manually.`) : message("New canonical article. Review metadata before adding.", "success")}
+      result.innerHTML = `${message("Review the available metadata and supply any missing fields.", "success")}${metadataDiagnostics(data)}
         <form class="media-inline-form" data-add-manual>
           <input type="hidden" name="url" value="${esc(data.original_url ?? submittedUrl)}">
           <div class="media-manual-fields">
@@ -1088,12 +1145,12 @@
         </form><p class="media-subtext">Pending creates the article without approval; Approved creates it with Manual approval provenance. ${data.source?.will_create_disabled_definition ? "A conservative disabled publisher definition will also be created." : ""}</p>`;
       result.querySelector("[data-add-manual]")?.addEventListener("submit", event => {
         event.preventDefault();
-        void addManualArticle(event.currentTarget, result, event.submitter?.dataset.initialStatus);
+        void addManualArticle(event.currentTarget, result, event.submitter?.dataset.initialStatus, metadata);
       });
     } catch (error) { result.innerHTML = message(error.message, "error"); }
   }
 
-  async function addManualArticle(form, result, initialStatus) {
+  async function addManualArticle(form, result, initialStatus, metadata) {
     const detailSequence = articleDetailSequence;
     const values = new FormData(form);
     const publicationDate = String(values.get("publication_date") || "");
@@ -1102,7 +1159,9 @@
       result.insertAdjacentHTML("afterbegin", message("Enter a publication date before adding a UTC time.", "error"));
       return;
     }
-    const published = publicationDate
+    const proposed = publicationDateInputs(metadata.published_at);
+    const published = publicationDate === proposed.date && publicationTime === proposed.time
+      ? metadata.published_at ?? null : publicationDate
       ? publicationTime ? new Date(`${publicationDate}T${publicationTime}:00.000Z`).toISOString()
         : publicationDate : null;
     const status = initialStatus === "approved" ? "approved" : "pending";
@@ -1112,6 +1171,8 @@
         author: String(values.get("author") || "").trim() || null,
         published_at: published,
         preview_image_url: String(values.get("preview_image_url") || "").trim() || null,
+        ...(metadata.compact_title && values.get("title") === metadata.title
+          ? { publisher_display_title: metadata.compact_title } : {}),
         initial_status: status,
       } });
       result.innerHTML = message(status === "approved"
@@ -1701,6 +1762,29 @@
     return `<section class="media-possible-duplicate-detail"><h4>Possible duplicate ${stateLabel}</h4><p>${esc(possibleDuplicateReasonLabel(possibleDuplicate.reason_code))}</p><dl><dt>Candidate title</dt><dd>${esc(candidate.title || "—")}</dd><dt>Candidate URL</dt><dd>${candidate.canonical_url ? `<a href="${esc(candidate.canonical_url)}" target="_blank" rel="noopener noreferrer">${esc(candidate.canonical_url)} ↗</a>` : "—"}</dd><dt>Candidate status</dt><dd>${esc(STATUS_LABELS[candidate.status] || candidate.status || "—")}</dd><dt>Candidate published</dt><dd>${esc(formatPublishedDateTime(candidate.published_at))}</dd><dt>Candidate author</dt><dd>${esc(candidate.author || "—")}</dd></dl>${possibleDuplicate.active ? `<p class="media-subtext">Automatic approval is held. Approve or reject only through the normal Article Status control after review; social posting remains an explicit manual choice.</p>` : resolution}</section>`;
   }
 
+  function localImageControlsHtml(article, imageState) {
+    if (article.image_policy !== "local_copy_permitted" || article.source_image_policy !== "local_copy_permitted") return "";
+    const retained = article.local_image;
+    return `<section><h4>Retained local image</h4>
+      <p class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</p>
+      ${retained?.exists ? `<dl class="media-local-image-meta"><dt>Type</dt><dd>${esc(retained.content_type)}</dd><dt>Size</dt><dd>${esc(Number(retained.byte_size || 0).toLocaleString("en-GB"))} bytes</dd><dt>Stored</dt><dd>${esc(formatUtcDateTime(retained.stored_at))}</dd><dt>Acquisition</dt><dd>${esc(retained.acquisition_method)}</dd></dl>` : ""}
+      ${article.og_image_url ? `<form class="media-inline-form" data-local-image-upload>
+        <label class="media-field media-field--grow"><span>${retained?.exists ? "Replacement image" : "Image file"}</span><input name="image" type="file" accept="image/jpeg,image/png,image/webp" required></label>
+        <button type="submit" class="media-button media-button--primary">${retained?.exists ? "Replace retained image" : "Upload retained image"}</button>
+        ${retained?.exists ? '<button type="button" class="media-button media-button--danger" data-remove-local-image>Remove retained image</button>' : ""}
+      </form><p class="media-subtext">JPEG, PNG or WebP · maximum 5 MiB</p>`
+      : '<p>Reload metadata to find the publisher’s image URL before uploading a copy.</p>'}
+      <details><summary>${article.og_image_url ? "Replace publisher image URL" : "Enter publisher image URL"}</summary>
+        <form class="media-inline-form" data-operator-image-identity>
+          <label class="media-field media-field--grow"><span>Original publisher image URL</span><input type="url" name="publisher_image_url" maxlength="2048" placeholder="https://" required></label>
+          <label class="media-toggle"><input type="checkbox" name="confirm_article_image_and_rights" required> <span>I confirm that this is the original image for this exact article and the recorded rights cover keeping a copy.</span></label>
+          <button type="submit" class="media-button">Preview publisher image URL</button>
+        </form><div data-operator-image-message aria-live="polite"></div>
+      </details>
+      <div data-local-image-message aria-live="polite"></div>
+    </section>`;
+  }
+
   async function openArticle(id, notice = "", selectedStatus = "") {
     const sequence = ++articleDetailSequence;
     clearBulkSocialSelection();
@@ -1716,15 +1800,11 @@
       ]);
       if (!dialog.open || sequence !== articleDetailSequence) return;
       const article = data.article;
-      const guardianRouteKeys = article.source_key === "the-guardian"
-        ? [...new Set((data.discovery_evidence || []).map(item => item.route_key).filter(Boolean))]
-        : [];
+      const guardianRouteKeys = data.guardian_rss_route_keys || [];
       const publicationInputs = publicationDateInputs(article.published_at);
       const imageUrl = articleImageUrl(article);
       const imageState = articleImageState(article);
-      const localImageControls = article.image_policy === "local_copy_permitted" &&
-        article.source_image_policy === "local_copy_permitted"
-        ? `<section><h4>Retained local image</h4><p class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</p>${article.local_image?.exists ? `<dl class="media-local-image-meta"><dt>Type</dt><dd>${esc(article.local_image.content_type)}</dd><dt>Size</dt><dd>${esc(Number(article.local_image.byte_size || 0).toLocaleString("en-GB"))} bytes</dd><dt>Stored</dt><dd>${esc(formatUtcDateTime(article.local_image.stored_at))}</dd><dt>Acquisition</dt><dd>${esc(article.local_image.acquisition_method)}</dd></dl>` : `<p class="media-subtext">A retained copy is required for reliable Bluesky posting. Upload only when copying permission has been recorded for both the source and article.</p>`}<form class="media-inline-form" data-local-image-upload><label class="media-field media-field--grow"><span>${article.local_image?.exists ? "Replacement image" : "Image file"}</span><input name="image" type="file" accept="image/jpeg,image/png,image/webp" required></label><button type="submit" class="media-button media-button--primary">${article.local_image?.exists ? "Replace retained image" : "Upload retained image"}</button>${article.local_image?.exists ? `<button type="button" class="media-button media-button--danger" data-remove-local-image>Remove retained image</button>` : ""}</form><p class="media-subtext">JPEG, PNG or WebP · maximum 5 MiB. The destination is fixed to this article.</p><div data-local-image-message></div></section>` : "";
+      const localImageControls = localImageControlsHtml(article, imageState);
       const restoreCloseFocus = document.activeElement === loadingClose;
       dialog.innerHTML = `<div class="media-detail__inner"><div class="media-detail__header"><div><h3 id="media-article-detail-title">${esc(article.display_title || article.title)}</h3><p>${esc(article.publisher)} · ${esc(STATUS_LABELS[article.status] || article.status)}</p></div><button type="button" class="media-button" data-close-detail>Close</button></div>${notice ? message(notice, "success") : ""}
         <div class="media-detail__grid"><div>${article.admin_preview_image_path && imageUrl ? `<img class="media-detail__preview" src="${esc(imageUrl)}" alt="">` : `<div class="media-thumb-fallback media-detail__preview">No permitted preview</div>`}<span class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</span></div>
@@ -1741,7 +1821,7 @@
         <section><h4>Publication date</h4><form class="media-inline-form" data-detail-publication-date><label class="media-field media-field--grow"><span>Publication date</span><input name="publication_date" type="date" value="${esc(publicationInputs.date)}"></label><label class="media-field media-field--grow"><span>Publication time (UTC, optional)</span><input name="publication_time" type="time" value="${esc(publicationInputs.time)}"></label><button class="media-button media-button--primary" data-save-publication-date>Save publication date</button>${article.published_at ? `<button type="button" class="media-button" data-clear-publication-date>Clear publication date</button>` : ""}</form><div data-detail-publication-date-message></div></section>
         ${articleImagePolicyHtml(article)}
         ${localImageControls}
-        <section><h4>Reload metadata</h4><p>Fetches only source-policy-permitted bounded presentation metadata. Preview happens before mutation.</p>${article.source_key === "the-guardian" ? `<label class="media-field"><span>Guardian RSS route</span><select data-guardian-route>${guardianRouteKeys.length ? guardianRouteKeys.map(route => `<option value="${esc(route)}">${esc(route)}</option>`).join("") : `<option value="">No stored route evidence</option>`}</select></label>` : ""}<button class="media-button" data-reload-metadata>Reload metadata</button><div data-metadata-result></div></section>
+        <section><h4>Reload metadata</h4>${article.source_key === "the-guardian" && guardianRouteKeys.length ? `<label class="media-field"><span>Preferred Guardian RSS route</span><select data-guardian-route>${guardianRouteKeys.map(route => `<option value="${esc(route)}">${esc(route)}</option>`).join("")}<option value="">Search configured feeds</option></select></label>` : ""}<button class="media-button" data-reload-metadata>Reload metadata</button><div data-metadata-result aria-live="polite"></div></section>
         <section><details><summary>Discovery evidence and recent events (raw ISO UTC)</summary><pre>${esc(JSON.stringify({ discovery_evidence: data.discovery_evidence, events: data.events }, null, 2))}</pre></details></section></div>`;
       const close = dialog.querySelector("[data-close-detail]");
       close.addEventListener("click", () => dialog.close());
@@ -1781,7 +1861,16 @@
         void refreshMediaHealth();
       });
       bindDetailTitleEditor(dialog, article);
-      dialog.querySelector("[data-reload-metadata]")?.addEventListener("click", () => void reloadMetadata(id, article, dialog));
+      dialog.querySelector("[data-reload-metadata]")?.addEventListener("click", async event => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        try { await reloadMetadata(id, article, dialog); }
+        finally { button.disabled = false; }
+      });
+      dialog.querySelector("[data-operator-image-identity]")?.addEventListener("submit", event => {
+        event.preventDefault();
+        void previewOperatorImageIdentity(id, event.currentTarget, dialog);
+      });
       dialog.querySelector("[data-article-image-policy]")?.addEventListener("submit", event => {
         event.preventDefault(); void saveArticleImagePolicy(id, article, event.currentTarget, dialog);
       });
@@ -1793,7 +1882,13 @@
           void removeLocalImage(id, article, dialog);
         }
       });
-      dialog.querySelector(".media-detail__preview[src]")?.addEventListener("error", event => { event.currentTarget.outerHTML = `<div class="media-thumb-fallback media-detail__preview">Image unavailable</div>`; }, { once: true });
+      dialog.querySelector(".media-detail__preview[src]")?.addEventListener("error", event => {
+        event.currentTarget.outerHTML = `<div class="media-thumb-fallback media-detail__preview">Image unavailable</div>`;
+        if (article.local_image?.exists) {
+          const status = dialog.querySelector("[data-local-image-message]");
+          if (status) status.innerHTML = message("Media could not load the retained bytes. Recheck availability or upload a replacement.", "error");
+        }
+      }, { once: true });
     } catch (error) {
       if (!dialog.open || sequence !== articleDetailSequence) return;
       dialog.innerHTML = `<div class="media-detail__inner"><h3 id="media-article-detail-title">Article details unavailable</h3>${message(error.message, "error")}<button type="button" class="media-button" data-close-detail>Close</button></div>`;
@@ -1863,7 +1958,70 @@
       await renderArticles(false);
       await refreshOpenArticle(dialog, id, article.local_image?.exists
         ? "Retained local image replaced." : "Retained local image uploaded.", output);
-    } catch (error) { button.disabled = false; output.innerHTML = message(error.message, "error"); }
+    } catch (error) { button.disabled = false; output.innerHTML = message(metadataReason(error.message), "error"); }
+  }
+
+  async function previewOperatorImageIdentity(id, form, dialog) {
+    const output = dialog.querySelector("[data-operator-image-message]");
+    const preview = form.querySelector("button[type='submit']");
+    const values = new FormData(form);
+    const identity = {
+      publisher_image_url: String(values.get("publisher_image_url") || "").trim(),
+      confirm_article_image_and_rights: values.get("confirm_article_image_and_rights") === "on",
+    };
+    preview.disabled = true;
+    output.innerHTML = message("Checking the publisher image URL…");
+    try {
+      const data = await request(`articles/${id}/metadata/preview`, {
+        method: "POST", body: { operator_image_identity: identity },
+      });
+      if (data.admission_hold) {
+        await refreshOpenArticle(dialog, id, "", output);
+        return;
+      }
+      const image = data.changes?.image;
+      if (!image) {
+        output.innerHTML = metadataDiagnostics(data);
+        return;
+      }
+      output.innerHTML = `<div class="media-message">
+        <p>Current: ${esc(image.current ?? "—")}</p>
+        <p>Proposed: ${esc(image.proposed)}</p>
+        <button type="button" class="media-button media-button--primary" data-apply-operator-image>${image.replacement_required ? "Replace publisher image URL" : "Save publisher image URL"}</button>
+        <div data-operator-image-apply-message aria-live="polite"></div>
+      </div>`;
+      const apply = output.querySelector("[data-apply-operator-image]");
+      apply.addEventListener("click", async () => {
+        const current = new FormData(form);
+        if (String(current.get("publisher_image_url") || "").trim() !== identity.publisher_image_url ||
+            current.get("confirm_article_image_and_rights") !== "on") {
+          output.innerHTML = message("Preview the current URL and confirmation before saving.", "error");
+          return;
+        }
+        if (image.replacement_required && !window.confirm("Replace the current publisher image URL?")) return;
+        apply.disabled = true;
+        try {
+          const saved = await request(`articles/${id}/metadata/apply`, {
+            method: "PUT", idempotent: "metadata", body: {
+              expected_revision: data.article.revision,
+              expected_current_image_url: image.current,
+              expected_proposed_image_url: image.proposed,
+              replace_existing_image: image.replacement_required,
+              apply_publisher_display_title: false,
+              operator_image_identity: identity,
+            },
+          });
+          if (saved?.article?.og_image_url !== image.proposed) throw new Error("Media did not confirm the publisher image URL.");
+          await refreshOpenArticle(dialog, id, "Publisher image URL saved. You can now upload the retained copy.", output);
+          void renderArticles(false);
+        } catch (error) {
+          apply.disabled = false;
+          output.querySelector("[data-operator-image-apply-message]").innerHTML = message(metadataReason(error.message), "error");
+        }
+      });
+    } catch (error) {
+      output.innerHTML = message(metadataReason(error.message), "error");
+    } finally { preview.disabled = false; }
   }
 
   async function removeLocalImage(id, article, dialog) {
@@ -2003,29 +2161,48 @@
     }
     try {
       if (article.source_key === "the-guardian") {
-        const routeKey = dialog.querySelector("[data-guardian-route]")?.value;
-        if (!routeKey) { output.innerHTML = message("No stored Guardian RSS route evidence is available for this article.", "error"); return; }
+        const routeKey = dialog.querySelector("[data-guardian-route]")?.value || null;
         const data = await request(`articles/${id}/guardian-image-refresh/preview`, { method: "POST", body: { route_key: routeKey } });
-        const refresh = data.refresh;
-        if (!refresh?.proposed_image || refresh.current_image?.url === refresh.proposed_image.url) {
-          output.innerHTML = message("No useful metadata change found."); return;
+        if (data.admission_hold) {
+          await refreshOpenArticle(dialog, id, "", output);
+          return;
         }
-        output.innerHTML = `<div class="media-message"><strong>Proposed Guardian RSS image (raw ISO UTC timestamps)</strong><pre>${esc(JSON.stringify({ current: refresh.current_image, proposed: refresh.proposed_image }, null, 2))}</pre><button class="media-button media-button--primary" data-apply-guardian-image>${refresh.replacement_required ? "Replace image" : "Apply metadata"}</button></div>`;
-        output.querySelector("[data-apply-guardian-image]")?.addEventListener("click", async () => {
+        const refresh = data.refresh;
+        const diagnostics = metadataReason(refresh?.reason);
+        if (!refresh?.proposed_image || refresh.current_image?.url === refresh.proposed_image.url) {
+          output.innerHTML = message(diagnostics || metadataReason("metadata_complete_or_unchanged"));
+          return;
+        }
+        output.innerHTML = `${diagnostics ? message(diagnostics) : ""}<div class="media-message">
+          <strong>Guardian RSS image · ${esc(refresh.route_key)}</strong>
+          <p>Current: ${esc(refresh.current_image?.url ?? "—")}</p>
+          <p>Proposed: ${esc(refresh.proposed_image.url)}</p>
+          <button class="media-button media-button--primary" data-apply-guardian-image>${refresh.current_image ? "Replace image" : "Apply image"}</button>
+          <div data-guardian-apply-message aria-live="polite"></div></div>`;
+        const apply = output.querySelector("[data-apply-guardian-image]");
+        apply.addEventListener("click", async () => {
+          if (refresh.current_image && !window.confirm("Replace the current publisher preview image?")) return;
+          apply.disabled = true;
           try {
-            await request(`articles/${id}/guardian-image-refresh/apply`, { method: "POST", body: {
-              route_key: routeKey,
+            const saved = await request(`articles/${id}/guardian-image-refresh/apply`, { method: "POST", idempotent: "guardian_image", body: {
+              route_key: refresh.route_key,
+              preferred_route_key: refresh.preferred_route_key,
+              expected_revision: refresh.article.revision,
               expected_current_image_url: refresh.current_image?.url ?? null,
               proposed_image_url: refresh.proposed_image.url,
               confirm_replace_existing: true,
             } });
-            output.innerHTML = message("Guardian RSS preview image applied without changing editorial state.", "success");
+            if (!saved?.changed) throw new Error("Media did not confirm the Guardian RSS image change.");
+            await refreshOpenArticle(dialog, id, "Guardian RSS image applied.", output);
             void renderArticles(false);
-          } catch (error) { output.innerHTML = message(error.message, "error"); }
+          } catch (error) {
+            apply.disabled = false;
+            output.querySelector("[data-guardian-apply-message]").innerHTML = message(metadataReason(error.message), "error");
+          }
         });
         return;
       }
-      const data = await request(`articles/${id}/metadata/preview`, { method: "POST" });
+      const data = await request(`articles/${id}/metadata/preview`, { method: "POST", body: {} });
       if (data.admission_hold && article.status === "pending") {
         await openArticle(id);
         return;
@@ -2037,10 +2214,14 @@
         ["author", "Author"], ["published_at", "Publication date"],
         ["image", "Preview image"], ["publisher_display_title", "Compact display title"],
       ].filter(([key]) => changes[key]);
-      if (!fields.length) { output.innerHTML = message("No useful metadata change found."); return; }
+      const diagnostics = metadataDiagnostics(data);
+      if (!fields.length) {
+        output.innerHTML = diagnostics || message(metadataReason("metadata_complete_or_unchanged"));
+        return;
+      }
       const displayValue = (key, value) => key === "published_at"
         ? formatPublishedDateTime(value) : value == null || value === "" ? "—" : String(value);
-      output.innerHTML = `<div class="media-message"><strong>Publisher metadata proposals</strong>
+      output.innerHTML = `${diagnostics}<div class="media-message"><strong>Publisher metadata proposals</strong>
         <p>Select each change to apply. Current values remain until Media accepts the save.</p>
         <div class="media-metadata-choices">${fields.map(([key, label]) => {
           const change = changes[key];
@@ -2061,10 +2242,12 @@
         const image = selected.has("image") ? changes.image : null;
         if (image?.replacement_required && !confirm("Replace the current publisher preview image with the proposed image?")) return;
         const body = {
-          expected_current_image_url: changes.image?.current ?? article.og_image_url ?? null,
+          expected_current_image_url: data.article?.og_image_url ?? changes.image?.current ?? article.og_image_url ?? null,
           expected_proposed_image_url: image?.expected_proposed_image_url ?? image?.proposed ?? null,
           replace_existing_image: Boolean(image?.replacement_required),
           apply_publisher_display_title: selected.has("publisher_display_title"),
+          ...(selected.has("publisher_display_title")
+            ? { expected_publisher_display_title: changes.publisher_display_title.proposed } : {}),
           expected_current_published_at: selected.has("published_at") ? changes.published_at.current : null,
           expected_proposed_published_at: selected.has("published_at") ? changes.published_at.proposed : null,
           apply_publisher_published_at: selected.has("published_at"),
@@ -2093,10 +2276,10 @@
           await refreshOpenArticle(dialog, id, "Selected metadata changes applied.", output);
         } catch (error) {
           apply.disabled = false;
-          status.innerHTML = message(error.message, "error");
+          status.innerHTML = message(metadataReason(error.message), "error");
         }
       });
-    } catch (error) { output.innerHTML = message(error.message, "error"); }
+    } catch (error) { output.innerHTML = message(metadataReason(error.message), "error"); }
   }
 
   async function hydrateAiPreviewDetail(row) {
