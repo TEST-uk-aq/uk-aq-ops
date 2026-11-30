@@ -14,6 +14,11 @@ import { isStrongR2Etag, r2GetObject, r2PutObjectConditional, sha256Hex } from "
 
 const generation = getObservationHistoryGeneration("v3");
 export const PUBLICATION_STATE_KEY = generation.observations_publication_state_key;
+export const V3_STATE_TRANSITION_BUDGET = Object.freeze({ requests: 2, lockChecks: 4 });
+export const V3_STATE_BEGIN_BUDGET = Object.freeze({
+  requests: 3 + V3_STATE_TRANSITION_BUDGET.requests,
+  lockChecks: 2 + V3_STATE_TRANSITION_BUDGET.lockChecks,
+});
 const rootKey = generation.observations_root_key;
 const latestKey = generation.observations_timeseries_latest_key;
 const kind = "uk_aq_observation_history_publication_state";
@@ -250,6 +255,7 @@ export function createV3PublicationState({
   let pendingTransition = false;
   let mutationAssertion = Promise.resolve();
   const attemptedScopes = [];
+  const attemptedParents = new Map();
   const verifiedPair = new Map();
   const read = async key => {
     admit(1, key);
@@ -296,20 +302,21 @@ export function createV3PublicationState({
     try {
       const body = encodeV3PublicationState(next);
       const expected = sha256Hex(body);
-      admit(2, PUBLICATION_STATE_KEY);
+      admit(V3_STATE_TRANSITION_BUDGET.requests, PUBLICATION_STATE_KEY, V3_STATE_TRANSITION_BUDGET.lockChecks);
       await assertOwned();
       let result;
+      let readback;
       try {
         result = await putConditional({ r2, key: PUBLICATION_STATE_KEY, body, sha256: expected,
           content_type: "application/json", ...(prior ? { if_match: prior.identity.etag } : { if_none_match: "*" }) });
       } catch (error) {
         if (error?.code !== "R2_WRITE_AMBIGUOUS") throw error;
         // A predecessor read cannot prove an ambiguous mutation failed to land.
-        const resolved = await inspect();
-        if (resolved?.identity.sha256 !== expected || resolved.identity.byte_size !== body.length) throw error;
-        result = resolved.identity;
+        readback = await inspect();
+        if (readback?.identity.sha256 !== expected || readback.identity.byte_size !== body.length) throw error;
+        result = readback.identity;
       }
-      const readback = await inspect();
+      readback ??= await inspect();
       if (readback?.identity.sha256 !== expected || readback.identity.byte_size !== body.length ||
           readback.identity.etag !== result.etag) throw fail("Publication state readback differs");
       await assertOwned();
@@ -330,14 +337,21 @@ export function createV3PublicationState({
   };
   const assertParentDelta = async (key, body, predecessor) => {
     const classification = classifyV3PublicationKey(key);
-    if (!["aggregate", "parent"].includes(classification?.kind) || declaration.kind === "generation") return;
+    if (!["aggregate", "parent"].includes(classification?.kind) || declaration.kind === "generation") return [];
     const previous = parentChildren(predecessor === undefined ? await optional(key) : predecessor);
     const updated = body === null ? new Map() : parentChildren({ key, body });
+    const changedPollutants = [];
     for (const child of new Set([...previous.keys(), ...updated.keys()])) {
-      if (!isDeepStrictEqual(previous.get(child), updated.get(child)) && !allows(declaration, classifyV3PublicationKey(child))) {
+      if (isDeepStrictEqual(previous.get(child), updated.get(child))) continue;
+      const childType = classifyV3PublicationKey(child);
+      if (!allows(declaration, childType)) {
         throw fail(`Canonical parent change exceeds declared coverage: ${key} -> ${child}`);
       }
+      if (classification.scope?.connector_id && childType.scope?.pollutant_code) {
+        changedPollutants.push(childType.scope);
+      }
     }
+    return changedPollutants;
   };
   const compareRegistry = (registry, authorizedChanges = null) => {
     const previous = new Map(origins.registry.roots.map(root => [root.key, root]));
@@ -361,7 +375,10 @@ export function createV3PublicationState({
     get incremental() { return record?.value.verification_mode === "incremental"; },
     get predecessor() { return origins; },
     get revision() { return record?.value.revision ?? null; },
-    attempted(scopeValue) { return attemptedScopes.some(item => contains(scopeValue, item)); },
+    attempted(scopeValue) {
+      return attemptedScopes.some(item => contains(scopeValue, item)) ||
+        [...attemptedParents.values()].some(item => item && contains(scopeValue, item));
+    },
     affected(scopeValue) { return attemptedScopes.some(item => contains(item, scopeValue)); },
     assertPredecessorObject(object) {
       const expected = object.key === rootKey ? origins?.canonical_root
@@ -371,6 +388,7 @@ export function createV3PublicationState({
       }
     },
     async begin(operationIdentity, declared) {
+      admit(V3_STATE_BEGIN_BUDGET.requests, PUBLICATION_STATE_KEY, V3_STATE_BEGIN_BUDGET.lockChecks);
       record = await inspect();
       if (record?.value.state !== "clean") throw fail("V3 publication authority needs locked recovery or baseline acceptance");
       origins = await pin();
@@ -408,13 +426,15 @@ export function createV3PublicationState({
         throw fail("Generation mutation requires verified invalidation");
       }
       if (uncertain) throw fail("Publication has an unsettled mutation");
+      const mutations = [];
       for (const key of keys) {
         const classification = classifyV3PublicationKey(key);
         if (!allows(declaration, classification) || (classification.prefix && !(prefix || generationInvalidated)) ||
             (classification.kind === "latest" && !(latest || generationInvalidated))) {
           throw fail(`Mutation exceeds declared v3 publication coverage: ${key}`);
         }
-        if (body !== undefined) await assertParentDelta(key, body, predecessor);
+        const changedPollutants = body === undefined ? [] : await assertParentDelta(key, body, predecessor);
+        mutations.push({ key, classification, changedPollutants });
       }
       if (assertMutationOwnership && !latest) {
         mutationAssertion = mutationAssertion.then(assertOwned);
@@ -422,9 +442,15 @@ export function createV3PublicationState({
       }
       if (uncertain) throw fail("Publication has an unsettled mutation");
       if (!generationInvalidated) requireActive();
-      for (const key of keys) {
-        const { scope: affectedScope } = classifyV3PublicationKey(key);
-        if (affectedScope) attemptedScopes.push(affectedScope);
+      for (const { key, classification, changedPollutants } of mutations) {
+        if (classification.kind === "parent" || classification.kind === "aggregate") {
+          // Parent publications have their own dirty evidence. Only changed
+          // pollutant references in a connector can invalidate a scoped pin.
+          attemptedParents.set(key, classification.scope);
+          attemptedScopes.push(...changedPollutants);
+        } else if (classification.scope) {
+          attemptedScopes.push(classification.scope);
+        }
         verifiedPair.delete(key);
       }
       started = true;
@@ -465,11 +491,12 @@ export function createV3PublicationState({
         basis: Object.freeze({ epoch_id: record.value.epoch_id, accepted_revision: acceptedRevision }),
         references: Object.freeze(validate()),
         assertCurrent: async planSha => {
-          if (!this.retainedPredecessor(existingLatest) || record.value.pending.prepared?.plan_sha256 !== planSha || uncertain) {
+          await assertOwned();
+          if (!this.retainedPredecessor(existingLatest) || record.value.pending.prepared?.plan_sha256 !== planSha ||
+              uncertain || inFlight) {
             throw fail("Retained evidence lacks the prepared original operation");
           }
           validate();
-          await assertOwned();
         },
       }));
       return proof;
@@ -487,7 +514,7 @@ export function createV3PublicationState({
       if (!record.value.pending.prepared || !isDeepStrictEqual(record.value.pending.prepared.latest_global, expected)) {
         throw fail("Latest PUT differs from the prepared publication");
       }
-      admit(2, latestKey);
+      admit(2, latestKey, 1);
       await assertOwned();
       const result = await this.mutate([latestKey], () => putConditional({
         r2, key: latestKey, body: Buffer.from(artifact.body), sha256: artifact.sha256,
@@ -502,9 +529,12 @@ export function createV3PublicationState({
       }
       return { ...identity, verified: true, post_put_get_verified: true, status: "succeeded" };
     },
-    async finish() {
+    async finish({ requireObserved = false } = {}) {
       requireActive();
       if (uncertain || inFlight || !record.value.pending.prepared) throw fail("Cannot close unfinished observation publication");
+      if (requireObserved && (!verifiedPair.has(rootKey) || !verifiedPair.has(latestKey))) {
+        throw fail("Prune parent batch did not capture verified root and latest readbacks");
+      }
       const root = verifiedPair.get(rootKey) ?? await read(rootKey);
       const latest = verifiedPair.get(latestKey) ?? await read(latestKey);
       canonicalRoot(root);
@@ -520,6 +550,7 @@ export function createV3PublicationState({
     async closeWithoutMutation() {
       requireActive();
       if (started || inFlight || uncertain) throw fail("Cannot close a potentially mutated publication as a no-op");
+      admit(2 + V3_STATE_TRANSITION_BUDGET.requests, PUBLICATION_STATE_KEY, V3_STATE_TRANSITION_BUDGET.lockChecks);
       const authority = await pin();
       if (!samePair(authority, origins, true)) throw fail("Publication predecessor changed before no-op closure");
       record = await transition(record, next({ state: "clean", pending: null }));
@@ -568,9 +599,11 @@ export function createV3PublicationState({
 
 export function assertScopedRootDescriptor(object, descriptor) {
   const actual = publicationObjectIdentity(object, descriptor.key, false);
-  if (!isDeepStrictEqual(scopedRootDescriptor({ ...actual, payload: JSON.parse(object.body) }), descriptor)) {
+  const payload = JSON.parse(object.body);
+  if (!isDeepStrictEqual(scopedRootDescriptor({ ...actual, payload }), descriptor)) {
     throw fail(`Historical scoped-root descriptor contradicts origin: ${descriptor.key}`);
   }
+  return payload;
 }
 
 export function v3CoverageForKeys({ keys, prefixes = [] }) {

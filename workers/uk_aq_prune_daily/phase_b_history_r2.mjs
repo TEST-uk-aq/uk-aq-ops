@@ -1,4 +1,7 @@
-import { createV3PublicationState, publicationTrackingEnabled, v3PublicationOperation } from "../shared/uk_aq_observation_history_publication_state_v3.mjs";
+import {
+  classifyV3PublicationKey, createV3PublicationState, publicationTrackingEnabled,
+  V3_STATE_BEGIN_BUDGET, v3PublicationOperation,
+} from "../shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { createV3ParentPublicationBatch } from "./v3_parent_publication_batch.mjs";
 import {
   buildR2HistoryV2ObservationsMonthManifestKey,
@@ -215,6 +218,8 @@ const PHASE_B_V3_CANDIDATE_START_MIN_MS =
   PHASE_B_STAGE_MIN_MS.candidate_start
   - PHASE_B_STAGE_MIN_MS.observation_run_finalization
   + PHASE_B_V3_RUN_FINALIZATION_RESERVE_MS;
+const PHASE_B_V3_TRACKING_START_MS = V3_STATE_BEGIN_BUDGET.requests * R2_REQUEST_WORST_CASE_DURATION_MS
+  + V3_STATE_BEGIN_BUDGET.lockChecks * ORIGINAL_OPERATION_ASSERTION_MAX_MS;
 const DEFAULT_RUNS_PREFIX_V2 = "history/v2/_ops/observations/runs";
 const DEFAULT_INGESTDB_RETENTION_DAYS = 5;
 const DEFAULT_OBSAQIDB_OBSERVS_RETENTION_DAYS = 14;
@@ -3931,8 +3936,9 @@ function createPrunePublicationState(runtime) {
   return createV3PublicationState({
     r2: runtime.r2,
     assertOwned: () => assertPruneOriginalOperation(runtime, "publication", true),
-    admit: (requests, key) => assertBudget(runtime, "v3_publication_state", { key },
-      requests * R2_REQUEST_WORST_CASE_DURATION_MS + R2_PUBLICATION_SAFETY_MARGIN_MS),
+    admit: (requests, key, lockChecks = 0) => assertBudget(runtime, "v3_publication_state", { key },
+      requests * R2_REQUEST_WORST_CASE_DURATION_MS + lockChecks * ORIGINAL_OPERATION_ASSERTION_MAX_MS
+      + R2_PUBLICATION_SAFETY_MARGIN_MS),
     log: fields => logPhaseB(runtime, "INFO", "phase_b_history_v3_publication_state", fields),
   });
 }
@@ -3985,9 +3991,12 @@ async function publishFrozenV3Observations({ candidate, runtime, streamClient, r
   };
 
   const publicationPutIfChanged = async (object) => {
-    // A changed idempotent JSON artifact can perform HEAD + PUT + GET before
-    // the caller's durability readback, so reserve all three bounded requests.
-    assertPublicationRequestBudget("v3_publication_json_artifact", 3, {
+    const connectorParent = state && classifyV3PublicationKey(object.key)?.kind === "parent";
+    // The canonical publisher verifies the result and then records a second
+    // durability GET. A tracked connector parent also needs its own origin
+    // predecessor for the child-delta comparison.
+    const requests = state ? 5 + Number(connectorParent === true) : 3;
+    assertPublicationRequestBudget("v3_publication_json_artifact", requests, {
       key: object?.key || null,
     });
     runtime.v3_run_local_evidence_cache?.invalidateKey(object?.key);
@@ -7827,7 +7836,7 @@ export async function runPhaseBBackup({
         break;
       }
       const candidateMinimum = phaseBCandidateStartMinimumMs(runtime.history_write_version)
-        + (runtime.publication_tracking && !runtime.publication_state ? 5 * R2_REQUEST_WORST_CASE_DURATION_MS : 0);
+        + (runtime.publication_tracking && !runtime.publication_state ? PHASE_B_V3_TRACKING_START_MS : 0);
       if (runtime.history_write_version === "v3" && hasBudgetFor(runtime, candidateMinimum)) {
         await assertPruneOriginalOperation(runtime, "publication", true);
       }

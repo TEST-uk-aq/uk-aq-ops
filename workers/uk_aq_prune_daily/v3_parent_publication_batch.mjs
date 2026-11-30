@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { sha256Hex } from "../shared/r2_sigv4.mjs";
+import { V3_STATE_TRANSITION_BUDGET } from "../shared/uk_aq_observation_history_publication_state_v3.mjs";
 
 function identifies(identity, expected) {
   return identity?.byte_size === expected.byte_size && identity?.sha256 === expected.sha256;
@@ -143,14 +144,16 @@ export function createV3ParentPublicationBatch({
       const latestBody = Buffer.from(latest.body);
       await assertOwned();
       if (publicationState) {
-        // Prepared transition and clean transition each need conditional PUT and GET.
+        const { requests, lockChecks } = V3_STATE_TRANSITION_BUDGET;
+        // Include both control transitions and the assertion between them
+        // and the first parent/latest mutation.
         const extraLockChecks = (latestUnchanged ? 0 : 1) + (publicationState.incremental ? 1 : 0);
-        admit(remainingRequests + 4, remainingLockChecks + 7 + extraLockChecks);
+        admit(remainingRequests + 2 * requests, remainingLockChecks + 2 * lockChecks + 1 + extraLockChecks);
         const rootKey = parentKeys.at(-1);
         const canonical_root = staged.get(rootKey)?.object ?? { key: rootKey, ...predecessors.get(rootKey) };
         await publicationState.prepare({ canonical_root, latest_global: latest, plan_sha256: planSha, authorizedChanges: allowedChanges });
         await assertOwned();
-        admit(remainingRequests + 2, remainingLockChecks + 3 + extraLockChecks);
+        admit(remainingRequests + requests, remainingLockChecks + lockChecks + extraLockChecks);
       } else admit(remainingRequests, remainingLockChecks);
       applying = true;
       log("admitted", { remaining_r2_request_bound: remainingRequests,
@@ -186,7 +189,7 @@ export function createV3ParentPublicationBatch({
       }
       lastVerified = latestKey;
       await assertOwned();
-      if (publicationState) await publicationState.finish();
+      if (publicationState) await publicationState.finish({ requireObserved: true });
     },
     get attemptedKey() { return attemptedKey; },
     get lastVerified() { return lastVerified; },
