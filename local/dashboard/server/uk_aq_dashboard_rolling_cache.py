@@ -5,13 +5,25 @@ from __future__ import annotations
 import hashlib
 import calendar
 import json
+from collections import Counter
 import uk_aq_dashboard_r2_billing as r2_billing
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 RETENTION_DAYS = 30
 DAILY_TASK_OVERLAP = timedelta(minutes=10)
-EGRESS_OVERLAP = timedelta(minutes=15)
+# Include the Dashboard's 15-minute upload interval plus sync and transfer lag.
+EGRESS_OVERLAP = timedelta(minutes=25)
+EGRESS_MINUTE_DATASET = "service_egress_metrics_minute"
+EGRESS_RECENT_DATASET = "service_egress_metrics_daily"
+EGRESS_MINUTE_SECONDS = 5 * 60
+EGRESS_RECENT_SECONDS = 60 * 60
+EGRESS_HISTORY_SECONDS = 24 * 60 * 60
+EGRESS_HYDRATION_SECONDS = 5 * 60
+EGRESS_HYDRATION_RETRY_SECONDS = 60 * 60
+EGRESS_HISTORY_WINDOW_DAYS = 28
+EGRESS_RECENT_DAYS = 3
+EGRESS_VERIFIED_STATES = {"verified", "finalized"}
 SIZE_OVERLAP = timedelta(hours=2)
 INGEST_OVERLAP = timedelta(minutes=10)
 SIZE_SYNC_SECONDS = 60 * 60
@@ -34,6 +46,14 @@ EGRESS_SELECT = (
     "window_label,status,request_count,response_rows,response_bytes_est,upstream_bytes_est,"
     "duration_ms,error_count,notes"
 )
+EGRESS_DIMENSIONS = "env_name,project_ref,service_name,source_type,source_name,route_name,query_name,window_label,status"
+EGRESS_ORDER = ",".join(f"{field}.asc" for field in EGRESS_DIMENSIONS.split(","))
+EGRESS_STATUS_VIEW = "uk_aq_service_egress_daily_status"
+EGRESS_STATUS_FIELDS = ("day_utc", "state", "source_rows", "aggregate_rows", "deleted_minute_rows",
+                        "late_direct_rows", "verified_at", "updated_at", "last_error")
+EGRESS_DAILY_COUNTERS = ("request_count", "response_rows", "response_bytes_est", "upstream_bytes_est",
+                         "cache_hit_count", "cache_miss_count", "objects_written_count", "objects_written_bytes",
+                         "duration_ms", "error_count")
 
 DB_SIZE_SELECT = "bucket_hour,database_label,database_name,size_bytes,oldest_observed_at,recorded_at"
 SCHEMA_SIZE_SELECT = "bucket_hour,database_label,schema_name,size_bytes,oldest_observed_at,recorded_at"
@@ -245,12 +265,16 @@ def _task_cutoff_day(now: Optional[datetime] = None) -> date:
     return current - timedelta(days=RETENTION_DAYS - 1)
 
 
-def _state(dataset: str, role: str = "writer") -> Optional[Dict[str, Any]]:
+def _read_state(cursor, dataset):
+    cursor.execute("SELECT * FROM dashboard_sync_state WHERE dataset=%s", (dataset,))
+    return cursor.fetchone() or {}
+
+
+def _state(dataset: str, role: str = "writer") -> Dict[str, Any]:
     cache = _cache_module()
     with cache.connect(role) as connection:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT * FROM dashboard_sync_state WHERE dataset=%s", (dataset,))
-            return cursor.fetchone()
+            return _read_state(cursor, dataset)
 
 
 def _state_success(
@@ -262,7 +286,7 @@ def _state_success(
     source_window_end: Optional[datetime],
     source_row_count: int,
     full_reconcile_day: Optional[date] = None,
-) -> None:
+) -> datetime:
     now = _naive_utc(_utcnow())
     cursor.execute(
         """
@@ -294,9 +318,10 @@ def _state_success(
             max(0, int(source_row_count)),
         ),
     )
+    return now
 
 
-def record_sync_failure(dataset: str, code: str = "refresh_failed") -> None:
+def record_sync_failure(dataset: str, code: str = "refresh_failed") -> datetime:
     cache = _cache_module()
     now = _naive_utc(_utcnow())
     with cache.connect("writer") as connection:
@@ -310,6 +335,7 @@ def record_sync_failure(dataset: str, code: str = "refresh_failed") -> None:
                 (dataset, now, code[:64]),
             )
         connection.commit()
+    return now
 
 
 def _source_base(core, url: str) -> str:
@@ -489,11 +515,7 @@ def read_daily_task_runs(day: date, mode: str, role: str = "reader") -> Optional
 
 
 def _egress_dimension_hash(row: Dict[str, Any]) -> bytes:
-    parts = [
-        str(row.get(name) or "")
-        for name in ("env_name", "project_ref", "service_name", "source_type", "source_name",
-                     "route_name", "query_name", "window_label", "status")
-    ]
+    parts = [str(row.get(name) or "") for name in EGRESS_DIMENSIONS.split(",")]
     return hashlib.sha256("\0".join(parts).encode("utf-8")).digest()
 
 
@@ -502,37 +524,48 @@ def _egress_retention_day(today: date) -> date:
     return date(prior_year, today.month, min(today.day, calendar.monthrange(prior_year, today.month)[1]))
 
 
-class DailyEgressSyncError(RuntimeError):
-    """The minute sync succeeded, but the daily sync failed."""
-
-
-def sync_service_egress(core) -> Dict[str, Any]:
+def _egress_source(core):
     if not core.OBS_AQIDB_SUPABASE_URL or not core.OBS_AQIDB_SECRET_KEY:
         raise RuntimeError("ObsAQIDB egress source is not configured")
-    now = _utcnow()
-    today = now.date()
-    state = _state("service_egress_metrics_minute")
-    watermark = _parse_ts((state or {}).get("watermark_at"))
-    since = datetime.combine(today, datetime.min.time())
-    if watermark and watermark.date() == today:
-        since = max(since, watermark - EGRESS_OVERLAP)
     base = _source_base(core, core.OBS_AQIDB_SUPABASE_URL)
     headers = core._postgrest_headers(core.OBS_AQIDB_SECRET_KEY, schema=core.PUBLIC_SCHEMA)
-    env_name = str(core.os.getenv("UK_AQ_ENV_NAME") or "").strip()
+    env_name = str(core.os.getenv("UK_AQ_ENV_NAME") or "").strip().upper()
     if env_name not in {"TEST", "LIVE"}:
         raise RuntimeError("UK_AQ_ENV_NAME must explicitly identify TEST or LIVE for egress sync")
-    environment = f"eq.{env_name}"
-    rows, truncated = core._fetch_all_limited(base, headers, core.SERVICE_EGRESS_MINUTE_VIEW, {
-        "select": EGRESS_SELECT, "bucket_minute": f"gte.{core._to_postgrest_ts(since)}",
-        "env_name": environment, "order": "bucket_minute.asc",
-    }, page_size=1000, max_rows=10000)
+    return base, headers, f"eq.{env_name}"
+
+
+def _egress_fetch(core, source, view, params, request_counts, *, page_size=1000, max_rows=10000):
+    def count_request():
+        request_counts[view] += 1
+
+    base, headers, _ = source
+    rows, truncated = core._fetch_all_limited(
+        base, headers, view, params, page_size=page_size, max_rows=max_rows, on_request=count_request,
+    )
     if truncated:
-        raise RuntimeError("current-day egress sync reached 10000-row bound")
-    cache = _cache_module()
+        raise RuntimeError("egress source read reached its row limit")
+    return rows
+
+
+def sync_service_egress_minute(core, request_counts) -> int:
+    source = _egress_source(core)
+    now = _utcnow()
+    today = now.date()
+    midnight = datetime.combine(today, datetime.min.time())
+    watermark = _parse_ts((_state(EGRESS_MINUTE_DATASET) or {}).get("watermark_at"))
     max_bucket = watermark if watermark and watermark.date() == today else None
+    since = max(midnight, max_bucket - EGRESS_OVERLAP) if max_bucket else midnight
+    rows = _egress_fetch(core, source, core.SERVICE_EGRESS_MINUTE_VIEW, {
+        "select": EGRESS_SELECT,
+        "and": f"(bucket_minute.gte.{core._to_postgrest_ts(since)},"
+               f"bucket_minute.lt.{core._to_postgrest_ts(midnight + timedelta(days=1))})",
+        "env_name": source[2], "order": f"bucket_minute.asc,{EGRESS_ORDER}",
+    }, request_counts)
+    cache = _cache_module()
     with cache.connect("writer") as connection:
         with connection.cursor() as cursor:
-            cursor.execute("DELETE FROM service_egress_metrics_minute WHERE bucket_minute < %s", (datetime.combine(today, datetime.min.time()),))
+            cursor.execute("DELETE FROM service_egress_metrics_minute WHERE bucket_minute < %s", (midnight,))
             for row in rows:
                 bucket = _parse_ts(row.get("bucket_minute"))
                 if bucket is None or bucket.date() != today:
@@ -558,92 +591,138 @@ def sync_service_egress(core) -> Dict[str, Any]:
                     max(0,_int(row.get("response_bytes_est")) or 0),max(0,_int(row.get("upstream_bytes_est")) or 0),
                     max(0,_int(row.get("duration_ms")) or 0),max(0,_int(row.get("error_count")) or 0),
                     _json(row.get("notes")) if isinstance(row.get("notes"),dict) else None))
-            _state_success(cursor,"service_egress_metrics_minute",watermark_at=max_bucket,
+            _state_success(cursor,EGRESS_MINUTE_DATASET,watermark_at=max_bucket,
                            source_window_start=since,source_window_end=_naive_utc(now),source_row_count=len(rows))
         connection.commit()
-    try:
-        sync_service_egress_daily(core, base=base, headers=headers, environment=environment)
-    except Exception as exc:
-        record_sync_failure("service_egress_metrics_daily")
-        raise DailyEgressSyncError("daily egress source sync failed") from exc
-    return {"source_rows": len(rows)}
+    return len(rows)
 
 
-def sync_service_egress_daily(core, *, base: str, headers: Dict[str, str], environment: str) -> None:
+def _daily_statuses(core, source, day_filter, request_counts):
+    return _egress_fetch(core, source, EGRESS_STATUS_VIEW, {
+        "select": ",".join(EGRESS_STATUS_FIELDS), **day_filter, "order": "day_utc.asc",
+    }, request_counts, page_size=400, max_rows=400)
+
+
+def _daily_range(start, end):
+    return {"and": f"(day_utc.gte.{start},day_utc.lte.{end})"}
+
+
+def _status_values(row):
+    return (
+        str(row["day_utc"]), row.get("state") or "dirty",
+        *(_int(row.get(field)) or 0 for field in EGRESS_STATUS_FIELDS[2:6]),
+        _parse_ts(row.get("verified_at")), _parse_ts(row.get("updated_at")),
+        str(row.get("last_error") or "")[:500] or None,
+    )
+
+
+def _replace_egress_days(core, source, today, days, day_filter, statuses, request_counts, *, recent=False):
+    verified = {row["day_utc"]: row for row in statuses if row["state"] in EGRESS_VERIFIED_STATES}
+    daily = []
+    if verified:
+        daily = _egress_fetch(core, source, core.SERVICE_EGRESS_DAILY_VIEW, {
+            "select": ",".join(("day_utc", EGRESS_DIMENSIONS, *EGRESS_DAILY_COUNTERS, "recorded_at")),
+            "day_utc": "in.(" + ",".join(verified) + ")", "env_name": source[2], "order": f"day_utc.asc,{EGRESS_ORDER}",
+        }, request_counts)
+    if _daily_statuses(core, source, day_filter, request_counts) != statuses:
+        raise RuntimeError("daily egress source changed during sync")
+    counts = Counter(row["day_utc"] for row in daily)
+    if any(counts[day] != _int(row.get("aggregate_rows")) or not _parse_ts(row.get("verified_at"))
+           for day, row in verified.items()):
+        raise RuntimeError("verified egress aggregate is incomplete")
+
+    slots = ",".join(["%s"] * len(days))
+    with _cache_module().connect("writer") as connection:
+        with connection.cursor() as cursor:
+            # A pass crossing midnight can overlap the next day's recent window.
+            if _utcnow().date() != today:
+                raise RuntimeError("UTC day changed during daily egress sync")
+            cursor.execute(f"DELETE FROM service_egress_metrics_daily WHERE day_utc IN ({slots})", days)
+            cursor.execute(f"DELETE FROM service_egress_daily_status WHERE day_utc IN ({slots})", days)
+            if statuses:
+                cursor.executemany("""INSERT INTO service_egress_daily_status
+                    (day_utc,state,source_rows,aggregate_rows,deleted_minute_rows,late_direct_rows,verified_at,updated_at,last_error)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""", [_status_values(row) for row in statuses])
+            if daily:
+                cursor.executemany("""INSERT INTO service_egress_metrics_daily
+                    (day_utc,dimension_hash,env_name,project_ref,service_name,source_type,source_name,
+                     route_name,query_name,window_label,status,request_count,response_rows,response_bytes_est,
+                     upstream_bytes_est,cache_hit_count,cache_miss_count,objects_written_count,
+                     objects_written_bytes,duration_ms,error_count,recorded_at)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""", [
+                    (row["day_utc"], _egress_dimension_hash(row),
+                     *(row[field] for field in EGRESS_DIMENSIONS.split(",")),
+                     *(max(0, _int(row.get(field)) or 0) for field in EGRESS_DAILY_COUNTERS),
+                     _parse_ts(row.get("recorded_at"))) for row in daily
+                ])
+            if recent:
+                cutoff = _egress_retention_day(today)
+                cursor.execute("DELETE FROM service_egress_metrics_daily WHERE day_utc < %s", (cutoff,))
+                cursor.execute("DELETE FROM service_egress_daily_status WHERE day_utc < %s", (cutoff,))
+                _state_success(cursor, EGRESS_RECENT_DATASET, watermark_at=None,
+                               source_window_start=datetime.combine(days[0], datetime.min.time()),
+                               source_window_end=datetime.combine(days[-1], datetime.min.time()),
+                               source_row_count=len(daily))
+        connection.commit()
+    return len(daily)
+
+
+def sync_service_egress_recent(core, request_counts):
+    source = _egress_source(core)
+    today = _utcnow().date()
+    days = [today - timedelta(days=offset) for offset in range(EGRESS_RECENT_DAYS, 0, -1)]
+    day_filter = _daily_range(days[0], days[-1])
+    statuses = _daily_statuses(core, source, day_filter, request_counts)
+    return _replace_egress_days(core, source, today, days, day_filter, statuses, request_counts, recent=True)
+
+
+def _local_history_index(start, end):
+    with _cache_module().connect("writer") as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT * FROM service_egress_daily_status WHERE day_utc BETWEEN %s AND %s", (start, end))
+            statuses = {str(row["day_utc"]): _status_values(row) for row in cursor.fetchall()}
+            cursor.execute("""SELECT day_utc, COUNT(*) AS row_count FROM service_egress_metrics_daily
+                WHERE day_utc BETWEEN %s AND %s GROUP BY day_utc""", (start, end))
+            counts = {str(row["day_utc"]): row["row_count"] for row in cursor.fetchall()}
+    return statuses, counts
+
+
+def sync_service_egress_history(core, state, request_counts):
+    """Compare one hydration window or one metadata-only scan of retained history."""
+    source = _egress_source(core)
     today = _utcnow().date()
     cutoff = _egress_retention_day(today)
-    state = _state("service_egress_metrics_daily") or {}
-    last_oldest = state.get("last_full_reconcile_day")
-    if isinstance(last_oldest, datetime):
-        last_oldest = last_oldest.date()
-    if last_oldest and last_oldest > cutoff:
-        end = last_oldest - timedelta(days=1)
-        start = max(cutoff, end - timedelta(days=27))
-    else:
-        end = today - timedelta(days=1)
-        start = max(cutoff, end - timedelta(days=27))
-    # Reconcile a mutable three-day overlap every tick, and one older 28-day
-    # hydration window. Each successful window replaces local rows atomically.
-    windows = [(max(cutoff,today-timedelta(days=3)),today- timedelta(days=1))]
-    if (start,end) != windows[0]:
-        windows.append((start,end))
-    cache = _cache_module()
-    for window_start,window_end in windows:
-        if window_start > window_end:
-            continue
-        day_filter = f"(day_utc.gte.{window_start.isoformat()},day_utc.lte.{window_end.isoformat()})"
-        statuses, status_bound = core._fetch_all_limited(base,headers,"uk_aq_service_egress_daily_status",{
-            "select":"day_utc,state,source_rows,aggregate_rows,deleted_minute_rows,late_direct_rows,verified_at,updated_at,last_error",
-            "and":day_filter,"order":"day_utc.asc"},page_size=400,max_rows=400)
-        daily, daily_bound = core._fetch_all_limited(base,headers,core.SERVICE_EGRESS_DAILY_VIEW,{
-            "select":"day_utc,env_name,project_ref,service_name,source_type,source_name,route_name,query_name,window_label,status,request_count,response_rows,response_bytes_est,upstream_bytes_est,cache_hit_count,cache_miss_count,objects_written_count,objects_written_bytes,duration_ms,error_count,recorded_at",
-            "and":day_filter,"env_name":environment,"order":"day_utc.asc"},page_size=1000,max_rows=10000)
-        if status_bound or daily_bound:
-            raise RuntimeError("daily egress sync reached bounded read limit")
-        status_check, check_bound = core._fetch_all_limited(base,headers,"uk_aq_service_egress_daily_status",{
-            "select":"day_utc,state,source_rows,aggregate_rows,deleted_minute_rows,late_direct_rows,verified_at,updated_at,last_error",
-            "and":day_filter,"order":"day_utc.asc"},page_size=400,max_rows=400)
-        if check_bound or status_check != statuses:
-            raise RuntimeError("daily egress day changed during local source sync")
-        with cache.connect("writer") as connection:
-            with connection.cursor() as cursor:
-                cursor.execute("DELETE FROM service_egress_metrics_daily WHERE day_utc BETWEEN %s AND %s",(window_start,window_end))
-                cursor.execute("DELETE FROM service_egress_daily_status WHERE day_utc BETWEEN %s AND %s",(window_start,window_end))
-                for row in statuses:
-                    day = row.get("day_utc")
-                    cursor.execute("""INSERT INTO service_egress_daily_status
-                        (day_utc,state,source_rows,aggregate_rows,deleted_minute_rows,late_direct_rows,verified_at,updated_at,last_error)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(
-                        day,row.get("state") or "dirty",_int(row.get("source_rows")) or 0,
-                        _int(row.get("aggregate_rows")) or 0,_int(row.get("deleted_minute_rows")) or 0,
-                        _int(row.get("late_direct_rows")) or 0,_parse_ts(row.get("verified_at")),
-                        _parse_ts(row.get("updated_at")),str(row.get("last_error") or "")[:500] or None))
-                verified = {str(row.get("day_utc")) for row in statuses if row.get("state") in {"verified","finalized"}}
-                for row in daily:
-                    if str(row.get("day_utc")) not in verified:
-                        continue
-                    cursor.execute("""INSERT INTO service_egress_metrics_daily
-                        (day_utc,dimension_hash,env_name,project_ref,service_name,source_type,source_name,
-                         route_name,query_name,window_label,status,request_count,response_rows,response_bytes_est,
-                         upstream_bytes_est,cache_hit_count,cache_miss_count,objects_written_count,
-                         objects_written_bytes,duration_ms,error_count,recorded_at)
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",(
-                        row.get("day_utc"),_egress_dimension_hash(row),str(row.get("env_name") or "unknown"),
-                        str(row.get("project_ref") or ""),str(row.get("service_name") or "unknown"),
-                        str(row.get("source_type") or "other"),str(row.get("source_name") or ""),
-                        str(row.get("route_name") or ""),str(row.get("query_name") or ""),
-                        str(row.get("window_label") or ""),str(row.get("status") or "ok"),
-                        *[max(0,_int(row.get(field)) or 0) for field in (
-                            "request_count","response_rows","response_bytes_est","upstream_bytes_est",
-                            "cache_hit_count","cache_miss_count","objects_written_count","objects_written_bytes",
-                            "duration_ms","error_count")],_parse_ts(row.get("recorded_at"))))
-                cursor.execute("DELETE FROM service_egress_metrics_daily WHERE day_utc < %s",(cutoff,))
-                cursor.execute("DELETE FROM service_egress_daily_status WHERE day_utc < %s",(cutoff,))
-                _state_success(cursor,"service_egress_metrics_daily",watermark_at=None,
-                               source_window_start=datetime.combine(window_start,datetime.min.time()),
-                               source_window_end=datetime.combine(window_end,datetime.min.time()),
-                               source_row_count=len(daily),full_reconcile_day=window_start if (window_start,window_end)==(start,end) else None)
-            connection.commit()
+    end = today - timedelta(days=EGRESS_RECENT_DAYS + 1)
+    start = cutoff
+    if not state.get("hydration_complete"):
+        if state.get("next_end"):
+            end = min(end, max(cutoff, date.fromisoformat(state["next_end"])))
+        start = max(cutoff, end - timedelta(days=EGRESS_HISTORY_WINDOW_DAYS - 1))
+
+    statuses = _daily_statuses(core, source, _daily_range(start, end), request_counts)
+    source_index = {row["day_utc"]: row for row in statuses}
+    local_index, local_counts = _local_history_index(start, end)
+    changed = []
+    for offset in range((end - start).days + 1):
+        day = (start + timedelta(days=offset)).isoformat()
+        status = source_index.get(day)
+        expected_rows = status["aggregate_rows"] if status and status["state"] in EGRESS_VERIFIED_STATES else 0
+        if (_status_values(status) if status else None) != local_index.get(day) or expected_rows != local_counts.get(day, 0):
+            changed.append(day)
+
+    row_count = 0
+    for offset in range(0, len(changed), EGRESS_HISTORY_WINDOW_DAYS):
+        days = changed[offset:offset + EGRESS_HISTORY_WINDOW_DAYS]
+        day_filter = {"day_utc": "in.(" + ",".join(days) + ")"}
+        before = [source_index[day] for day in days if day in source_index]
+        row_count += _replace_egress_days(core, source, today, days, day_filter, before, request_counts)
+
+    # Missing or dirty dates stay visible through local status coverage. The
+    # cursor tracks inspected dates, so unavailable history cannot loop forever.
+    if not state.get("hydration_complete"):
+        state["hydration_complete"] = start == cutoff
+        state["next_end"] = None if start == cutoff else (start - timedelta(days=1)).isoformat()
+    return row_count, len(changed), start, end
 
 
 def _size_sync_due(dataset: str) -> bool:
@@ -766,13 +845,12 @@ def read_schema_size_metrics(role: str = "writer", lookback_days: int = 30) -> L
     } for row in rows]
 
 
-def read_service_egress(role: str = "writer", lookback_hours: int = 24) -> List[Dict[str, Any]]:
-    cache = _cache_module()
-    since = datetime.combine(_utcnow().date(), datetime.min.time())
-    with cache.connect(role) as connection:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT * FROM service_egress_metrics_minute WHERE bucket_minute >= %s ORDER BY bucket_minute ASC", (since,))
-            rows = cursor.fetchall() or []
+def _read_service_egress_minute(cursor, today):
+    since = datetime.combine(today, datetime.min.time())
+    cursor.execute("""SELECT * FROM service_egress_metrics_minute
+        WHERE bucket_minute >= %s AND bucket_minute < %s ORDER BY bucket_minute""",
+        (since, since + timedelta(days=1)))
+    rows = cursor.fetchall()
     result = []
     for row in rows:
         result.append({
@@ -789,43 +867,70 @@ def read_service_egress(role: str = "writer", lookback_hours: int = 24) -> List[
     return result
 
 
-def read_service_egress_daily(role: str = "writer", days: int = 28) -> List[Dict[str, Any]]:
-    cutoff = _egress_retention_day(_utcnow().date()) if days == 365 else _utcnow().date() - timedelta(days=min(max(days,1),28))
-    with _cache_module().connect(role) as connection:
+def read_service_egress_snapshot(history_days):
+    today = _utcnow().date()
+    recent_cutoff = today - timedelta(days=28)
+    history_cutoff = _egress_retention_day(today) if history_days == 365 else recent_cutoff
+    try:
+        history_state = _cache_module().read_egress_history_state()
+    except (OSError, ValueError):
+        history_state = {"last_error_code": "state_unavailable"}
+    with _cache_module().connect("reader") as connection:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT * FROM service_egress_metrics_daily WHERE day_utc >= %s ORDER BY day_utc",(cutoff,))
-            rows = cursor.fetchall() or []
-    return [{**row,"day_utc":_iso(row.get("day_utc")),"recorded_at":_iso(row.get("recorded_at")),
-             "dimension_hash":None} for row in rows]
-
-
-def read_service_egress_status(role: str = "writer", days: int = 28) -> List[Dict[str, Any]]:
-    cutoff = _egress_retention_day(_utcnow().date()) if days == 365 else _utcnow().date() - timedelta(days=min(max(days,1),28))
-    with _cache_module().connect(role) as connection:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT * FROM service_egress_daily_status WHERE day_utc >= %s ORDER BY day_utc",(cutoff,))
-            rows = cursor.fetchall() or []
-    return [{**row,"day_utc":_iso(row.get("day_utc")),"verified_at":_iso(row.get("verified_at")),
-             "updated_at":_iso(row.get("updated_at"))} for row in rows]
-
-
-def read_service_egress_overview(role: str = "writer", days: int = 28) -> List[Dict[str, Any]]:
-    cutoff = _egress_retention_day(_utcnow().date()) if days == 365 else _utcnow().date() - timedelta(days=min(max(days,1),28))
-    with _cache_module().connect(role) as connection:
-        with connection.cursor() as cursor:
-            cursor.execute("""SELECT day_utc,SUM(request_count) AS request_count,
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            minute_state = _read_state(cursor, EGRESS_MINUTE_DATASET)
+            recent_state = _read_state(cursor, EGRESS_RECENT_DATASET)
+            minute = _read_service_egress_minute(cursor, today)
+            cursor.execute("SELECT * FROM service_egress_metrics_daily WHERE day_utc >= %s AND day_utc < %s ORDER BY day_utc",
+                           (recent_cutoff, today))
+            daily = [{**row, "day_utc": _iso(row["day_utc"]), "recorded_at": _iso(row["recorded_at"]),
+                      "dimension_hash": None} for row in cursor.fetchall()]
+            cursor.execute("SELECT * FROM service_egress_daily_status WHERE day_utc >= %s AND day_utc < %s ORDER BY day_utc",
+                           (history_cutoff, today))
+            status = [{**row, "day_utc": _iso(row["day_utc"]), "verified_at": _iso(row["verified_at"]),
+                       "updated_at": _iso(row["updated_at"])} for row in cursor.fetchall()]
+            cursor.execute("""SELECT day_utc,SUM(request_count) AS request_count,COUNT(*) AS row_count,
                 SUM(response_bytes_est) AS response_bytes_est,SUM(error_count) AS error_count
-                FROM service_egress_metrics_daily WHERE day_utc >= %s GROUP BY day_utc ORDER BY day_utc""",(cutoff,))
-            rows = cursor.fetchall() or []
-    return [{**row,"day_utc":_iso(row.get("day_utc")),
-             "request_count":int(row.get("request_count") or 0),
-             "response_bytes_est":int(row.get("response_bytes_est") or 0),
-             "error_count":int(row.get("error_count") or 0)} for row in rows]
+                FROM service_egress_metrics_daily WHERE day_utc >= %s AND day_utc < %s GROUP BY day_utc ORDER BY day_utc""",
+                (history_cutoff, today))
+            overview = [{**row, "day_utc": _iso(row["day_utc"]),
+                         **{field: int(row[field]) for field in ("request_count", "response_bytes_est", "error_count")}}
+                        for row in cursor.fetchall()]
+    now = _naive_utc(_utcnow())
+
+    def fresh(state, tolerance):
+        last_success = _parse_ts(state.get("last_success_at"))
+        return last_success and timedelta(0) <= now - last_success <= tolerance and not state.get("last_error_code")
+
+    minute_error = None
+    if not fresh(minute_state, timedelta(minutes=15)) or (_parse_ts(minute_state.get("source_window_end")) or datetime.min).date() != today:
+        minute_error = "Current-day minute egress is stale or unavailable"
+    daily_error = None
+    recent_end = _parse_ts(recent_state.get("source_window_end"))
+    recent_start = _parse_ts(recent_state.get("source_window_start"))
+    if (not fresh(recent_state, timedelta(hours=2)) or not recent_start or not recent_end
+            or recent_start.date() != today - timedelta(days=EGRESS_RECENT_DAYS)
+            or recent_end.date() != today - timedelta(days=1)):
+        daily_error = "Recent completed-day egress is stale or unavailable"
+    history_error = None
+    if history_state.get("last_error_code"):
+        history_error = "Older egress history refresh failed; showing available local history"
+    elif not history_state.get("hydration_complete") or not history_state.get("last_success_at"):
+        history_error = "Older egress history is still being checked"
+    elif not fresh(history_state, timedelta(hours=26)):
+        history_error = "Older egress history is stale; showing available local history"
+
+    return {
+        "service_egress_metrics": minute, "service_egress_daily_metrics": daily,
+        "service_egress_daily_status": status, "service_egress_daily_overview": overview,
+        "service_egress_history_days": history_days, "service_egress_minute_error": minute_error,
+        "service_egress_daily_error": daily_error, "service_egress_history_error": history_error,
+        "service_egress_metrics_error": "; ".join(filter(None, (minute_error, daily_error, history_error))) or None,
+    }
 
 
-def store_r2_usage(usage: Optional[Dict[str, Any]]) -> None:
-    if not isinstance(usage, dict):
-        return
+def store_r2_usage(usage: Dict[str, Any]) -> datetime:
     usage = r2_billing.guard_usage(usage)
     now = _utcnow()
     bucket = now.replace(minute=0, second=0, microsecond=0)
@@ -842,21 +947,26 @@ def store_r2_usage(usage: Optional[Dict[str, Any]]) -> None:
                    source_generated_at=VALUES(source_generated_at),payload=VALUES(payload)""",
                 (_naive_utc(bucket), _int(usage.get("standard_used_bytes")), _int(usage.get("standard_objects")),
                  _int(usage.get("class_a_used_requests")), _int(usage.get("class_b_used_requests")),
-                 source_generated, _json(usage)),
+                 source_generated, cache.encode_cache_payload(usage)),
             )
             cursor.execute("DELETE FROM r2_usage_hourly WHERE bucket_hour < %s", (_naive_utc(_retention_start(now)),))
-            _state_success(cursor, "r2_usage_hourly", watermark_at=_naive_utc(bucket),
+            attempted_at = _state_success(cursor, "r2_usage_hourly", watermark_at=_naive_utc(bucket),
                            source_window_start=_naive_utc(bucket), source_window_end=_naive_utc(now), source_row_count=1)
         connection.commit()
+    return attempted_at
 
 
-def read_latest_r2_usage(role: str = "writer") -> Optional[Dict[str, Any]]:
+def read_r2_account_snapshot():
     cache = _cache_module()
-    with cache.connect(role) as connection:
+    with cache.connect("reader") as connection:
         with connection.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            state = _read_state(cursor, "r2_usage_hourly")
             cursor.execute("SELECT payload FROM r2_usage_hourly ORDER BY bucket_hour DESC LIMIT 1")
             row = cursor.fetchone()
-    return r2_billing.guard_usage(_decode_json((row or {}).get("payload"))) if row else None
+    usage = _decode_json((row or {}).get("payload"))
+    return r2_billing.guard_usage(usage), state
 
 
 def read_r2_usage_history(role: str = "reader", lookback_days: int = 30) -> List[Dict[str, Any]]:

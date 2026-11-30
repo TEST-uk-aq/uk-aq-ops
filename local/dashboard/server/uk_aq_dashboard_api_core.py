@@ -7,19 +7,22 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import math
 import os
 import re
 import secrets
+import signal
 import threading
 import warnings
 from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
 # Local macOS Python builds can emit this on every import; it's noisy for local logs.
@@ -149,6 +152,10 @@ DROPBOX_HISTORY_MTIME_CACHE_STATE: Dict[str, Any] = {
 }
 SERVICE_EGRESS_METRICS_LOCK = threading.Lock()
 SERVICE_EGRESS_METRICS_STATE: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+SERVICE_EGRESS_UPLOAD_SECONDS = 15 * 60
+SERVICE_EGRESS_BUFFER_ROWS = 2000
+SERVICE_EGRESS_BATCH_ROWS = 500
+SERVICE_EGRESS_DROPPED_REQUESTS = 0
 DISPATCH_RUNS_STATE: Dict[str, Any] = {
     "rows": [],
     "latest_created_at": None,
@@ -437,10 +444,14 @@ def _record_dashboard_supabase_response(
     duration_ms: int,
     query_name: str = "dashboard_read",
 ) -> None:
+    global SERVICE_EGRESS_DROPPED_REQUESTS
     if not _bool_env("UK_AQ_SERVICE_EGRESS_METRICS_ENABLED", False):
         return
     identity = _dashboard_supabase_identity(url)
     if identity is None:
+        return
+    env_name = str(os.getenv("UK_AQ_ENV_NAME") or "").strip().upper()
+    if env_name not in {"TEST", "LIVE"}:
         return
 
     now = datetime.now(timezone.utc)
@@ -450,6 +461,7 @@ def _record_dashboard_supabase_response(
     status_class = f"{status_code // 100}xx" if 100 <= status_code <= 599 else "other"
     key = (
         bucket_minute,
+        env_name,
         identity["project_ref"],
         identity["source_name"],
         identity["route_name"],
@@ -458,14 +470,15 @@ def _record_dashboard_supabase_response(
         str(status_code),
     )
     response_bytes = len(response.content or b"")
-    if str(os.getenv("UK_AQ_ENV_NAME") or "").strip() not in {"TEST", "LIVE"}:
-        return
     with SERVICE_EGRESS_METRICS_LOCK:
         row = SERVICE_EGRESS_METRICS_STATE.get(key)
         if row is None:
+            if len(SERVICE_EGRESS_METRICS_STATE) >= SERVICE_EGRESS_BUFFER_ROWS:
+                SERVICE_EGRESS_DROPPED_REQUESTS += 1
+                return
             row = {
                 "bucket_minute": bucket_minute,
-                "env_name": str(os.getenv("UK_AQ_ENV_NAME") or "").strip(),
+                "env_name": env_name,
                 "project_ref": identity["project_ref"],
                 "service_name": "dashboard.dev",
                 "source_type": "supabase_postgrest",
@@ -494,13 +507,14 @@ def _record_dashboard_supabase_response(
 
 
 def _flush_dashboard_service_egress_metrics() -> None:
-    if not _bool_env("UK_AQ_SERVICE_EGRESS_METRICS_ENABLED", False):
-        return
+    global SERVICE_EGRESS_DROPPED_REQUESTS
     with SERVICE_EGRESS_METRICS_LOCK:
-        if not SERVICE_EGRESS_METRICS_STATE:
-            return
         rows = list(SERVICE_EGRESS_METRICS_STATE.values())
         SERVICE_EGRESS_METRICS_STATE.clear()
+        dropped = SERVICE_EGRESS_DROPPED_REQUESTS
+        SERVICE_EGRESS_DROPPED_REQUESTS = 0
+    if not rows:
+        return
 
     metrics_url = str(OBS_AQIDB_SUPABASE_URL or "").strip().rstrip("/")
     metrics_key = str(OBS_AQIDB_SECRET_KEY or "").strip()
@@ -509,37 +523,69 @@ def _flush_dashboard_service_egress_metrics() -> None:
             "severity": "WARNING",
             "event": "dashboard_service_egress_metrics_warning",
             "reason": "metrics_destination_not_configured",
-            "rows": len(rows),
-        }))
+            "rows": len(rows), "dropped_requests": dropped,
+        }), flush=True)
         return
 
+    errors = Counter()
+    batches = 0
+    for offset in range(0, len(rows), SERVICE_EGRESS_BATCH_ROWS):
+        batches += 1
+        try:
+            # The RPC adds counters. Never replay a batch after an ambiguous write.
+            response = requests.post(
+                f"{metrics_url}/rest/v1/rpc/{SERVICE_EGRESS_METRICS_RPC}",
+                headers={
+                    "apikey": metrics_key,
+                    "Authorization": f"Bearer {metrics_key}",
+                    "Accept-Profile": PUBLIC_SCHEMA,
+                    "Content-Profile": PUBLIC_SCHEMA,
+                    "Content-Type": "application/json",
+                    "Prefer": "return=minimal",
+                    "x-ukaq-egress-bypass": "1",
+                },
+                json={"p_rows": rows[offset:offset + SERVICE_EGRESS_BATCH_ROWS]},
+                timeout=30,
+            )
+            if not response.ok:
+                errors[f"metrics_http_{response.status_code}"] += 1
+        except Exception:
+            errors["metrics_request_failed"] += 1
+    print(json.dumps({
+        "event": "dashboard_service_egress_upload",
+        "utc": datetime.now(timezone.utc).isoformat(),
+        "rows": len(rows), "batches": batches, "batch_errors": dict(errors),
+        "measured_requests": sum(row["request_count"] for row in rows),
+        "dropped_requests": dropped,
+    }), flush=True)
+
+
+@contextmanager
+def dashboard_egress_uploads():
+    if not _bool_env("UK_AQ_SERVICE_EGRESS_METRICS_ENABLED", False):
+        yield
+        return
+    stop = threading.Event()
+
+    def flush():
+        try:
+            _flush_dashboard_service_egress_metrics()
+        except Exception:
+            # Metrics cannot change the result of Dashboard operations.
+            pass
+
+    def upload():
+        while not stop.wait(SERVICE_EGRESS_UPLOAD_SECONDS):
+            flush()
+        flush()
+
+    worker = threading.Thread(target=upload, name="dashboard-egress-upload", daemon=True)
+    worker.start()
     try:
-        response = requests.post(
-            f"{metrics_url}/rest/v1/rpc/{SERVICE_EGRESS_METRICS_RPC}",
-            headers={
-                "apikey": metrics_key,
-                "Authorization": f"Bearer {metrics_key}",
-                "Accept-Profile": PUBLIC_SCHEMA,
-                "Content-Profile": PUBLIC_SCHEMA,
-                "Content-Type": "application/json",
-                "Prefer": "return=minimal",
-                "x-ukaq-egress-bypass": "1",
-            },
-            json={"p_rows": rows},
-            timeout=30,
-        )
-        if not response.ok:
-            reason = f"metrics_http_{response.status_code}"
-            raise RuntimeError(reason)
-    except Exception as exc:
-        message = str(exc)
-        reason = message if re.fullmatch(r"metrics_http_\d+", message) else "metrics_request_failed"
-        print(json.dumps({
-            "severity": "WARNING",
-            "event": "dashboard_service_egress_metrics_warning",
-            "reason": reason,
-            "rows": len(rows),
-        }))
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=5)
 
 
 def _resolve_r2_history_read_version() -> Dict[str, Any]:
@@ -1034,6 +1080,7 @@ def _fetch_all_limited(
     *,
     page_size: int,
     max_rows: int,
+    on_request: Optional[Callable[[], None]] = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     rows: List[Dict[str, Any]] = []
     offset = 0
@@ -1051,6 +1098,8 @@ def _fetch_all_limited(
         batch_params = dict(params)
         batch_params["limit"] = str(current_limit)
         batch_params["offset"] = str(offset)
+        if on_request is not None:
+            on_request()
         batch = _fetch_json(f"{base_url}/{table}", headers, batch_params)
         rows.extend(batch)
         if len(batch) < current_limit:
@@ -3205,9 +3254,7 @@ def _get_r2_usage_cached(
             not force_refresh
             and R2_CACHE_STATE.get("billing_key") == billing_key
             and isinstance(generated_at, datetime)
-            and (now - generated_at).total_seconds() < (
-                60 if r2_billing.configuration_valid() and r2_billing.period_error(cached_usage, now) else R2_CACHE_TTL_SECONDS
-            )
+            and (now - generated_at).total_seconds() < R2_CACHE_TTL_SECONDS
         ):
             return r2_billing.guard_usage(cached_usage, now), cached_error
 
@@ -4397,13 +4444,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if parsed.path.startswith("/api/") and not self._authorize_api_request():
                 return
             from uk_aq_dashboard_cache import serve_cached_request
+            if parsed.path == "/api/r2_metrics" and serve_cached_request(self, parsed):
+                return
             if parsed.path in {"/api/dashboard", "/api/storage_coverage", "/api/r2_metrics", "/api/r2_connector_counts"}:
                 try:
                     _ensure_history_generation()
                 except RuntimeError:
                     self._send_cache_json({"error": "History generation authority unavailable"}, 503)
                     return
-            if serve_cached_request(self, parsed):
+            if parsed.path != "/api/r2_metrics" and serve_cached_request(self, parsed):
                 return
             dashboard_redirects = {
                 "/ingest/": "/ingest",
@@ -4458,12 +4507,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if self._is_client_disconnect_error(exc):
                 return
             raise
-        finally:
-            try:
-                _flush_dashboard_service_egress_metrics()
-            except Exception:
-                # Metrics are observational and must not change dashboard responses.
-                pass
 
     def do_POST(self) -> None:
         try:
@@ -4481,12 +4524,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if self._is_client_disconnect_error(exc):
                 return
             raise
-        finally:
-            try:
-                _flush_dashboard_service_egress_metrics()
-            except Exception:
-                # Metrics are observational and must not change dashboard responses.
-                pass
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -4600,15 +4637,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             history_days = 365 if (query.get("egress_history_days") or [""])[0] == "365" else 28
             if include_metric_context and history_days == 365:
-                if os.getenv("UK_AQ_DASHBOARD_MYSQL_ENABLED", "false").lower() == "true":
-                    import uk_aq_dashboard_rolling_cache as rolling
-                    data["service_egress_daily_status"] = rolling.read_service_egress_status(role="reader", days=365)
-                    data["service_egress_daily_overview"] = rolling.read_service_egress_overview(role="reader", days=365)
-                else:
-                    history = _fetch_service_egress_metrics(365)
-                    data["service_egress_daily_status"] = history["status"]
-                    data["service_egress_daily_overview"] = history["overview"]
-                    data["service_egress_metrics_error"] = _join_error_messages(data.get("service_egress_metrics_error"), history["error"])
+                history = _fetch_service_egress_metrics(365)
+                data["service_egress_daily_status"] = history["status"]
+                data["service_egress_daily_overview"] = history["overview"]
+                data["service_egress_metrics_error"] = _join_error_messages(data.get("service_egress_metrics_error"), history["error"])
                 data["service_egress_history_days"] = 365
         except Exception as exc:
             payload = json.dumps({"error": str(exc)}, indent=2)
@@ -4621,6 +4653,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
         resolution = _resolve_r2_history_read_version()
         data = dict(data, r2_history_read_version=resolution, r2_history_read_version_effective=resolution)
+        if include_metric_context:
+            data["r2_refresh_interval_seconds"] = R2_CACHE_TTL_SECONDS
         if resolution["version"] == "v3":
             data["r2_domain_size_metrics"] = []
             data["r2_domain_size_metrics_error"] = None
@@ -4763,7 +4797,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if (query.get("force") or [""])[0].lower() in {"1", "true", "yes"}:
             _get_r2_usage_cached(force_refresh=True)
         try:
-            self._send_cache_json(build_product(__import__(__name__), "r2_metrics", self.server.base_url, self.server.service_role_key))
+            data = build_product(__import__(__name__), "r2_metrics", self.server.base_url, self.server.service_role_key)
+            self._send_cache_json(dict(data, r2_refresh_interval_seconds=R2_CACHE_TTL_SECONDS))
         except Exception:
             self._send_cache_json({"error": "Authoritative R2 metrics unavailable"}, 503)
 
@@ -5067,7 +5102,12 @@ def main() -> None:
     if r2_version.get("warning"):
         print(f"UK AQ dashboard R2 history read version warning: {r2_version['warning']}")
     print(f"UK AQ dashboard running at http://{args.host}:{args.port}")
-    server.serve_forever()
+    def stop_server(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop_server)
+    with dashboard_egress_uploads(), server:
+        server.serve_forever()
 
 
 if __name__ == "__main__":
