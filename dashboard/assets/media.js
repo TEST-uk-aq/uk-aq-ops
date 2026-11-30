@@ -212,8 +212,12 @@
   function metadataReason(code) {
     const reasons = {
       metadata_complete_or_unchanged: "Publisher metadata matches the saved values.",
+      metadata_identity_conflict: "Publisher metadata identifies a different article in part of the response. Review the fields Media could verify independently.",
+      metadata_identity_unusable: "Media could not verify some publisher URL declarations. Only independently supported fields are shown.",
+      metadata_identity_slash_verified: "The publisher’s trailing-slash URL was verified as the same article.",
       preview_image_metadata_missing: "The bounded publisher response did not supply an image URL.",
       invalid_preview_image_url: "The publisher supplied an invalid or unsupported image URL.",
+      preview_image_domain_blocked: "The publisher image is on a blocked domain.",
       invalid_local_copy_publisher_image_url: "Use a valid HTTPS image URL on the publisher’s domain or a Media-approved publisher image host.",
       publisher_restriction: "The publisher marked this article as restricted. Recheck publisher availability if access changes.",
       metadata_image_policy_not_permitted: "Metadata retrieval needs matching remote-preview or local-copy permissions. Check the source and article image policies.",
@@ -255,6 +259,7 @@
     const metadata = data.metadata || {};
     return [
       metadataReason(data.metadata_error || metadata.image_error || data.reason),
+      metadataReason(metadata.identity_diagnostic),
       metadata.partial_failure ? "Only part of the publisher response could be read." : "",
       metadata.published_at_conflict ? "The publisher supplied conflicting publication dates." : "",
     ].filter(Boolean).map(text => message(text)).join("");
