@@ -1,6 +1,8 @@
 // Private, operation-lifetime IPC only. No acknowledgement is durable evidence.
 import { randomUUID } from 'node:crypto';
 
+// Private coordinator-to-supervisor argument, consumed before the target command.
+export const ORIGINAL_OPERATION_ASSERTIONS_ARG = '--original-operation-assertions';
 export const ORIGINAL_OPERATION_REQUEST = 'uk_aq_prune_original_operation_assert';
 export const ORIGINAL_OPERATION_REPLY = 'uk_aq_prune_original_operation_reply';
 export const ORIGINAL_OPERATION_ASSERTION_MAX_MS = 5_000;

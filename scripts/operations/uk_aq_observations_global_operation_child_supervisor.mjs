@@ -3,7 +3,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-import { relayOriginalOperationAssertions } from './lib/uk_aq_prune_original_operation.mjs';
+import { ORIGINAL_OPERATION_ASSERTIONS_ARG, relayOriginalOperationAssertions } from './lib/uk_aq_prune_original_operation.mjs';
 import { INTEGRITY_CHANNEL_ENV, isIntegrityCoordinator, relayIntegrityAssertions } from './lib/uk_aq_integrity_original_operation.mjs';
 import { OBSERVATIONS_GLOBAL_OPERATION_LOCK_ENV } from '../../workers/shared/uk_aq_r2_history_writer.mjs';
 
@@ -15,7 +15,12 @@ function parseCommand(argv) {
   if (separator < 0 || separator === argv.length - 1) {
     throw new Error("Locked child supervisor requires -- followed by a command");
   }
+  const originalOperationAssertions = separator === 1 && argv[0] === ORIGINAL_OPERATION_ASSERTIONS_ARG;
+  if (separator !== 0 && !originalOperationAssertions) {
+    throw new Error("Invalid locked child supervisor assertion admission");
+  }
   return Object.freeze({
+    originalOperationAssertions,
     command: argv[separator + 1],
     commandArgs: Object.freeze(argv.slice(separator + 2)),
   });
@@ -35,6 +40,7 @@ export async function superviseLockedCommand({
   command,
   commandArgs = [],
   env = process.env,
+  originalOperationAssertions = false,
   livenessFd = COORDINATOR_LIVENESS_FD,
   spawnProcess = spawn,
 } = {}) {
@@ -95,19 +101,18 @@ export async function superviseLockedCommand({
   // After reporting the target result, remain alive until the coordinator
   // kills this whole process group and confirms no descendants survived.
   return await new Promise(() => {
-    const prune = env[OBSERVATIONS_GLOBAL_OPERATION_LOCK_ENV.owner] === 'prune_daily';
-    const integrity = !prune && env[OBSERVATIONS_GLOBAL_OPERATION_LOCK_ENV.owner] === 'integrity'
+    const integrity = !originalOperationAssertions && env[OBSERVATIONS_GLOBAL_OPERATION_LOCK_ENV.owner] === 'integrity'
       && Boolean(env[INTEGRITY_CHANNEL_ENV]) && isIntegrityCoordinator({ command, commandArgs });
     const targetEnv = { ...env };
     delete targetEnv[INTEGRITY_CHANNEL_ENV];
     if (integrity) targetEnv[INTEGRITY_CHANNEL_ENV] = env[INTEGRITY_CHANNEL_ENV];
     child = spawnProcess(command, commandArgs, {
       env: targetEnv,
-      stdio: prune ? ['inherit', 'inherit', 'inherit', 'ipc']
+      stdio: originalOperationAssertions ? ['inherit', 'inherit', 'inherit', 'ipc']
         : integrity ? ['inherit', 'inherit', 'inherit', 'pipe'] : 'inherit',
       detached: false,
     });
-    if (prune) closeAssertions = relayOriginalOperationAssertions({
+    if (originalOperationAssertions) closeAssertions = relayOriginalOperationAssertions({
       coordinator: process, child, onFailure: emergencyStop,
     });
     if (integrity) closeIntegrity = relayIntegrityAssertions({

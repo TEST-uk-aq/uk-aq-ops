@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
-import { withObservationsGlobalOperationLock } from '../workers/shared/uk_aq_r2_history_writer.mjs';
-import { runCommandWithObservationsGlobalOperationLock }
+import { OBSERVATIONS_GLOBAL_OPERATION_LOCK_ENV, withObservationsGlobalOperationLock } from '../workers/shared/uk_aq_r2_history_writer.mjs';
+import { runChildWhileLockHeld, runCommandWithObservationsGlobalOperationLock }
   from '../scripts/operations/uk_aq_with_observations_global_operation_lock.mjs';
 import { createPruneOriginalOperation, serveOriginalOperationAssertions, relayOriginalOperationAssertions,
   ORIGINAL_OPERATION_REPLY } from '../scripts/operations/lib/uk_aq_prune_original_operation.mjs';
@@ -103,22 +103,48 @@ test('bounded timeout and late success cannot restore an assertion capability', 
   } finally { operation.close(); }
 });
 
-test('the actual coordinator and child supervisor relay a live owner assertion without operational services', { timeout: 10000 }, async () => {
-  const db = database();
+test('the actual coordinator and supervisor agree on direct original-operation admission', { timeout: 10000 }, async t => {
   const moduleUrl = new URL('../scripts/operations/lib/uk_aq_prune_original_operation.mjs', import.meta.url).href;
   const contextUrl = new URL('../workers/shared/uk_aq_r2_history_writer.mjs', import.meta.url).href;
-  const code = `import { createPruneOriginalOperation } from ${JSON.stringify(moduleUrl)};
-    import { observationsGlobalOperationLockContext } from ${JSON.stringify(contextUrl)};
-    const c = observationsGlobalOperationLockContext({ expectedOwner: 'prune_daily' });
-    const o = createPruneOriginalOperation({ runId: c.run_id, nonce: c.nonce });
-    await o.assertHeld('preparation'); await o.assertHeld('gate_commit'); await o.assertHeld('gate_committed');
-    o.close(); process.disconnect();`;
-  const exitCode = await runCommandWithObservationsGlobalOperationLock({
-    databaseUrl: 'fixture-only', owner: 'prune_daily', runId, command: process.execPath,
-    commandArgs: ['--input-type=module', '-e', code], heartbeatMs: 60000,
-    withClient: async (_url, callback) => await callback(db.client),
+  for (const [owner, tracking, expectsAssertions] of [
+    ['prune_daily', false, true],
+    ['ukair_bc_observation_reconciler', true, true],
+    ['r2_history_dropbox_backup', true, true],
+    ['observation_history_migration_v2_to_v3', true, true],
+    ['ukair_bc_observation_reconciler', false, false],
+  ]) {
+    await t.test(`${owner}, tracking ${tracking}`, async () => {
+      const db = database();
+      const code = expectsAssertions
+        ? `import { createPruneOriginalOperation } from ${JSON.stringify(moduleUrl)};
+            import { observationsGlobalOperationLockContext } from ${JSON.stringify(contextUrl)};
+            const c = observationsGlobalOperationLockContext({ expectedOwner: ${JSON.stringify(owner)} });
+            const o = createPruneOriginalOperation({ runId: c.run_id, nonce: c.nonce });
+            await o.assertHeld('preparation'); await o.assertHeld('gate_commit'); await o.assertHeld('gate_committed');
+            o.close(); process.disconnect();`
+        : "require('node:assert/strict').equal(process.send, undefined);";
+      const exitCode = await runCommandWithObservationsGlobalOperationLock({
+        databaseUrl: 'fixture-only', owner, runId, command: process.execPath,
+        commandArgs: ['--input-type=' + (expectsAssertions ? 'module' : 'commonjs'), '-e', code],
+        env: { UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED: String(tracking) },
+        heartbeatMs: 60000,
+        withClient: async (_url, callback) => await callback(db.client),
+      });
+      assert.equal(exitCode, 0);
+      assert.equal(db.sql.filter(s => s.includes('pg_locks')).length, expectsAssertions ? 4 : 0);
+      assert.equal(db.sql.filter(s => s.includes('pg_try_advisory_lock')).length, 1);
+    });
+  }
+});
+
+test('the Mac backup outer supervisor does not inherit direct assertion admission', { timeout: 10000 }, async () => {
+  const exitCode = await runChildWhileLockHeld({
+    command: process.execPath,
+    commandArgs: ['-e', "require('node:assert/strict').equal(process.send, undefined);"],
+    env: {
+      [OBSERVATIONS_GLOBAL_OPERATION_LOCK_ENV.owner]: 'r2_history_dropbox_backup',
+      UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED: 'true',
+    },
   });
   assert.equal(exitCode, 0);
-  assert.equal(db.sql.filter(s => s.includes('pg_locks')).length, 4);
-  assert.equal(db.sql.filter(s => s.includes('pg_try_advisory_lock')).length, 1);
 });

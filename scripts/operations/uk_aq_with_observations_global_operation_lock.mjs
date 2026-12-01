@@ -3,7 +3,7 @@
 import { publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { serveOriginalOperationAssertions } from './lib/uk_aq_prune_original_operation.mjs';
+import { ORIGINAL_OPERATION_ASSERTIONS_ARG, serveOriginalOperationAssertions } from './lib/uk_aq_prune_original_operation.mjs';
 import { INTEGRITY_CHANNEL_ENV, isIntegrityCoordinator, serveIntegrityAssertions } from './lib/uk_aq_integrity_original_operation.mjs';
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -101,12 +101,17 @@ export async function runChildWhileLockHeld({
   spawnProcess = spawn,
   terminate = terminateProcessGroup,
 }) {
+  if (originalOperation && integrityOperation) {
+    throw new Error("Locked child assertion protocols are mutually exclusive");
+  }
   return await new Promise((resolve, reject) => {
     const supervisorEnv = { ...env };
     delete supervisorEnv[INTEGRITY_CHANNEL_ENV];
     if (integrityOperation) supervisorEnv[INTEGRITY_CHANNEL_ENV] = JSON.stringify({ fd: 3, binding: integrityOperation.binding });
     const child = spawnProcess(process.execPath, [
       CHILD_SUPERVISOR_PATH,
+      // Only the parent serving this operation's assertions admits the relay.
+      ...(originalOperation ? [ORIGINAL_OPERATION_ASSERTIONS_ARG] : []),
       "--",
       command,
       ...commandArgs,
