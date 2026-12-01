@@ -4214,12 +4214,12 @@ async function finalizeSelectedObservationRun({ client, runtime, publishedCandid
       ...fields,
     }, (requestCount * R2_REQUEST_WORST_CASE_DURATION_MS) + additionalMs + R2_PUBLICATION_SAFETY_MARGIN_MS);
   };
-  const finalizationGetObject = async ({ r2, key, onR2GetAdmitted = null }) => {
+  const finalizationGetObject = async ({ r2, key, accept_encoding_identity, onR2GetAdmitted = null }) => {
     assertFinalizationRequestBudget("v3_run_finalization_r2_read", 1, { key });
     onR2GetAdmitted?.();
     // Keep only the exact bytes offered to the original writer, not unrelated
     // historical metadata bodies encountered during parent discovery.
-    const object = await r2GetObject({ r2: r2 || runtime.r2, key });
+    const object = await r2GetObject({ r2: r2 || runtime.r2, key, accept_encoding_identity });
     return publicationState?.observe(object) ?? object;
   };
   const finalizationPutIfChanged = async (object) => {

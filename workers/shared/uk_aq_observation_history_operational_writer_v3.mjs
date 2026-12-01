@@ -1,5 +1,5 @@
 import {
-  createV3PublicationState, publicationObjectIdentity, publicationTrackingEnabled,
+  createV3PublicationState, publicationObjectIdentity, publicationTrackingEnabled, v3PublicationAuthorityRead,
 } from "./uk_aq_observation_history_publication_state_v3.mjs";
 import { getObservationHistoryGeneration, resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "./uk_aq_observation_history_generation.mjs";
 // @ts-nocheck -- disconnected post-cutover-only orchestration for Node writers.
@@ -1463,7 +1463,8 @@ async function runTrackedSteadyStateWriter(writer, options) {
   const scopes = [...(options.partitions ?? []).map(item => item.scope), ...(options.removedScopes ?? [])];
   await state.begin(publicationOperation.identity, { kind: "scopes", scopes });
   const generation = getObservationHistoryGeneration("v3");
-  const read = options.getObject ?? (request => r2GetObject({ r2, ...request }));
+  const getObject = options.getObject ?? (request => r2GetObject({ r2, ...request }));
+  const read = request => getObject(v3PublicationAuthorityRead(request));
   const put = options.putObject ?? r2PutObject;
   const remove = options.deleteObjects ?? r2DeleteObjects;
   const putIfChanged = options.putIfChanged ?? (request => r2PutObjectIfChanged({ r2, ...request }));

@@ -39,6 +39,13 @@ export function publicationTrackingEnabled(env = process.env) {
   return value === "true";
 }
 
+// These origin reads supply the strong ETags used to pin and close publication.
+export function v3PublicationAuthorityRead(request) {
+  return request.key === rootKey || request.key === latestKey
+    ? { ...request, accept_encoding_identity: true }
+    : request;
+}
+
 function fail(message, code = "V3_PUBLICATION_AUTHORITY_UNACCEPTED") {
   return Object.assign(new Error(message), { code });
 }
@@ -625,9 +632,10 @@ export async function beginFrozenV3Publication({
     keys: proposal.objects.map(object => object.key),
     prefixes: proposal.prefixes.map(entry => entry.prefix),
   }));
+  const readAuthority = key => getObject(v3PublicationAuthorityRead({ r2, key }));
   let latestPrepared = false;
   const prepareLatest = async artifact => {
-    const [root, latest] = await Promise.all([getObject({ r2, key: rootKey }), getObject({ r2, key: latestKey })]);
+    const [root, latest] = await Promise.all([readAuthority(rootKey), readAuthority(latestKey)]);
     state.assertPredecessorObject(latest);
     state.observe(root);
     state.observe(latest);
@@ -642,7 +650,7 @@ export async function beginFrozenV3Publication({
     adapters(adapters) {
       return {
         ...adapters,
-        getObject: async request => state.observe(await adapters.getObject(request)),
+        getObject: async request => state.observe(await adapters.getObject(v3PublicationAuthorityRead(request))),
         putObject: async request => {
           if (request.key !== latestKey) {
             return await state.mutate([request.key], () => adapters.putObject(request), { body: request.body });
@@ -661,7 +669,7 @@ export async function beginFrozenV3Publication({
     },
     async finish() {
       if (!latestPrepared) {
-        const latest = await getObject({ r2, key: latestKey });
+        const latest = await readAuthority(latestKey);
         await prepareLatest({ ...publicationObjectIdentity(latest, latestKey), body: latest.body });
       }
       return await state.finish();

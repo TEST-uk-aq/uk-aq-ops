@@ -62,6 +62,98 @@ The 30 November 2026 strict rerun issued 6,952 scoped-root GETs, with 63 changed
 - Full rebaseline still verifies closure for recognised declared dirty scopes, including absence of a canonical manifest where the declaration has no selected scope. Unknown coverage, a lost control record, generation rebuild or restore, and unexplained drift require independent reconstruction and verification of every committed scope against live Parquet and index dependencies. Use `invalidate --approved-sha256 SHA --reason TEXT` when a known contradiction has been confirmed, with optional repeatable `--scope YYYY-MM-DD[/CONNECTOR[/POLLUTANT]]`, or use `absent` for a missing control record. If historical objects cannot be verified with the accepted reconstruction contract, retain unresolved state for approved Integrity reconciliation. These are operator recovery checks outside routine Prune.
 - To return to strict verification, use `strict --approved-sha256 "$CONTROL_SHA"`. Retain the external tracking flag, pending record, current registry and operation evidence. Do not restore an older latest or an older control record. Gate-only recovery, where separately permitted, still requires the original Prune evidence and existing independent source checks.
 
+### TEST dirty revision 2 after the first strict Prune run
+
+[Run 46631263890](https://github.com/TEST-uk-aq/uk-aq-ops/actions/runs/46631263890)
+opened dirty strict revision 2 for 16 November 2026 and connectors
+`1, 2, 3, 9, 10, 11`. It verified connector-level writes and issued 7,015 strict
+dependency GETs before rejecting a weak canonical-root ETag. Parent PUTs and
+latest-global advancement did not begin, and there is no prepared target.
+The accepted root and latest remain exact. The committed day still selects
+connector 8 alone, and the failed attempt's six connector manifests and
+pollutant closure are outside the committed catalogue. All 53,701 source rows
+were still present at review. The deletion gates stayed blocked and no original
+JsonGen outbox event committed.
+
+After the correction is approved and available on current TEST main, keep
+writers excluded and tracking on. Confirm the control identity, then review
+the original run report, mutation/readback logs and current exact origin
+identities under the observations lock. Use the existing TEST profile and the
+same reviewed settlement reference in both recovery commands.
+
+```bash
+state=scripts/operations/uk_aq_manage_observation_history_v3_publication.mjs
+node --env-file=.env "$state" status
+node --env-file=.env "$state" plan-recovery --settlement-evidence "$REVIEWED_SETTLEMENT_REF"
+```
+
+For this recorded state, expect the plan to stop with
+`Declared scope has a canonical manifest outside the committed catalogue`.
+The scoped verifier requires absence at the deterministic connector keys for
+these declared but uncommitted connector-days. The latest-only repair requires
+an already committed canonical scope and, in this dirty case, a single
+connector and exact prepared root. The stranded-source reconciler is for a
+different accepted historical case, and the ordinary Integrity writer cannot
+start on this dirty authority or take ownership of these retained source rows.
+The failed attempt cannot be resumed across invocations with its original
+Prune entitlement.
+
+Keep the record dirty until a separately approved exact-key reconciliation
+has been reviewed and performed under writer exclusion and the original
+operation-lock boundary for that maintenance action. Review an exact inventory
+of the six connector keys, their pollutant manifests, referenced Parquet and
+aligned/exact index objects, and any other keys recorded in the failed run.
+Authenticate the current committed references, preserve the affected original
+bytes with key, size, SHA-256 and origin ETag in a verified isolated backup,
+and review which unreferenced objects must leave active paths before fresh
+publication. Preserve connector 8, the day and higher parents, latest, the
+control key, source rows and the failed attempt journal. Establish settlement
+or effective isolation of all old requests before any disposition. No existing
+one-shot operator command was identified for quarantining these six
+uncommitted closures. Keep the stop in place until that maintenance procedure
+has separate authority and exact-key evidence. R2 does not document an atomic
+`If-Match` DELETE, so exact identity rechecks alone cannot fence an excluded
+writer that still has access. See [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/).
+
+After the approved absence reconciliation, repeat the same scoped plan.
+Require the same accepted pair, all six declared scopes confirmed absent
+(`verified_absent_declared_scopes: 6`), zero committed closures in these six
+scopes and `proposed_latest_sha256: null`. Review the returned digest and run:
+
+```bash
+node --env-file=.env "$state" accept-recovery \
+  --settlement-evidence "$REVIEWED_SETTLEMENT_REF" \
+  --approved-sha256 "$REVIEWED_RECOVERY_PLAN_SHA"
+node --env-file=.env "$state" status
+```
+
+Expect the same epoch, clean strict authority and no pending publication.
+If recovery starts at revision 2 and no other transition intervenes, the
+recovery admission, preparation and close advance it to revision 5. Verify
+that recovery creates no Prune or JsonGen gate and deletes no source rows.
+
+Only then verify the deployed workflow revision is the approved TEST main and
+the TEST publication tracking variable is `true`. With other writers and the
+Prune schedule still paused, freshly dispatch normal Prune:
+
+```bash
+repo=TEST-uk-aq/uk-aq-ops
+test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$APPROVED_TEST_SHA"
+test "$(gh variable get UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED -R "$repo")" = true
+test "$(gh variable get INGESTDB_PRUNE_DRY_RUN -R "$repo")" = false
+gh workflow enable uk_aq_prune_daily.yml -R "$repo"
+gh workflow run uk_aq_prune_daily.yml -R "$repo" --ref main -f dry_run=false
+```
+
+Verify the new run ID, first attempt, exact main SHA, canonical and index
+publication, full strict dependency evidence, dirty → prepared → clean
+transition, original connector and aggregate gates, independent read-only
+JsonGen authentication when original evidence commits, and source-identity
+deletion transactions. Verify final strict state and accepted identities
+against R2. A failed run stays excluded with its actual state and no blind
+retry. An empty run does not establish operational acceptance. Widen
+availability only after the strict trial succeeds.
+
 ## Historical Integrity operation
 
 House the live scoped-root availability, exact identity and bidirectional membership check in the existing History Integrity operator workflow. The operator obtains the current clean control SHA using `status` and uses the publication authority command under the observations global lock:

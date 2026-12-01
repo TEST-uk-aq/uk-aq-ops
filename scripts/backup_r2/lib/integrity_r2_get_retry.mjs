@@ -164,6 +164,7 @@ export async function getIntegrityR2ObjectWithRetry({
   r2,
   key,
   phase = "canonical_apply_r2_get",
+  accept_encoding_identity = false,
   maxAttempts = INTEGRITY_R2_GET_MAX_ATTEMPTS,
   log = defaultLog,
   sleepFn = sleep,
@@ -186,6 +187,7 @@ export async function getIntegrityR2ObjectWithRetry({
         // The shared SigV4 helper must make one transport attempt here; this
         // Integrity wrapper owns the bounded, observable retry lifecycle.
         max_attempts: 1,
+        ...(accept_encoding_identity ? { accept_encoding_identity } : {}),
       });
       if (attempt > 1) {
         log({

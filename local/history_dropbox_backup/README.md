@@ -146,6 +146,12 @@ Private directories must be owned by the current user with mode 700 and files
 with mode 600. Symlinked paths are refused. Avoid cloud-synchronised storage.
 JSON is parsed as data; an arbitrary .env file is never executed.
 
+The optional `env.UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED` accepts
+the strings `"true"` and `"false"`. Omission keeps tracking off. The locked
+backup child gets this setting from the protected JSON. With tracking enabled,
+the runner checks clean accepted v3 publication authority before backup work.
+The setting does not change the operation or checkpoint identity.
+
 The `identity` section pins endpoint, bucket, lock PostgreSQL project, separate
 `obs_aqidb_project_ref`, and Dropbox root/directory. Runtime values must agree
 exactly. These are reviewed pins, not discovery; verify them together against the
@@ -313,6 +319,45 @@ job. Installation only validates and atomically replaces the plist: it does not
 bootstrap, kickstart, run the supervisor, create an operation or send health RPCs.
 All existing state, reports, logs, configuration and rclone OAuth credentials are
 retained. No backup starts until a later separately authorised explicit `start`.
+
+### Install strict tracking from the approved TEST revision
+
+Keep the LaunchAgent unregistered during the cutover. Review the status from
+the existing checkout first. A completed operation with confirmed health is
+eligible for an idle installation update. Preserve its UUID and reports. An
+unfinished operation needs separate review.
+
+In the stable TEST Ops checkout, verify its origin is `TEST-uk-aq/uk-aq-ops`
+and switch to the approved current `main` through a fast-forward. Set
+`APPROVED_TEST_SHA` to the full reviewed TEST commit before proceeding.
+
+```bash
+test -z "$(git status --porcelain)"
+test "$(git branch --show-current)" = main
+git fetch origin
+test "$(git rev-parse origin/main)" = "$APPROVED_TEST_SHA"
+git merge --ff-only origin/main
+test "$(git rev-parse HEAD)" = "$APPROVED_TEST_SHA"
+npm ci --ignore-scripts
+```
+
+Set `env.UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED` to the string
+`"true"` in the existing protected TEST `backup.json`. Use the same
+`BACKUP_CONFIG` and `BACKUP_PLIST` paths as above.
+
+```bash
+./local/history_dropbox_backup/install.sh --environment TEST --config "$BACKUP_CONFIG"
+plutil -lint "$BACKUP_PLIST"
+test "$(/usr/libexec/PlistBuddy -c 'Print :WorkingDirectory' "$BACKUP_PLIST")" = "$(pwd -P)"
+test "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "$BACKUP_PLIST")" = "$(pwd -P)/local/history_dropbox_backup/supervisor.mjs"
+./local/history_dropbox_backup/status.sh --environment TEST --config "$BACKUP_CONFIG"
+! launchctl print "gui/$(id -u)/uk.co.ukaq.history-dropbox-backup.test" >/dev/null 2>&1
+```
+
+Confirm that the earlier state and health are preserved. Start a separate
+backup only after writer recovery, a clean strict record, and approval to
+resume this launcher. Use the existing `start-new.sh` procedure when the
+previous operation is complete.
 Reinstall again while safely idle whenever the CA path or certificate is changed.
 
 If installation fails, keep the job unregistered and retain all evidence while

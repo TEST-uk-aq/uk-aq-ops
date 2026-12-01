@@ -165,3 +165,24 @@ test("plist and child environments pin the protected CA and exclude inherited No
     assert.ok(!plist.includes(c.env.SUPABASE_DB_URL) && !plist.includes("BEGIN CERTIFICATE"));
   }
 });
+
+test("backup tracking reaches the supervisor child only from explicit configuration", (t) => {
+  const key = "UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED";
+  const inherited = process.env[key];
+  t.after(() => { if (inherited === undefined) delete process.env[key]; else process.env[key] = inherited; });
+  process.env[key] = "true";
+  const configured = fixture(t);
+  delete configured.c.env[key];
+  const baseline = configured();
+  assert.equal(childEnvironment(baseline, configured.p)[key], undefined);
+  for (const value of ["true", "false"]) {
+    configured.c.env[key] = value;
+    const c = configured();
+    assert.equal(childEnvironment(c, configured.p)[key], value);
+    assert.equal(c.fingerprint, baseline.fingerprint);
+  }
+  for (const value of [true, null, "", "TRUE", " true", "invalid"]) {
+    configured.c.env[key] = value;
+    assert.throws(() => configured(), /^Error: configuration$/);
+  }
+});

@@ -81,6 +81,7 @@ const requiredEnv = ["CFLARE_R2_ENDPOINT", "CFLARE_R2_BUCKET", "CFLARE_R2_REGION
   "OBS_AQIDB_SUPABASE_URL", "OBS_AQIDB_SECRET_KEY",
   "UK_AQ_DROPBOX_ROOT", "UK_AQ_R2_HISTORY_DROPBOX_DIR", "UK_AQ_R2_HISTORY_VERSION",
   "UK_AQ_R2_HISTORY_CHECKPOINT_BATCH_UNITS", "UK_AQ_R2_HISTORY_CHECKPOINT_FLUSH_SECONDS"];
+const trackingEnvKey = "UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED";
 export function postgresCAFile(c, p) {
   try {
     const filename = c.postgres_ca_file;
@@ -117,7 +118,10 @@ export function load(p) {
   requireSafe(Object.keys(c).every((k) => ["schema_version", "environment", "identity", "env",
     "rclone_bin", "rclone_config", "postgres_ca_file", "max_attempts", "live_activation_authorized"].includes(k)));
   postgresCAFile(c, p);
-  requireSafe(c.env && Object.keys(c.env).every((k) => requiredEnv.includes(k)));
+  requireSafe(c.env && Object.keys(c.env).every((k) => k === trackingEnvKey || requiredEnv.includes(k)));
+  if (Object.hasOwn(c.env, trackingEnvKey)) {
+    requireSafe(["true", "false"].includes(c.env[trackingEnvKey]));
+  }
   for (const key of requiredEnv) requireSafe(typeof c.env[key] === "string" && c.env[key].trim() === c.env[key]
     && c.env[key].length > 0 && !/[\r\n\0]/.test(c.env[key]));
   requireSafe(c.env.UK_AQ_R2_HISTORY_VERSION === "v3");

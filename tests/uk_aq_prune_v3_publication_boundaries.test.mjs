@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { publishApprovedLatest, verifyAddOnlyLatestDiff } from "../scripts/operations/uk_aq_repair_observation_history_v3_latest.mjs";
-import { r2PutObjectConditional, sha256Hex } from "../workers/shared/r2_sigv4.mjs";
+import { r2GetObject, r2PutObjectConditional, sha256Hex } from "../workers/shared/r2_sigv4.mjs";
 import {
   DEFAULT_OBSERVATION_HISTORY_EXACT_LEAF_INDEX_V3_LATEST_KEY as latestKey,
   DEFAULT_OBSERVATION_HISTORY_EXACT_LEAF_INDEX_V3_ROOT as indexRoot,
   latestArtifactFromRoots,
   validateObservationHistoryExactLeafIndexV3LatestRegistry,
 } from "../workers/shared/uk_aq_observation_history_exact_leaf_index_v3.mjs";
+import { publicationObjectIdentity } from "../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
+import { getObservationHistoryGeneration } from "../workers/shared/uk_aq_observation_history_generation.mjs";
 import { createV3ParentPublicationBatch } from "../workers/uk_aq_prune_daily/v3_parent_publication_batch.mjs";
 import { createPhaseBRunBudgetForTest } from "../workers/uk_aq_prune_daily/phase_b_history_r2.mjs";
 import { createWorkerBudget } from "../workers/uk_aq_prune_daily/worker_budget.mjs";
@@ -249,4 +251,67 @@ test("tracked publication durably declares mutations, rejects expansion, and lea
   await assert.rejects(retry.mutate([scope(1).key], async () => { throw new Error("lost R2 response"); }), /lost R2 response/);
   await assert.rejects(retry.closeWithoutMutation(), /potentially mutated/);
   await assert.rejects(createV3PublicationState(io).begin(op, declared), /locked recovery/);
+});
+
+test("tracked Prune pins and rereads parent and latest authority with strong origin ETags", async (t) => {
+  const rootKey = getObservationHistoryGeneration("v3").observations_root_key;
+  const dayKey = "history/v3/observations/day_utc=2026-06-01/manifest.json";
+  const parentKeys = [dayKey, rootKey];
+  const r2 = { endpoint: "https://r2.example.com", bucket: "history", region: "auto",
+    access_key_id: "synthetic-access-key", secret_access_key: "synthetic-secret-key" };
+  const stored = new Map([...parentKeys, latestKey].map(key => [key, Buffer.from(`old ${key}`)]));
+  const reads = [];
+  const writes = [];
+  const strongETag = '"origin"';
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    const key = new URL(url).pathname.slice("/history/".length);
+    const encoding = new Headers(headers).get("accept-encoding");
+    reads.push([key, encoding]);
+    return new Response(stored.get(key), { headers: { etag: encoding === "identity" ? strongETag : `W/${strongETag}` } });
+  });
+  const read = async ({ key, accept_encoding_identity }) => r2GetObject({ r2, key, accept_encoding_identity });
+  const put = async ({ key, body }) => { writes.push(key); stored.set(key, body); };
+  const putIfChanged = async (object) => {
+    await put(object);
+    return { ...object, verified: true, post_put_get_verified: true };
+  };
+  const predecessor = new Map();
+  let prepared;
+  let closed = false;
+  const batch = createV3ParentPublicationBatch({
+    parentKeys, latestKey, getObject: read, putObject: put, putIfChanged, assertOwned: async () => {},
+    admit: () => {}, log: () => {},
+    publicationState: {
+      assertPredecessorObject(object) {
+        if (object.key !== dayKey) assert.deepEqual(publicationObjectIdentity(object, object.key), predecessor.get(object.key));
+      },
+      assertParentDelta: async () => {},
+      prepare: async (value) => { prepared = value; },
+      mutate: async (_keys, operation) => operation(),
+      publishLatest: putIfChanged,
+      finish: async () => { closed = true; },
+    },
+  });
+  const artifact = key => {
+    const body = Buffer.from(`new ${key}`);
+    return { key, body, byte_size: body.length, sha256: sha256Hex(body) };
+  };
+  for (const key of [...parentKeys, latestKey]) {
+    const object = await batch.getObject({ key });
+    if (key !== dayKey) predecessor.set(key, { ...publicationObjectIdentity(object, key, false), etag: strongETag });
+  }
+  await batch.putIfChanged(artifact(dayKey));
+  await batch.putObject(artifact(rootKey));
+  for (const key of parentKeys) await batch.getObject({ key });
+  const latest = artifact(latestKey);
+  await batch.publishParents(latest, { planSha: "synthetic-plan" });
+  assert.equal(prepared.canonical_root.sha256, artifact(rootKey).sha256);
+  await batch.putIfChanged(latest);
+  assert.equal(publicationObjectIdentity(await batch.getObject({ key: latestKey }), latestKey).sha256, latest.sha256);
+  await batch.finishLatest({ ok: true, objects: [{ ...latest, verified: true, durable: true }] });
+  assert.equal(closed, true);
+  assert.deepEqual(writes, [dayKey, rootKey, latestKey]);
+  assert.deepEqual(reads.filter(([key]) => key === rootKey), Array(3).fill([rootKey, "identity"]));
+  assert.deepEqual(reads.filter(([key]) => key === latestKey), Array(3).fill([latestKey, "identity"]));
+  assert.ok(reads.filter(([key]) => key === dayKey).every(([, encoding]) => encoding !== "identity"));
 });

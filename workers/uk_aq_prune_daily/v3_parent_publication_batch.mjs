@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { sha256Hex } from "../shared/r2_sigv4.mjs";
-import { V3_STATE_TRANSITION_BUDGET } from "../shared/uk_aq_observation_history_publication_state_v3.mjs";
+import { v3PublicationAuthorityRead, V3_STATE_TRANSITION_BUDGET } from "../shared/uk_aq_observation_history_publication_state_v3.mjs";
 
 function identifies(identity, expected) {
   return identity?.byte_size === expected.byte_size && identity?.sha256 === expected.sha256;
@@ -12,9 +12,10 @@ function verifiedPublication(result, expected) {
 }
 
 export function createV3ParentPublicationBatch({
-  parentKeys, latestKey, getObject, putIfChanged, putObject, assertOwned, admit, log, recordReused = () => {},
+  parentKeys, latestKey, getObject: getOriginObject, putIfChanged, putObject, assertOwned, admit, log, recordReused = () => {},
   publicationState = null,
 }) {
+  const getObject = request => getOriginObject(publicationState ? v3PublicationAuthorityRead(request) : request);
   const order = new Map(parentKeys.map((key, index) => [key, index]));
   const staged = new Map();
   const predecessors = new Map();
