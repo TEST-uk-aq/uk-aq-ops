@@ -927,6 +927,7 @@ export async function runProtectedBlackCarbonReconciliation({
 } = {}) {
   const args = parseLockedArgs(argv);
   const { plan, planSha256 } = await loadProtectedPlan(args);
+  let lastPublicationState;
   try {
     const verifiedSources = await verifyPinnedSourceEvidence(plan);
     const configuredEnvironment = String(env.UK_AQ_ENV_NAME || "")
@@ -1006,7 +1007,11 @@ export async function runProtectedBlackCarbonReconciliation({
               assertOwned: () => original.assertHeld("publication"),
               identity: v3PublicationOperation({ owner: publicationLock.owner, runId: publicationLock.run_id,
                 nonce: publicationLock.nonce, writerGitSha: plan.target_writer_git_sha }),
-              log: fields => console.log(JSON.stringify({ event: "v3_publication_state", ...fields })),
+              log: fields => {
+                const { state, epoch_id, revision } = fields;
+                lastPublicationState = { state, epoch_id, revision };
+                console.log(JSON.stringify({ event: "v3_publication_state", ...fields }));
+              },
             } } : {}),
             diagnosticEnvironment: plan.environment,
             diagnostics,
@@ -1027,6 +1032,7 @@ export async function runProtectedBlackCarbonReconciliation({
       protected_plan_sha256: planSha256,
       pinned_source_files_reverified: verifiedSources.length,
       writer,
+      last_publication_state: lastPublicationState,
       non_empty_replacement_scope_count:
         writer.submitted_replacement_scope_count,
       explicit_removal_scope_count: writer.submitted_removal_scope_count,
@@ -1046,6 +1052,7 @@ export async function runProtectedBlackCarbonReconciliation({
     await updateReport(plan, {
       ok: false,
       final_status: "failed_protected_r2_phase",
+      last_publication_state: lastPublicationState,
       completed_at_utc: new Date().toISOString(),
       failures: [
         ...(Array.isArray(plan.failures) ? plan.failures : []),

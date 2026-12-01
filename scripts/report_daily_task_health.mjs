@@ -409,6 +409,7 @@ export async function main(options = {}) {
 
     const jobStatus = requiredEnv("JOB_STATUS", env);
     const status = mapJobStatus(jobStatus);
+    const terminalAt = options.terminalAt ?? now;
     let healthRunId = optionalEnv("DAILY_TASK_HEALTH_RUN_ID", env);
 
     if (!healthRunId && taskKey === R2_HISTORY_DROPBOX_TASK_KEY) {
@@ -440,8 +441,8 @@ export async function main(options = {}) {
     if (healthRunId) {
       const payload = stripUndefined({
         summary: buildSummary(jobStatus, env),
-        finished_at: status === "Finished" ? now : undefined,
-        failed_at: status === "Failed" ? now : undefined,
+        finished_at: status === "Finished" ? terminalAt : undefined,
+        failed_at: status === "Failed" ? terminalAt : undefined,
         error_message: status === "Failed"
           ? `GitHub Actions job ended with status: ${jobStatus}`
           : undefined,
@@ -481,8 +482,8 @@ export async function main(options = {}) {
         status,
         scheduled_for_date: scheduledForDate,
         started_at: optionalEnv("DAILY_TASK_STARTED_AT", env) || undefined,
-        finished_at: status === "Finished" ? now : undefined,
-        failed_at: status === "Failed" ? now : undefined,
+        finished_at: status === "Finished" ? terminalAt : undefined,
+        failed_at: status === "Failed" ? terminalAt : undefined,
         summary: buildSummary(jobStatus, env),
         error_message: status === "Failed"
           ? `GitHub Actions job ended with status: ${jobStatus}`
@@ -514,14 +515,16 @@ export async function main(options = {}) {
       );
     }
 
-    await postRpc({
-      supabaseUrl,
-      serviceRoleKey,
-      rpcName: "uk_aq_rpc_recompute_daily_task_status",
-      body: { p_date: scheduledForDate },
-      ...rpcOptions,
-    });
-    console.log(`Recomputed daily task status for ${scheduledForDate}.`);
+    if (options.recompute !== false) {
+      await postRpc({
+        supabaseUrl,
+        serviceRoleKey,
+        rpcName: "uk_aq_rpc_recompute_daily_task_status",
+        body: { p_date: scheduledForDate },
+        ...rpcOptions,
+      });
+      console.log(`Recomputed daily task status for ${scheduledForDate}.`);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (strict) {

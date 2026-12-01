@@ -251,3 +251,36 @@ only after acceptance. Reconcile the existing incremental-publication text that
 still calls PR #199 behaviour future with its actual implementation status;
 post-#199 latest BC reporting/location-count behaviour was preserved here.
 No authoritative system documentation or LIVE repository was modified.
+
+## Standalone observation reconciliation
+
+The standalone reconciliation workflow reports as **UK-AIR Black Carbon Observs
+Reconciliation** (`ops.ukair_bc_observation_reconciliation`). The workflow
+requires both a manual dispatch and its own top-level workflow ref to admit
+reporting. Reusable calls inherit the caller's workflow ref, so the combined
+pipeline continues to report under `ops.ukair_bc_daily`.
+
+Apply the companion registration migration to TEST ObsAQIDB before merging
+the standalone Ops integration. The dashboard shows actual executions of
+every selection mode in APPLY and dry-run. The registration has no schedule
+or due threshold and is excluded from daily checks and email.
+
+Started runs before dependency installation. The final job uses `always()`
+and the reconciliation job's conclusion and completion time from the
+attempt-specific GitHub Jobs API. It replays Started with the original
+dispatch date and the current attempt's start time to recover the same UUID.
+A failed-job rerun that executes reconciliation gets a separate UUID. A
+reporting-only rerun requires reconciliation evidence from its own attempt
+to write a record. Forced cancellation, runner loss and unavailable GitHub
+metadata or credentials can prevent terminal delivery. These reporting jobs
+and steps surface errors in Actions while preserving the reconciliation job's
+outcome.
+
+The compact summary includes the requested and resolved selection, counts
+from the local reconciliation reports, publication outcome, and the latest
+verified publication-state transition observed by the writer when available.
+For backfill the counts cover available year reports and include the number
+of years represented. For early failures the selection and any known failed
+step remain available through GitHub metadata. Full evidence stays in the
+existing Actions artifact. Reporting adds no source or R2 reads. A normal
+standalone attempt uses five GitHub reads and three small ObsAQIDB RPC calls.
