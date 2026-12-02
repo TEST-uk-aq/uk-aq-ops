@@ -2518,10 +2518,30 @@
     no_discovery_runs: "No discovery attempts recorded",
     not_scheduled_configuration_mismatch: "Enabled, but not scheduled due to configuration mismatch",
     repeated_discovery_failure: "Repeated discovery failures",
-    no_recent_success: "No successful discovery in five hours",
+    no_recent_success: "No recent successful discovery",
+    discovery_overdue: "Discovery overdue",
+    latest_transient_failure: "Latest discovery failed with a transient error",
+    latest_validation_failure: "Latest discovery failed feed validation",
+    repeated_validation_failure: "Repeated feed validation failures",
+    openaq_poll_phase_missing: "Missing OpenAQ polling phase in publisher configuration",
+    openaq_poll_phase_invalid: "Invalid OpenAQ polling phase in publisher configuration",
     latest_run_failed: "Latest run failed",
     latest_run_skipped: "Latest run skipped",
     stalled_run: "Discovery appears stalled",
+  };
+
+  const DISCOVERY_SCHEDULE_STATES = {
+    scheduled: "Scheduled",
+    not_due: "Not yet due",
+    eligible: "Eligible now",
+    slot_claimed: "Current slot reserved",
+    cooldown: "Publisher cooldown",
+    invalid_configuration: "Invalid configuration",
+  };
+
+  const DISCOVERY_FAILURE_KINDS = {
+    deterministic_validation: "Feed validation",
+    transient: "Transient failure",
   };
 
   const RSS_CONFIGURATION_REASONS = {
@@ -2572,6 +2592,26 @@
       '<span>' + esc(reason) + '</span></li>';
   }
 
+  function healthSchedule(route) {
+    const cadence = Number.isFinite(route.normal_poll_interval_minutes)
+      ? "Every " + route.normal_poll_interval_minutes / 60 + " hours" : "";
+    const phase = route.poll_phase_utc ? "Phase " + route.poll_phase_utc + ":00 UTC" : "";
+    const schedule = DISCOVERY_SCHEDULE_STATES[route.schedule_state];
+    const cooldown = route.cooldown_until
+      ? "Cooldown until " + formatUtcDateTime(route.cooldown_until) : "";
+    const next = route.next_eligible_scan_at && route.schedule_state !== "eligible"
+      ? "Next " + formatUtcDateTime(route.next_eligible_scan_at) : "";
+    return [cadence, phase, cooldown || schedule, next].filter(Boolean).map(esc).join("<br>") || "—";
+  }
+
+  function healthFailure(route) {
+    const code = Object.hasOwn(route, "last_failed_error_code")
+      ? route.last_failed_error_code : route.latest_error_code;
+    const kind = DISCOVERY_FAILURE_KINDS[route.last_failure_kind];
+    return [code, kind, route.last_failed_at && formatUtcDateTime(route.last_failed_at)]
+      .filter(Boolean).map(esc).join("<br>") || "—";
+  }
+
   function renderMediaHealth(data, error = "") {
     const el = state.root?.querySelector("[data-media-health]");
     if (!el) return;
@@ -2616,17 +2656,19 @@
       const routeRows = sources.flatMap(source => (source.routes || []).map(route =>
         '<tr><td>' + esc(source.name) + (source.auto_approval ? ' (Auto)' : '') +
         '</td><td>' + esc(route.route_key || "Source-wide") + '</td><td>' +
-        esc(route.status) + '</td><td>' + esc(formatUtcDateTime(route.last_success_at)) +
+        esc(route.status) + (route.reason
+          ? '<br>' + esc(HEALTH_REASONS[route.reason] || route.reason) : '') +
+        '</td><td>' + healthSchedule(route) + '</td><td>' + esc(formatUtcDateTime(route.last_success_at)) +
         '</td><td>' + esc(formatUtcDateTime(route.last_attempt_at)) +
-        '</td><td>' + esc(route.latest_error_code || "—") + '</td></tr>'));
+        '</td><td>' + healthFailure(route) + '</td></tr>'));
       routeRows.push(...sources.filter(source => source.reason).map(source =>
         '<tr><td>' + esc(source.name) + '</td><td>Configuration</td><td>Critical</td>' +
-        '<td>—</td><td>—</td><td>' + esc(healthSourceReason(source)) +
+        '<td>—</td><td>—</td><td>—</td><td>' + esc(healthSourceReason(source)) +
         '</td></tr>'));
       body += '<details class="media-health__details"><summary>All enabled publisher routes (' +
         routeRows.length + ')</summary><div class="media-table-wrap"><table class="media-table media-health__table">' +
-        '<thead><tr><th>Publisher</th><th>Route</th><th>Health</th>' +
-        '<th>Last success UTC</th><th>Last attempt UTC</th><th>Last error</th></tr></thead><tbody>' +
+        '<thead><tr><th>Publisher</th><th>Route</th><th>Health</th><th>Normal schedule UTC</th>' +
+        '<th>Last success UTC</th><th>Last attempt UTC</th><th>Latest failure UTC</th></tr></thead><tbody>' +
         routeRows.join("") + '</tbody></table></div></details>';
     }
     el.innerHTML = '<section class="media-card media-health">' + heading + body + '</section>';
