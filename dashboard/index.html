@@ -2137,7 +2137,7 @@
       const STORAGE_COVERAGE_MODE_STORAGE_KEY = "uk_aq_storage_coverage_mode";
       const STORAGE_COVERAGE_MODE_VALUES = new Set(["month", "year"]);
       const R2_CONNECTOR_COUNTS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-      const R2_CONNECTOR_COUNTS_CURRENT_MONTH_CACHE_TTL_MS = 5 * 60 * 1000;
+      const R2_CONNECTOR_COUNTS_RECENT_CACHE_TTL_MS = 5 * 60 * 1000;
       const STORAGE_COVERAGE_MANUAL_TIMEOUT_MS = 3 * 60 * 1000;
       const STORAGE_COVERAGE_STATUS_POLL_MS = 1000;
       const STORAGE_COVERAGE_ERROR_PREFIX = "Storage coverage calendar failed to load:";
@@ -4719,7 +4719,7 @@
         return numeric.toFixed(1);
       }
 
-      function buildR2ConnectorCountsRequest(monthStartUtc, isYearMode) {
+      function buildR2ConnectorCountsRequest(monthStartUtc, isYearMode, calendarCells) {
         if (isYearMode) {
           const yearStartUtc = new Date(Date.UTC(monthStartUtc.getUTCFullYear(), 0, 1, 0, 0, 0, 0));
           const yearEndUtc = new Date(Date.UTC(monthStartUtc.getUTCFullYear(), 11, 31, 0, 0, 0, 0));
@@ -4732,13 +4732,20 @@
             grain: "month",
           };
         }
-        const fromDay = toUtcDateKey(monthStartUtc);
-        const toDay = toUtcDateKey(addUtcDays(addUtcMonths(monthStartUtc, 1), -1));
+        const fromDay = calendarCells[0].dateKey;
+        const toDay = calendarCells[calendarCells.length - 1].dateKey;
+        const monthCells = calendarCells.filter((cell) => cell.isInMonth);
         return {
           requestKey: `day:${fromDay}:${toDay}`,
           fromDay,
           toDay,
           grain: "day",
+          dayKeys: new Set(calendarCells.map((cell) => cell.dateKey)),
+          chartRange: {
+            fromDay: monthCells[0].dateKey,
+            toDay: monthCells[monthCells.length - 1].dateKey,
+            grain: "day",
+          },
         };
       }
 
@@ -4753,14 +4760,14 @@
       // A positive connector 8 count alone is insufficient if another connector also
       // has observation rows on the same day.
       function blackCarbonOnlyR2Days(payload, request) {
-        if (!payload || payload.error || payload.source !== "cloudflare_r2_history_index"
+        if (request.grain !== "day" || !payload || payload.error || payload.source !== "cloudflare_r2_history_index"
             || payload.read_version !== latestR2HistoryReadVersion.version
             || payload.from_day_utc !== request.fromDay || payload.to_day_utc !== request.toDay
             || payload.grain !== "day" || !Array.isArray(payload.connectors)
             || payload.connector_evidence_complete !== true
             || !Array.isArray(payload.connector_ids_requested)
             || payload.connector_ids_requested.length !== 0
-            || !Number.isSafeInteger(payload.bucket_count) || payload.bucket_count <= 0
+            || payload.bucket_count !== request.dayKeys.size
             || payload.domains?.observations?.connector_row_counts_found !== true
             || !Array.isArray(payload.warnings) || payload.warnings.length > 0) {
           return new Set();
@@ -4777,9 +4784,8 @@
           seenConnectors.add(connectorId);
           const seenDays = new Set();
           for (const bucket of connector.buckets) {
-            const day = String(bucket?.bucket_key || "");
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || day < request.fromDay
-                || day > request.toDay || seenDays.has(day)) return new Set();
+            const day = bucket?.bucket_key;
+            if (!request.dayKeys.has(day) || seenDays.has(day)) return new Set();
             seenDays.add(day);
             const rows = bucket.observations_rows;
             if (!Number.isSafeInteger(rows) || rows < 0) return new Set();
@@ -4811,7 +4817,6 @@
           }
           bar.title = bar.dataset.originalCoverageTitle;
           if (cell.dataset.r2HistoryPresent !== "true" || cell.classList.contains("is-today")
-              || cell.classList.contains("is-outside")
               || !matchingDays.has(cell.dataset.coverageDay)) return;
           const badge = document.createElement("span");
           badge.className = "coverage-bar-black-carbon-only";
@@ -4879,7 +4884,13 @@
       }
 
       function normalizeR2ConnectorBuckets(entry, request) {
-        const buckets = Array.isArray(entry?.buckets) ? entry.buckets : [];
+        let buckets = Array.isArray(entry?.buckets) ? entry.buckets : [];
+        if (request.grain === "day") {
+          buckets = buckets.filter((bucket) => {
+            const day = bucket?.bucket_start_day_utc;
+            return day >= request.fromDay && day <= request.toDay;
+          });
+        }
         if (buckets.length > 0) {
           return buckets;
         }
@@ -5017,27 +5028,35 @@
         `;
       }
 
-      async function loadR2ConnectorCounts(container, { monthStartUtc, isYearMode, forceRefresh = false }) {
+      async function loadR2ConnectorCounts(container, { monthStartUtc, isYearMode, calendarCells, forceRefresh = false }) {
         const requestId = ++r2ConnectorCountsLoadSequence;
-        const request = buildR2ConnectorCountsRequest(monthStartUtc, isYearMode);
+        const request = buildR2ConnectorCountsRequest(monthStartUtc, isYearMode, calendarCells);
+        const chartRange = request.chartRange || request;
+        const readVersion = latestR2HistoryReadVersion.version;
+        const cacheKey = `${readVersion}:${request.requestKey}`;
         container.dataset.requestKey = request.requestKey;
-        const cacheTtlMs = !isYearMode && sameUtcMonth(monthStartUtc, startOfUtcMonth(new Date()))
-          ? R2_CONNECTOR_COUNTS_CURRENT_MONTH_CACHE_TTL_MS
+        const now = new Date();
+        const currentMonthStart = startOfUtcMonth(now);
+        const yesterday = addUtcDays(now, -1);
+        // Keep yesterday fresh across UTC month rollover as well as the current month's dates.
+        const recentFromDay = toUtcDateKey(yesterday < currentMonthStart ? yesterday : currentMonthStart);
+        const cacheTtlMs = !isYearMode && request.fromDay <= toUtcDateKey(now) && request.toDay >= recentFromDay
+          ? R2_CONNECTOR_COUNTS_RECENT_CACHE_TTL_MS
           : R2_CONNECTOR_COUNTS_CACHE_TTL_MS;
         const cached = !forceRefresh
           && latestR2ConnectorCounts
-          && latestR2ConnectorCounts.requestKey === request.requestKey
+          && latestR2ConnectorCounts.cacheKey === cacheKey
           && Number.isFinite(Number(latestR2ConnectorCounts.fetchedAtMs))
           && (Date.now() - Number(latestR2ConnectorCounts.fetchedAtMs)) < cacheTtlMs
           ? latestR2ConnectorCounts.payload
           : null;
         if (cached) {
-          renderR2ConnectorCountsBody(container, request, isYearMode, cached);
+          renderR2ConnectorCountsBody(container, chartRange, isYearMode, cached);
           updateBlackCarbonOnlyCalendarBadges(container, cached, request);
           return;
         }
 
-        renderR2ConnectorCountsBody(container, request, isYearMode, null, "", true);
+        renderR2ConnectorCountsBody(container, chartRange, isYearMode, null, "", true);
         try {
           const params = new URLSearchParams({
             from_day: request.fromDay,
@@ -5057,31 +5076,38 @@
             const message = buildResponseErrorMessage(resp, payload, text);
             throw new Error(message);
           }
-          if (requestId !== r2ConnectorCountsLoadSequence) {
+          if (requestId !== r2ConnectorCountsLoadSequence || readVersion !== latestR2HistoryReadVersion.version) {
             return;
           }
           if (!document.body.contains(container) || container.dataset.requestKey !== request.requestKey) {
             return;
           }
+          if (!readVersion || payload?.read_version !== readVersion) {
+            throw new Error("R2 connector counts response does not match the calendar's R2 history version.");
+          }
+          if (payload.from_day_utc !== request.fromDay || payload.to_day_utc !== request.toDay
+              || payload.grain !== request.grain) {
+            throw new Error("R2 connector counts response does not match the requested date range and grain.");
+          }
           latestR2ConnectorCounts = {
-            requestKey: request.requestKey,
+            cacheKey,
             payload,
             fetchedAtMs: Date.now(),
           };
-          renderR2ConnectorCountsBody(container, request, isYearMode, payload);
+          renderR2ConnectorCountsBody(container, chartRange, isYearMode, payload);
           updateBlackCarbonOnlyCalendarBadges(container, payload, request);
           if (String(errorEl.textContent || "").startsWith(R2_CONNECTOR_COUNTS_ERROR_PREFIX)) {
             setError("");
           }
         } catch (error) {
-          if (requestId !== r2ConnectorCountsLoadSequence) {
+          if (requestId !== r2ConnectorCountsLoadSequence || readVersion !== latestR2HistoryReadVersion.version) {
             return;
           }
           if (!document.body.contains(container) || container.dataset.requestKey !== request.requestKey) {
             return;
           }
           const message = error && error.message ? error.message : String(error);
-          renderR2ConnectorCountsBody(container, request, isYearMode, null, message, false);
+          renderR2ConnectorCountsBody(container, chartRange, isYearMode, null, message, false);
           setError(`${R2_CONNECTOR_COUNTS_ERROR_PREFIX} ${message}`);
         }
       }
@@ -5250,6 +5276,7 @@
         panel.className = "panel coverage-calendar-panel";
         panel.dataset.panel = "storage-coverage";
         const isYearMode = storageCoverageMode === "year";
+        const calendarCells = isYearMode ? [] : buildCoverageCalendarCells(monthStartUtc, resolved.rows, true);
         const navStepMonths = isYearMode ? 12 : 1;
         const titleText = isYearMode
           ? formatCoverageYearTitle(monthStartUtc)
@@ -5269,7 +5296,6 @@
           bodyMarkup = renderCoverageYearGrid(yearStartUtc, resolved.rows);
           footnoteText = "Complete days only (today excluded). Visible source squares pack left-to-right, then top-to-bottom, without gaps for absent sources: IngestDB (red), ObsAQIDB observations (blue), R2 observations / Dropbox backup (orange). A Dropbox icon marks confirmed backup, including backup-only days. ? marks unknown source evidence; tooltips list each source independently. The orange indicator appears only when R2 or Dropbox evidence is present or uncertain.";
         } else {
-          const calendarCells = buildCoverageCalendarCells(monthStartUtc, resolved.rows, true);
           const cellsMarkup = calendarCells
             .map((cell) => {
               const layers = resolveCoverageBarLayers(cell.coverage);
@@ -5430,6 +5456,7 @@
           void loadR2ConnectorCounts(connectorCountsContainer, {
             monthStartUtc,
             isYearMode,
+            calendarCells,
             forceRefresh: forceConnectorCountsRefresh,
           });
         }
