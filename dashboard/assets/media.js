@@ -426,7 +426,7 @@
 
   function availableStatusActions(article) {
     return (STATUS_ACTIONS[article.status] || []).filter(([target]) =>
-      target !== "approved" || !article.admission_hold);
+      target !== "approved" || (article.can_approve ?? !article.admission_hold));
   }
 
   function statusOptions(article) {
@@ -450,7 +450,8 @@
   }
 
   function bulkStatusTargetEligible(article, target) {
-    if (target === "approved" && article.admission_hold && article.status !== "approved") return false;
+    if (target === "approved" && article.status !== "approved" &&
+        !(article.can_approve ?? !article.admission_hold)) return false;
     return article.status === target || Boolean(statusActionForTarget(article.status, target));
   }
 
@@ -576,23 +577,74 @@
     return `<span class="media-subtext">${esc(label)}${counts}</span>`;
   }
 
+  const ADMISSION_RESULTS = {
+    password_required: "Publisher currently requires a password",
+    protected_headline: "Publisher still reports a protected article",
+    provider_headline: "A provider reported a protected headline",
+    future_publication: "Awaiting publisher publication date",
+    retrieval_failed: "Unable to retrieve publisher information",
+    identity_unverified: "Unable to verify publisher article identity",
+    public_content_unverified: "Unable to verify that article content is publicly accessible",
+    headline_unverified: "Unable to verify the current publisher headline",
+    publication_date_conflict: "Publisher publication dates conflict",
+    publication_date_unverified: "Unable to verify the publisher publication date",
+    source_ineligible: "Publisher recheck unavailable under the current source policy",
+    concurrent_change: "Article or source changed during the recheck",
+    failed: "Publisher recheck could not complete",
+    released: "Publisher restriction cleared",
+  };
+
   function admissionReason(hold) {
-    const labels = { future_publication: "Future publication", publisher_restriction: "Publisher restriction" };
-    return (hold?.reasons || []).map(value => labels[value]).filter(Boolean).join(" and ") || "Publisher verification required";
+    const latest = ADMISSION_RESULTS[hold?.last_result];
+    if (latest) return latest;
+    if (hold?.reasons?.includes("publisher_restriction")) {
+      const history = hold.restriction_evidence === "password_required"
+        ? "Previously password-protected" : "Previous publisher restriction evidence";
+      return hold.last_checked_at ? `${history}. Latest recheck could not verify public access`
+        : `${history}. Public access still needs verification`;
+    }
+    return hold?.reasons?.includes("future_publication") ? ADMISSION_RESULTS.future_publication
+      : "Publisher verification required";
   }
 
-  function admissionHoldHtml(hold) {
+  function admissionHoldHtml(hold, notice = "") {
     if (!hold) return "";
     const approvedAnomaly = hold.outcome === "approved_anomaly";
-    const next = hold.automatic_retries_exhausted ? "Automatic rechecks exhausted"
+    const manualAvailable = hold.manual_recheck_available ?? !approvedAnomaly;
+    const next = hold.automatic_retries_exhausted ? `Automatic rechecks exhausted.${manualAvailable ? " Manual recheck available" : ""}`
       : hold.next_recheck_at ? `Next recheck ${formatUtcDateTime(hold.next_recheck_at)}`
       : "No automatic recheck scheduled";
+    const historical = {
+      password_required: "Password requirement previously confirmed",
+      publisher_headline: "Protected headline previously reported by the publisher",
+      provider_headline: "Protected headline previously reported by a provider",
+    }[hold.restriction_evidence];
+    const publication = hold.reasons?.includes("future_publication") && hold.last_result !== "future_publication"
+      && hold.published_at ? ` Publisher publication date on hold: ${formatPublishedDateTime(hold.published_at)}.` : "";
     return `<section><h4>${approvedAnomaly ? "Publisher admission anomaly" : "Publisher admission hold"}</h4>
       <p>${esc(admissionReason(hold))}. ${esc(next)}.${hold.last_checked_at
-        ? ` Last checked ${esc(formatUtcDateTime(hold.last_checked_at))}.` : ""}</p>
-      ${approvedAnomaly ? '<p>Review this approved article.</p>' :
-        '<button type="button" class="media-button" data-admission-recheck>Recheck publisher</button>'}
-      <div data-admission-message aria-live="polite"></div></section>`;
+        ? ` Last checked ${esc(formatUtcDateTime(hold.last_checked_at))}.` : ""}${esc(publication)}</p>
+      ${historical ? `<p class="media-subtext">${esc(historical)}.</p>` : ""}
+      ${approvedAnomaly ? '<p>Review this approved article.</p>' : ""}
+      ${manualAvailable ? '<button type="button" class="media-button" data-admission-recheck>Recheck publisher</button>' : ""}
+      <div data-admission-message aria-live="polite">${notice ? message(notice) : ""}</div></section>`;
+  }
+
+  function admissionRecheckNotice(data) {
+    if (data.recheck?.status === "skipped") {
+      const skipped = {
+        cooldown: "Publisher recheck skipped. Wait five minutes after the last check before trying again.",
+        in_progress: "A publisher recheck is already in progress.",
+        already_released: "Publisher restriction is already cleared.",
+        concurrent_change: "Article or source changed before the recheck result could be saved.",
+        not_available: "Manual publisher recheck is unavailable.",
+      };
+      return skipped[data.recheck.result] || "Publisher recheck skipped.";
+    }
+    if (data.released) return `${ADMISSION_RESULTS.released}.`;
+    if (data.recheck?.result === "released") return "Publisher admission state changed after the recheck.";
+    return data.recheck?.status === "checked" ? `${ADMISSION_RESULTS[data.recheck.result] || admissionReason(data.admission_hold)}.`
+      : "Publisher admission status refreshed.";
   }
 
   function bindAdmissionRecheck(container, hold, refreshed) {
@@ -604,19 +656,20 @@
       output.innerHTML = message("Checking publisher evidence…");
       try {
         const data = await request(`articles/admission/${hold.canonical_url_hash}/recheck`, { method: "POST" });
-        await refreshed(data.released ? "Publisher hold cleared." : "", data);
+        await refreshed(admissionRecheckNotice(data), data);
       } catch (error) {
         output.innerHTML = message(error.message, "error");
+      } finally {
         button.disabled = false;
       }
     });
   }
 
-  function showDeferredLookup(result, hold, submittedUrl) {
-    result.innerHTML = admissionHoldHtml(hold);
-    bindAdmissionRecheck(result, hold, async (_notice, data) => {
-      if (data.admission_hold) showDeferredLookup(result, data.admission_hold, submittedUrl);
-      else await lookupUrl(submittedUrl);
+  function showDeferredLookup(result, hold, submittedUrl, notice) {
+    result.innerHTML = admissionHoldHtml(hold, notice);
+    bindAdmissionRecheck(result, hold, async (updatedNotice, data) => {
+      if (data.admission_hold) showDeferredLookup(result, data.admission_hold, submittedUrl, updatedNotice);
+      else await lookupUrl(submittedUrl, updatedNotice);
     });
   }
 
@@ -1110,24 +1163,24 @@
     }
   }
 
-  async function lookupUrl(value) {
+  async function lookupUrl(value, admissionNotice = "") {
     const result = state.root.querySelector("[data-url-result]");
     result.innerHTML = message("Checking canonical Media identity…");
     const submittedUrl = String(value);
     try {
       const data = await request("articles/lookup", { method: "POST", body: { url: submittedUrl } });
       if (data.article) {
-        result.innerHTML = `${message(`Existing ${STATUS_LABELS[data.article.status] || data.article.status} article found.`, "success")}<button class="media-button" data-open-found>Open article</button>`;
+        result.innerHTML = `${admissionNotice ? message(admissionNotice, "success") : ""}${message(`Existing ${STATUS_LABELS[data.article.status] || data.article.status} article found.`, "success")}<button class="media-button" data-open-found>Open article</button>`;
         result.querySelector("[data-open-found]")?.addEventListener("click", () => void openArticle(data.article.id));
         return;
       }
       if (data.admission_hold) {
-        showDeferredLookup(result, data.admission_hold, submittedUrl);
+        showDeferredLookup(result, data.admission_hold, submittedUrl, admissionNotice);
         return;
       }
       const metadata = data.metadata || {};
       const proposedPublication = publicationDateInputs(metadata.published_at);
-      result.innerHTML = `${message("Review the available metadata and supply any missing fields.", "success")}${metadataDiagnostics(data)}
+      result.innerHTML = `${admissionNotice ? message(admissionNotice, "success") : ""}${message("Review the available metadata and supply any missing fields.", "success")}${metadataDiagnostics(data)}
         <form class="media-inline-form" data-add-manual>
           <input type="hidden" name="url" value="${esc(data.original_url ?? submittedUrl)}">
           <div class="media-manual-fields">
@@ -1785,7 +1838,7 @@
     </section>`;
   }
 
-  async function openArticle(id, notice = "", selectedStatus = "") {
+  async function openArticle(id, notice = "", selectedStatus = "", refreshedDetail = null) {
     const sequence = ++articleDetailSequence;
     clearBulkSocialSelection();
     const dialog = detailDialog();
@@ -1796,7 +1849,8 @@
     else loadingClose.focus({ preventScroll: true });
     try {
       const [data, facebookData] = await Promise.all([
-        request(`articles/${id}`), request("facebook/settings").catch(() => null),
+        refreshedDetail?.data ?? request(`articles/${id}`),
+        refreshedDetail ? refreshedDetail.facebookData : request("facebook/settings").catch(() => null),
       ]);
       if (!dialog.open || sequence !== articleDetailSequence) return;
       const article = data.article;
@@ -1806,7 +1860,7 @@
       const imageState = articleImageState(article);
       const localImageControls = localImageControlsHtml(article, imageState);
       const restoreCloseFocus = document.activeElement === loadingClose;
-      dialog.innerHTML = `<div class="media-detail__inner"><div class="media-detail__header"><div><h3 id="media-article-detail-title">${esc(article.display_title || article.title)}</h3><p>${esc(article.publisher)} · ${esc(STATUS_LABELS[article.status] || article.status)}</p></div><button type="button" class="media-button" data-close-detail>Close</button></div>${notice ? message(notice, "success") : ""}
+      dialog.innerHTML = `<div class="media-detail__inner"><div class="media-detail__header"><div><h3 id="media-article-detail-title">${esc(article.display_title || article.title)}</h3><p>${esc(article.publisher)} · ${esc(STATUS_LABELS[article.status] || article.status)}</p></div><button type="button" class="media-button" data-close-detail>Close</button></div>${notice ? message(notice, refreshedDetail && article.admission_hold ? "" : "success") : ""}
         <div class="media-detail__grid"><div>${article.admin_preview_image_path && imageUrl ? `<img class="media-detail__preview" src="${esc(imageUrl)}" alt="">` : `<div class="media-thumb-fallback media-detail__preview">No permitted preview</div>`}<span class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</span></div>
         <dl><dt>Canonical URL</dt><dd><a href="${esc(article.canonical_url)}" target="_blank" rel="noopener noreferrer">Open publisher ↗</a></dd><dt>Author</dt><dd>${esc(article.author || "—")}</dd><dt>Published</dt><dd>${esc(formatPublishedDateTime(article.published_at))}</dd><dt>Discovered</dt><dd>${esc(formatUtcDateTime(article.discovered_at))}</dd><dt>Approved</dt><dd>${esc(formatUtcDateTime(article.approved_at))}</dd><dt>Updated</dt><dd data-detail-updated>${esc(formatUtcDateTime(article.updated_at))}</dd><dt>Approval</dt><dd>${esc(article.approval_method || "—")}${article.approval_author_rule_key ? ` · ${esc(article.approval_author_rule_key)}` : ""}</dd></dl></div>
         <section><h4>Article Status</h4><div class="media-inline-form" data-detail-status><label class="media-field"><span>Change to</span><select><option value="">Choose status…</option>${availableStatusActions(article).map(([next, label, action]) => `<option value="${next}" data-action="${action}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="media-save-state" disabled aria-label="Saved/current" title="Saved/current">💾</button></div>${socialSelectionHtml("manual", articleSocialOptions(data, article, facebookData), true)}<div data-detail-status-message aria-live="polite"></div></section>
@@ -1855,9 +1909,20 @@
       dialog.querySelector("[data-detail-author]")?.addEventListener("submit", event => { event.preventDefault(); void saveDetailAuthor(id, new FormData(event.currentTarget).get("author"), dialog); });
       dialog.querySelector("[data-detail-publication-date]")?.addEventListener("submit", event => { event.preventDefault(); void savePublicationDate(id, event.currentTarget, dialog); });
       dialog.querySelector("[data-clear-publication-date]")?.addEventListener("click", () => void clearPublicationDate(id, dialog));
-      bindAdmissionRecheck(dialog, article.admission_hold, async notice => {
-        await openArticle(id, notice);
-        void refreshArticleTable(false);
+      bindAdmissionRecheck(dialog, article.admission_hold, async (notice, receipt) => {
+        const fresh = await request(`articles/${id}`);
+        const table = state.root.querySelector("[data-article-table]");
+        updateArticleFromMutation(id, { ...fresh.article, local_image_exists: fresh.article.local_image?.exists });
+        if (table && state.articles.some(row => String(row.id) === String(id))) {
+          ++articleRefreshSequence;
+          table.removeAttribute("aria-busy");
+          rerenderArticleTable();
+        }
+        if (dialog.open && sequence === articleDetailSequence) {
+          const reportedInHold = receipt.recheck?.status === "checked" &&
+            fresh.article.admission_hold?.last_result === receipt.recheck.result;
+          await openArticle(id, reportedInHold ? "" : notice, "", { data: fresh, facebookData });
+        }
         void refreshMediaHealth();
       });
       bindDetailTitleEditor(dialog, article);
@@ -2348,11 +2413,6 @@
       dialog.querySelector("#media-article-detail-title").textContent = article.display_title || article.title;
       dialog.querySelector("[data-detail-updated]").textContent = formatUtcDateTime(article.updated_at);
       editor.outerHTML = titleEditorHtml(article);
-      bindAdmissionRecheck(dialog, article.admission_hold, async notice => {
-        await openArticle(id, notice);
-        void refreshArticleTable(false);
-        void refreshMediaHealth();
-      });
       bindDetailTitleEditor(dialog, article);
       if (restoreFocus) {
         const nextEditor = dialog.querySelector("[data-ai-id]");
