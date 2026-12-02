@@ -2,6 +2,7 @@ import { jsonResponse, logJson, nowIso, readSecret } from "./shared.mjs";
 import { retryD1 } from "./d1.mjs";
 import {
   dispatchInitialGitHubAttempt, githubRetryPolicy, initialGitHubRetrySlot, processGitHubRetrySlot,
+  fetchGitHubRequest, isGitHubRedirect, logGitHubRequestFailure, readGitHubHistory,
 } from "./github_retries.mjs";
 
 export const SCHEDULER_NAME = "uk-aq-cron-scheduler-ops";
@@ -706,33 +707,49 @@ async function dispatchGitHubWorkflow(job, env, signal) {
   };
 }
 
-async function checkRecoveryWorkflowHistory(job, dueMs, env) {
+async function checkRecoveryWorkflowHistory(job, dueMs, env, context) {
+  const hold = (reason, errorClass, status) => {
+    logGitHubRequestFailure(context, "recovery_history", errorClass, reason, status);
+    return reason;
+  };
+  let request;
   try {
-    const { url, headers } = await githubWorkflowRequest(job, env);
-    // Include manual runs, all branches and queued or failed runs. Any recent
-    // run may already cover the slot. A single matching run is enough to hold.
-    const start = nowIso(dueMs - MAX_RECOVERY_LOOKBACK_MINUTES * MINUTE_MS).replace(".000Z", "Z");
-    const query = new URLSearchParams({ created: `>=${start}`, per_page: "1" });
-    const response = await fetch(`${url}/runs?${query}`, {
-      headers, signal: AbortSignal.timeout(RECOVERY_HTTP_TIMEOUT_MS), redirect: "error",
-    });
-    if (!response.ok) return `recovery_review_history_http_${response.status}`;
-    const history = await response.json();
-    const runs = history?.workflow_runs;
-    if (!Array.isArray(runs) || !Number.isSafeInteger(history.total_count)
-        || history.total_count < 0 || runs.length !== Math.min(1, history.total_count)) {
-      return "recovery_review_history_inconclusive";
-    }
-    if (history.total_count === 0) {
-      return response.headers.has("link") ? "recovery_review_history_inconclusive" : null;
-    }
-    const runId = runs[0]?.id;
-    return Number.isSafeInteger(runId) && runId > 0
-      ? `recovery_review_recent_workflow_run_${runId}`
-      : "recovery_review_recent_workflow_run";
+    request = await githubWorkflowRequest(job, env);
   } catch {
-    return "recovery_review_history_unavailable";
+    return hold("recovery_review_history_unavailable", "request_configuration");
   }
+
+  // Include manual runs, all branches and queued or failed runs. Any recent
+  // run may already cover the slot. A single matching run is enough to hold.
+  const start = nowIso(dueMs - MAX_RECOVERY_LOOKBACK_MINUTES * MINUTE_MS).replace(".000Z", "Z");
+  const query = new URLSearchParams({ created: `>=${start}`, per_page: "1" });
+  const { response, signal, errorClass } = await fetchGitHubRequest(`${request.url}/runs?${query}`,
+    { headers: request.headers }, RECOVERY_HTTP_TIMEOUT_MS);
+  if (errorClass) return hold("recovery_review_history_unavailable", errorClass);
+
+  const status = response.status;
+  if (isGitHubRedirect(response)) {
+    return hold(`recovery_review_history_http_${status}`, "unexpected_redirect", status);
+  }
+  if (!response.ok) return hold(`recovery_review_history_http_${status}`, "history_http_failure", status);
+  const { history, errorClass: readError } = await readGitHubHistory(response, signal);
+  const inconclusive = "recovery_review_history_inconclusive";
+  if (readError) {
+    const reason = readError === "invalid_history" ? inconclusive : "recovery_review_history_unavailable";
+    return hold(reason, readError, status);
+  }
+  const runs = history?.workflow_runs;
+  if (!Array.isArray(runs) || !Number.isSafeInteger(history.total_count)
+      || history.total_count < 0 || runs.length !== Math.min(1, history.total_count)) {
+    return hold(inconclusive, "invalid_history", status);
+  }
+  if (history.total_count === 0) {
+    return response.headers.has("link") ? hold(inconclusive, "invalid_history", status) : null;
+  }
+  const runId = runs[0]?.id;
+  return Number.isSafeInteger(runId) && runId > 0
+    ? `recovery_review_recent_workflow_run_${runId}`
+    : hold("recovery_review_recent_workflow_run", "invalid_history", status);
 }
 
 async function dispatchCloudRun(job, env) {
@@ -998,7 +1015,8 @@ async function recoverMissedDispatch(store, jobs, env, context, failures, nowMs)
       // A claimed row blocks other invocations even if history or submission
       // ends ambiguously. Release only through an explicit terminal transition.
       phase = "update_recovery_dispatch";
-      const reviewReason = await checkRecoveryWorkflowHistory(job, Date.parse(dueAt), env);
+      const reviewReason = await checkRecoveryWorkflowHistory(job, Date.parse(dueAt), env,
+        { ...slotContext, dispatch_id: dispatchId });
       if (reviewReason) {
         await store.updateDispatch(dispatchId, {
           dispatch_status: "skipped", dispatched_at: null, reason: reviewReason,
