@@ -2523,8 +2523,8 @@
     latest_transient_failure: "Latest discovery failed with a transient error",
     latest_validation_failure: "Latest discovery failed feed validation",
     repeated_validation_failure: "Repeated feed validation failures",
-    openaq_poll_phase_missing: "Missing UK_AQ_MEDIA_OPENAQ_POLL_PHASE_UTC",
-    openaq_poll_phase_invalid: "Invalid UK_AQ_MEDIA_OPENAQ_POLL_PHASE_UTC",
+    openaq_poll_phase_missing: "Missing OpenAQ polling phase in publisher configuration",
+    openaq_poll_phase_invalid: "Invalid OpenAQ polling phase in publisher configuration",
     latest_run_failed: "Latest run failed",
     latest_run_skipped: "Latest run skipped",
     stalled_run: "Discovery appears stalled",
@@ -2595,12 +2595,13 @@
   function healthSchedule(route) {
     const cadence = Number.isFinite(route.normal_poll_interval_minutes)
       ? "Every " + route.normal_poll_interval_minutes / 60 + " hours" : "";
+    const phase = route.poll_phase_utc ? "Phase " + route.poll_phase_utc + ":00 UTC" : "";
     const schedule = DISCOVERY_SCHEDULE_STATES[route.schedule_state];
     const cooldown = route.cooldown_until
       ? "Cooldown until " + formatUtcDateTime(route.cooldown_until) : "";
     const next = route.next_eligible_scan_at && route.schedule_state !== "eligible"
       ? "Next " + formatUtcDateTime(route.next_eligible_scan_at) : "";
-    return [cadence, cooldown || schedule, next].filter(Boolean).map(esc).join("<br>") || "—";
+    return [cadence, phase, cooldown || schedule, next].filter(Boolean).map(esc).join("<br>") || "—";
   }
 
   function healthFailure(route) {
