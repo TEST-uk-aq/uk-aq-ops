@@ -1,0 +1,17 @@
+{
+  "class": "<inspect-deploy-validate-rollback>",
+  "target": "TEST Breathe London Communities Cloud Run",
+  "resource": "test-blondon-communities-cloud-run",
+  "candidate_repository": "TEST-uk-aq/uk-aq-ingest",
+  "workflow_repository": "uk-aq-ingest",
+  "workflow": "uk_aq_blondon_communities_candidate.yml",
+  "workflow_ref": "refs/tags/<protected-workflow-tag>",
+  "workflow_commit": "<reviewed-ingest-commit>",
+  "workflow_sha256": "<workflow-source-sha256>",
+  "token_file": "<absolute-private-Actions-token-path>",
+  "token_sha256": "<raw-private-Actions-token-file-sha256>",
+  "artifact_hosts": [
+    "<verified-artifact-DNS-suffix>"
+  ],
+  "max_seconds": "<operation-timeout-minus-30-seconds>"
+}

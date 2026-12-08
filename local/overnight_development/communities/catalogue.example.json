@@ -1,0 +1,152 @@
+{
+  "defaults": {
+    "mode": "overnight",
+    "deadline_local": "06:00",
+    "usage": {
+      "mode": "required",
+      "bucket": "codex",
+      "poll_seconds": 15,
+      "max_age_seconds": 45,
+      "five_hour": {
+        "reserve": 20,
+        "buffer": 5
+      },
+      "weekly": {
+        "reserve": 30,
+        "buffer": 5
+      }
+    },
+    "turns_per_task": 16,
+    "experiments_per_task": 2,
+    "max_tasks": 1,
+    "docs_revision": "aea26190c5021c990e46eecd904a2e4548bb6e6c",
+    "exclusions": [
+      "TEST Communities only. Keep scheduler, workflows, dependencies, database schema, shared connectors and privileged runtime files out of candidate edits.",
+      "Preserve checkpoint durability, write transport and timing, retention, batching, recovery, cadence and source quotas.",
+      "Observe existing scheduled runs. Avoid changing schedules, doing extra ingestion, or treating cost estimates as billed savings.",
+      "Fence an unconfirmed outcome and continue only with independent authorised work."
+    ]
+  },
+  "repositories": {
+    "uk-aq-ingest": {
+      "review": {
+        "checkout": "<absolute-TEST-Ingest-checkout>",
+        "revision": "<reviewed-ingest-commit>"
+      },
+      "policy": {
+        "read": [
+          "AGENTS.md",
+          "deno.json",
+          "supabase/functions/ingest_breathelondon/index.ts",
+          "supabase/functions/ingest_breathelondon/breathelondon_database.ts",
+          "supabase/functions/ingest_breathelondon/performance_diagnostics.ts",
+          "workers/uk_aq_blondon_communities_cloud_run/run_job.ts",
+          "workers/uk_aq_blondon_communities_cloud_run/run_service.ts"
+        ],
+        "write": [
+          "supabase/functions/ingest_breathelondon/index.ts",
+          "supabase/functions/ingest_breathelondon/breathelondon_database.ts",
+          "supabase/functions/ingest_breathelondon/performance_diagnostics.ts"
+        ],
+        "git": [
+          "branch",
+          "commit",
+          "push",
+          "pr",
+          "revert"
+        ],
+        "checks": {
+          "communities-typescript": {
+            "profile": "communities-deno",
+            "steps": [
+              [
+                "deno",
+                "lint",
+                "--no-config",
+                "--rules-tags=structural-only",
+                "--rules-include=no-debugger",
+                "supabase/functions/ingest_breathelondon/index.ts",
+                "supabase/functions/ingest_breathelondon/breathelondon_database.ts",
+                "supabase/functions/ingest_breathelondon/performance_diagnostics.ts"
+              ]
+            ],
+            "timeout": 45
+          }
+        }
+      }
+    }
+  },
+  "operations": {
+    "communities-inspect": {
+      "class": "inspect",
+      "repo": "uk-aq-ingest",
+      "target": "TEST Breathe London Communities Cloud Run",
+      "resource": "test-blondon-communities-cloud-run",
+      "adapter": "~/.config/uk-aq-overnight/communities/inspect.py",
+      "scope": {
+        "adapter_config_sha256": "<raw-inspect-adapter-config-sha256>",
+        "control_sha256": "<canonical-control-config-sha256>",
+        "mode": "observe",
+        "lookback_seconds": 1800,
+        "wait_seconds": 1500,
+        "min_stations": 5,
+        "min_series": 10,
+        "min_observations": 1
+      },
+      "max_calls": 3,
+      "timeout": 1950,
+      "rollback": "Restore the prior provider-verified immutable image and verify the new serving revision. Reconcile unknown outcomes before retrying."
+    },
+    "communities-deploy": {
+      "class": "deploy",
+      "repo": "uk-aq-ingest",
+      "target": "TEST Breathe London Communities Cloud Run",
+      "resource": "test-blondon-communities-cloud-run",
+      "adapter": "~/.config/uk-aq-overnight/communities/deploy.py",
+      "scope": {
+        "adapter_config_sha256": "<raw-deploy-adapter-config-sha256>",
+        "control_sha256": "<canonical-control-config-sha256>",
+        "publish_sha256": "<canonical-publish-config-sha256>",
+        "base_image": "denoland/deno@sha256:<reviewed-digest>"
+      },
+      "max_calls": 2,
+      "timeout": 3300,
+      "rollback": "Restore the prior provider-verified immutable image and verify the new serving revision. Reconcile unknown outcomes before retrying."
+    },
+    "communities-validate": {
+      "class": "validate",
+      "repo": "uk-aq-ingest",
+      "target": "TEST Breathe London Communities Cloud Run",
+      "resource": "test-blondon-communities-cloud-run",
+      "adapter": "~/.config/uk-aq-overnight/communities/validate.py",
+      "scope": {
+        "adapter_config_sha256": "<raw-validate-adapter-config-sha256>",
+        "control_sha256": "<canonical-control-config-sha256>",
+        "mode": "observe",
+        "lookback_seconds": 1800,
+        "wait_seconds": 1500,
+        "min_stations": 5,
+        "min_series": 10,
+        "min_observations": 1
+      },
+      "max_calls": 3,
+      "timeout": 1950,
+      "rollback": "Restore the prior provider-verified immutable image and verify the new serving revision. Reconcile unknown outcomes before retrying."
+    },
+    "communities-rollback": {
+      "class": "rollback",
+      "repo": "uk-aq-ingest",
+      "target": "TEST Breathe London Communities Cloud Run",
+      "resource": "test-blondon-communities-cloud-run",
+      "adapter": "~/.config/uk-aq-overnight/communities/rollback.py",
+      "scope": {
+        "adapter_config_sha256": "<raw-rollback-adapter-config-sha256>",
+        "control_sha256": "<canonical-control-config-sha256>",
+        "restore_confirmed_candidate": true
+      },
+      "max_calls": 2,
+      "timeout": 900,
+      "rollback": "Restore the prior provider-verified immutable image and verify the new serving revision. Reconcile unknown outcomes before retrying."
+    }
+  }
+}

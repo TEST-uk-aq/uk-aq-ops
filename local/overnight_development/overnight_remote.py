@@ -564,10 +564,15 @@ class Operations:
         if op_class == "rollback":
             pending = self.store.one("SELECT id,candidate,previous,status FROM operations WHERE resource=? AND class='deploy' "
                                      "AND status='needs_rollback' ORDER BY started DESC", resource)
+            if pending is None and spec["scope"].get("restore_confirmed_candidate") is True:
+                pending = self.store.one("SELECT id,candidate,previous,status FROM operations WHERE resource=? "
+                                         "AND run=? AND task=? AND experiment=? AND class='deploy' AND status='confirmed' "
+                                         "ORDER BY started DESC", resource, *workspace.identity)
             if (not pending or not pending["previous"] or pending["previous"] == pending["candidate"]
                     or prior != pending["candidate"] or revision != pending["candidate"] or
                     self.store.one("SELECT 1 FROM operations WHERE resource=? AND class!='inspect' AND status IN ('pending','unknown')", resource)):
-                raise PolicyError("Rollback requires an identified incident, a known deployed candidate and no unknown outcome")
+                raise PolicyError("Rollback requires a journalled incident or authorised experiment restoration, "
+                                  "the known serving candidate and no unknown outcome")
         ident = uuid4().hex
         expiry = self.run["deadline"]
         self.tick()
@@ -586,6 +591,8 @@ class Operations:
                  "candidate_revision": revision, "target": spec["target"], "resource": resource,
                  "previously_observed_revision": prior, "scope": spec["scope"], "run_deadline_epoch": expiry,
                  "rollback_to": pending["previous"] if pending and op_class == "rollback" else None}
+        if op_class == "deploy":
+            scope["candidate_branch"] = workspace.spec.get("branch")
         home = self.store.root / self.run["id"]
         try:
             # The adapter is trusted and credentialed. It never receives a local candidate

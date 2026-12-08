@@ -1,0 +1,22 @@
+{
+  "tool_profiles": {
+    "communities-deno": {
+      "executables": {
+        "deno": {
+          "path": "/usr/local/bin/deno"
+        }
+      },
+      "assets": [
+        {
+          "path": "/usr/local/opt/little-cms2/lib/liblcms2.2.dylib"
+        },
+        {
+          "path": "/usr/local/opt/sqlite/lib/libsqlite3.dylib"
+        },
+        {
+          "path": "/usr/local/Cellar/sqlite/3.54.1/lib/libsqlite3.dylib"
+        }
+      ]
+    }
+  }
+}

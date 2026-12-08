@@ -116,7 +116,11 @@ def run(payload):
     if not isinstance(hosts, list) or not hosts or not all(isinstance(host, str) and "." in host and
                                                           re.fullmatch(r"[a-z0-9.-]+", host) for host in hosts):
         raise ValueError("Pin allowed GitHub artifact storage host names")
-    token = private_read(Path(config["token_file"]), 1024).decode("ascii").strip()
+    token_bytes = private_read(Path(config["token_file"]), 1024)
+    token_pin = config.get("token_sha256")
+    if token_pin is not None and hashlib.sha256(token_bytes).hexdigest() != token_pin:
+        raise ValueError("The deployment credential differs from the reviewed file")
+    token = token_bytes.decode("ascii").strip()
     if not re.fullmatch(r"(github_pat_[A-Za-z0-9_]{25,250}|ghs_[A-Za-z0-9_]{25,250})", token):
         raise ValueError("Use a scoped Actions credential")
     endpoint = f"/repos/{owner}/{workflow_repo}"

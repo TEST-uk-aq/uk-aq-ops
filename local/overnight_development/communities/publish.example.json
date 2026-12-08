@@ -1,0 +1,6 @@
+{
+  "project": "<registry-project-id>",
+  "region": "<region>",
+  "repository": "<candidate-registry-repository>",
+  "package": "<candidate-package>"
+}

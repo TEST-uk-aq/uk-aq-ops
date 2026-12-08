@@ -1,0 +1,20 @@
+{
+  "project": "<registry-project-id>",
+  "project_number": "<TEST-project-number>",
+  "region": "<region>",
+  "repository": "<candidate-registry-repository>",
+  "package": "<candidate-package>",
+  "service": "<existing-communities-service>",
+  "target": "TEST Breathe London Communities Cloud Run",
+  "resource": "test-blondon-communities-cloud-run",
+  "configuration_sha256": "<runtime-configuration-sha256>",
+  "baseline": {
+    "run_revision": "<verified-existing-cloud-run-revision>",
+    "image": "<verified-immutable-image-reference>",
+    "source_revision": "<verified-deployed-git-sha>"
+  },
+  "not_before": "<RFC3339-window-start>",
+  "not_after": "<RFC3339-window-end>",
+  "allow_invoke": false,
+  "scheduled_trigger_mode": "manual"
+}

@@ -1,0 +1,37 @@
+{
+  "repositories": {
+    "uk-aq-ingest": {
+      "branch": "overnight/communities-checkpoint-timing",
+      "git": [
+        "branch",
+        "commit",
+        "push",
+        "pr",
+        "revert"
+      ]
+    }
+  },
+  "operations": [
+    "communities-inspect",
+    "communities-deploy",
+    "communities-validate",
+    "communities-rollback"
+  ],
+  "reserves": {
+    "five_hour": 25,
+    "weekly": 35
+  },
+  "tasks": [
+    {
+      "id": "communities-checkpoint-timing",
+      "repo": "uk-aq-ingest",
+      "priority": 10,
+      "objective": "Inspect the serving baseline and capture a complete scheduled Communities sample. Identify and reduce avoidable local work in the checkpoint path while preserving checkpoint ordering, monotonicity, duration instrumentation and observation writes. Publish and deploy only a structurally checked candidate. Compare matched scheduled samples. If evidence is inadequate or performance regresses, restore the exact prior image and continue with a distinct approach within the remaining budget.",
+      "completion": "A complete candidate sample comparable to the baseline, with unchanged checkpoint and observation outcomes and an evidence-backed improvement. Retain the exact accepted candidate in a draft pull request and report the serving revision.",
+      "required_operations": {
+        "communities-deploy": "confirmed",
+        "communities-validate": "accepted"
+      }
+    }
+  ]
+}

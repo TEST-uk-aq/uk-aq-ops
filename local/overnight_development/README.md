@@ -74,6 +74,8 @@ Use the proposal and digest from the preview, then the run ID printed by `author
 
 A repository catalogue entry has a `policy` with the same repository fields as the run manifest. An overnight entry can add `review` with `checkout`, a full reviewed `revision`, and optional `paths` for nested AGENTS files and overrides. Proposal preparation reads those exact blobs offline and calculates their fingerprints. Give operation entries their existing manifest fields, with an optional pre-pinned `sha256`. The preview calculates adapter and tool fingerprints; reuse the capability record only when the resulting capabilities fingerprint matches. Keep capability evidence and credentials outside synced and candidate paths.
 
+The [TEST Communities trial profile](communities/README.md) supplies a protected workflow, private catalogue examples and the required provider setup and recovery procedure.
+
 ## Offline tooling profiles
 
 Legacy pinned `argv`/timeout checks still work. Reuse `tool_profiles` from the operator config for Node.js, packaged TypeScript or npm tools, SQL parsers and other installed validation tools. Each profile lists executable aliases and individual approved dependency files. The controller launches a pipeline of fixed steps using the same disposable candidate export and scratch directory. A check or candidate cannot create its own child process or replace the steps. The profile probes found macOS permits a forked child to detach from its process group, so tools needing uncontrolled subprocesses need separate isolation or must be decomposed into brokered steps.
