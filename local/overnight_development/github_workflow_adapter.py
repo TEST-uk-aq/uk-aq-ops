@@ -42,22 +42,22 @@ def private_read(path, limit):
     return data
 
 
-def exchange(url, headers=None, payload=None, limit=262144):
+def exchange(url, headers=None, payload=None, limit=262144, *, timeout=12):
     headers = headers or {}
     req = request.Request(url, data=json.dumps(payload).encode() if payload is not None else None,
                           headers=headers)
-    with OPENER.open(req, timeout=12) as response:
+    with OPENER.open(req, timeout=timeout) as response:
         value = response.read(limit + 1)
     if len(value) > limit:
         raise ValueError("GitHub response limit exceeded")
     return value
 
 
-def api(path, token, payload=None):
+def api(path, token, payload=None, *, timeout=12):
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                "X-GitHub-Api-Version": "2026-03-10", "Content-Type": "application/json",
                "User-Agent": "uk-aq-overnight-workflow-adapter"}
-    return json.loads(exchange("https://api.github.com" + path, headers, payload))
+    return json.loads(exchange("https://api.github.com" + path, headers, payload, timeout=timeout))
 
 
 def receipt_artifact(endpoint, run_id, operation_id, token, hosts):
@@ -161,9 +161,21 @@ def run(payload):
     run_id = response["workflow_run_id"]
     if type(run_id) is not int or run_id < 1:
         raise ValueError("GitHub did not return a unique workflow run")
-    expires = time.monotonic() + seconds
-    while time.monotonic() < expires:
-        state = api(f"{endpoint}/actions/runs/{run_id}", token)
+    started = time.monotonic()
+    expires = started + seconds
+    discovery_expires = min(expires, started + 60)
+    discovered = False
+    while (remaining := (expires if discovered else discovery_expires) - time.monotonic()) > 0:
+        try:
+            state = api(f"{endpoint}/actions/runs/{run_id}", token,
+                        timeout=12 if discovered else min(12, remaining))
+        except error.HTTPError as exc:
+            if discovered or exc.code != 404:
+                raise
+            # The dispatch returned an ID before GitHub made the run readable.
+            time.sleep(max(0, min(5, discovery_expires - time.monotonic())))
+            continue
+        discovered = True
         if (state["event"] != "workflow_dispatch" or state["head_sha"] != config["workflow_commit"]
                 or state["path"].split("@", 1)[0] != f".github/workflows/{workflow}"
                 or state["repository"]["full_name"].casefold() != f"{owner}/{workflow_repo}".casefold()
