@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "codex_binary": "~/.local/bin/codex",
+  "codex_home": "~/.local/state/uk-aq-overnight-codex",
+  "repositories_root": "~/.local/share/uk-aq-overnight-repositories",
+  "test_owner": "TEST-uk-aq",
+  "docs_repo": "uk-aq-system-docs"
+}

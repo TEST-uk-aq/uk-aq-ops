@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "mode": "local",
+  "deadline": "2026-12-09T06:00:00+00:00",
+  "usage": {
+    "mode": "required",
+    "bucket": "codex",
+    "poll_seconds": 15,
+    "max_age_seconds": 45,
+    "five_hour": { "reserve": 20, "buffer": 5 },
+    "weekly": { "reserve": 30, "buffer": 5 }
+  },
+  "turns_per_task": 12,
+  "experiments_per_task": 3,
+  "max_tasks": 2,
+  "repos": {
+    "scratch": {
+      "read": ["candidate.sh"],
+      "write": ["candidate.sh"],
+      "git": [],
+      "checks": { "syntax": { "argv": ["/bin/bash", "-n", "candidate.sh"], "timeout": 10 } }
+    }
+  },
+  "operations": {},
+  "tasks": [
+    {
+      "id": "scratch-check",
+      "repo": "scratch",
+      "objective": "In the run-owned scratch workspace, create candidate.sh so it prints ready with a newline. Run the syntax check and retain the candidate if it passes.",
+      "completion": "candidate.sh is present and the controller's syntax check succeeds.",
+      "priority": 10
+    }
+  ],
+  "exclusions": ["Use only the run-owned scratch workspace."]
+}
