@@ -1,6 +1,6 @@
 # UK AQ Overnight Development System v1.1
 
-The controller runs on macOS with Python 3.11+ and a compatible Codex CLI. It stores immutable run authority and work state in SQLite, drives Codex over private stdio, and brokers file changes, checks, GitHub operations and TEST operations. The isolated Codex working directory has no project checkout. The controller offers Codex one structured action per turn so it can investigate, edit, validate, retain, revert and continue across experiments. A run continues independently of Oscar.
+The controller runs on macOS with Python 3.11+ and a compatible Codex CLI. It stores immutable run authority and work state in SQLite, drives Codex over private stdio, and brokers file changes, checks, GitHub operations and TEST operations. The isolated Codex working directory has no project checkout. Codex uses a scoped workspace broker for source discovery, literal search, ranged reads, compare-and-swap edits and named checks. Where direct app-server tool calls are available, it can make multiple calls per admitted turn. The fallback groups up to 12 local actions into one structured batch. The controller reviews admission before each action and returns actual results before any separate retain, revert or remote-operation decision. A run continues independently of Oscar.
 
 ## Run locally
 
@@ -24,7 +24,7 @@ python3 "$od/overnight.py" --root "$state" protocol --config "$settings/config.j
 
 Use **Sign in with ChatGPT**. The config must point to the installed binary and dedicated Codex home. Keep the Codex home free of a custom `config.toml`, plugins, hooks and custom skills. The controller rejects API-key auth and detectable MCP servers. Close any temporary listener used by interactive login before launching the controller. A later local run uses the file-backed ChatGPT session and private stdio.
 
-Set the manifest's **deadline** to a future Europe/London instant. Use the correct offset when specifying one, including either `+01:00` or `+00:00` during the autumn overlap. A nonexistent spring-transition time is rejected. Review the paths, tasks, structural check commands and per-run budgets. To explicitly opt out of controller usage monitoring for a local exercise, set `usage` to `{"mode":"disabled","operator_reason":"reason here"}`. Normal ChatGPT limits still apply.
+Set the manifest's **deadline** to a future Europe/London instant. Use the correct offset when specifying one, including either `+01:00` or `+00:00` during the autumn overlap. A nonexistent spring-transition time is rejected. Review the paths, tasks, structural check commands and per-run budgets. To explicitly opt out of controller usage monitoring for a local exercise, set `usage` to `{"mode":"disabled","operator_reason":"reason here"}`. The disabled mode still checks included-use eligibility at startup. Opt out of any paid credit or overage mechanisms for the dedicated ChatGPT profile.
 
 ```bash
 run=$(python3 "$od/overnight.py" --root "$state" prepare \
@@ -53,15 +53,54 @@ Pause requests interruption of a model turn and preserves its workspace and budg
 
 ## Allowance and Codex compatibility
 
-The runner generates the installed app-server schema and checks required methods and fields at launch. It requires the responses to confirm the expected sandbox and OpenAI model provider. Code and authentication start in different directories. The Codex process reads its dedicated auth file and has no general network access. Its private loopback CONNECT proxy only accepts the ChatGPT inference and authentication hostnames on port 443. Candidate checks run under a separate deny-by-default Seatbelt profile against a disposable export of the allowed files. They can write to scratch. The file broker rejects credential-like content, protected paths, file links and special files. It supports ranged reads and exact replacements against a recorded digest.
+The runner generates the installed app-server schema and checks required methods and fields at launch. It requires the responses to confirm the expected sandbox and OpenAI model provider. Code and authentication start in different directories. The Codex process reads its dedicated auth file and has no general network access. Its private loopback CONNECT proxy only accepts the ChatGPT inference and authentication hostnames on port 443. Candidate checks run under a separate deny-by-default Seatbelt profile against a disposable export of the allowed files. They can write to scratch. The file broker recognises likely literal credentials, alongside protected paths, file links and special files. Ordinary environment lookups, configuration keys and placeholders remain readable. A likely secret in an in-scope export fails the whole check with the affected filename. Path, process and network restrictions provide the credential boundary.
 
-The controller asks for the named allowance bucket and identifies windows by their 300- and 10,080-minute durations. The stop trigger is reserve plus buffer in **percentage remaining**. A missing, expired, unknown or incomplete allowance observation pauses new work in required mode. An observed threshold or denied included usage latches a stop. Reporting can lag and in-flight work may overshoot. The controller keeps objectives and completion conditions in SQLite. On Codex 0.166.0, setting a native goal can start an automatic turn, so the controller disables that behaviour and admits every turn itself.
+The controller asks for the named allowance bucket and identifies windows by their 300- and 10,080-minute durations. The stop trigger is reserve plus buffer in **percentage remaining**. A missing, expired, unknown or incomplete allowance observation pauses new work in required mode. An observed threshold or denied included usage latches a stop. Reporting can lag and in-flight work may overshoot. The controller keeps objectives and completion conditions in SQLite. On Codex 0.166.0, setting a native goal can start an automatic turn, so the controller disables that behaviour and admits every turn itself. The tested model routed registered dynamic tools through a separate code-mode host. The local process policy blocks that host. The fallback was demonstrated with two writes, a read, a search and a check in a single turn, followed by retention in the next. Both allowance windows have a starting and most recent observation in the report. A limit or explicit paid-credit signal closes the run. An allowance reset does not reopen it. An unavailable or ambiguous included allowance pauses new admission.
+
+## Propose and authorise a nightly run
+
+Copy `catalogue.example.json` and `request.example.json` into the private settings directory. Set repository checkout reviews, tool profiles and named operations in the operator-owned catalogue once. Add an optional default London wall deadline as `defaults.deadline_local`; a request can specify an explicit `deadline`. The request selects repository, Git and operation subsets, sets reserve percentages within the catalogue bounds and supplies the night's task text. The retained checks remain mandatory.
+
+```bash
+python3 "$od/overnight.py" --root "$state" propose \
+  --config "$settings/config.json" --catalogue "$settings/catalogue.json" \
+  --request "$settings/request.json"
+python3 "$od/overnight.py" --root "$state" proposal "$proposal"
+python3 "$od/overnight.py" --root "$state" authorise "$proposal" --sha256 "$proposal_sha256"
+python3 "$od/overnight.py" --root "$state" start "$run" --background --caffeinate
+```
+
+Use the proposal and digest from the preview, then the run ID printed by `authorise`. For an overnight proposal, include `--capability-evidence "$settings/capabilities.json"` on `authorise`. It uses the same evidence fields as the record below with `capabilities_sha256` from the preview in place of `scope_sha256`. The controller writes a fresh scope-bound record after operator authorisation. Review or reverify capability evidence when approved bytes, repo review commits, tool installations, credentials or provider controls change. A prepared proposal cannot start a run. The operator approves each exact digest, even when every capability is already verified.
+
+A repository catalogue entry has a `policy` with the same repository fields as the run manifest. An overnight entry can add `review` with `checkout`, a full reviewed `revision`, and optional `paths` for nested AGENTS files and overrides. Proposal preparation reads those exact blobs offline and calculates their fingerprints. Give operation entries their existing manifest fields, with an optional pre-pinned `sha256`. The preview calculates adapter and tool fingerprints; reuse the capability record only when the resulting capabilities fingerprint matches. Keep capability evidence and credentials outside synced and candidate paths.
+
+## Offline tooling profiles
+
+Legacy pinned `argv`/timeout checks still work. Reuse `tool_profiles` from the operator config for Node.js, packaged TypeScript or npm tools, SQL parsers and other installed validation tools. Each profile lists executable aliases and individual approved dependency files. The controller launches a pipeline of fixed steps using the same disposable candidate export and scratch directory. A check or candidate cannot create its own child process or replace the steps. The profile probes found macOS permits a forked child to detach from its process group, so tools needing uncontrolled subprocesses need separate isolation or must be decomposed into brokered steps.
+
+```json
+{
+  "tool_profiles": {
+    "node-structural": {
+      "executables": {"node": {"path": "/opt/local/bin/node"}},
+      "assets": [
+        {"path": "/opt/local/lib/libz.1.dylib"},
+        {"path": "/opt/local/lib/libicui18n.78.dylib"},
+        {"path": "/opt/local/lib/libicuuc.78.dylib"},
+        {"path": "/opt/local/lib/libicudata.78.dylib"}
+      ]
+    }
+  }
+}
+```
+
+This example uses the demonstrated MacPorts layout. Use the executable and library files actually installed on the host. Proposal preparation computes hashes, including for the resolved targets of library symlinks. Supply SHA-256 pins directly if using `prepare` with a raw manifest and config. An optional private `tools_root` can hold operator-installed scripts, parser assets and dependency files. Use repository `checks` entries such as `{"profile":"node-structural","steps":[["node","--check","src/worker.js"]],"timeout":30}`. Use preinstalled TypeScript or npm package entry points under a reviewed profile. npm install, arbitrary package scripts, and Wrangler build commands that launch subprocesses are outside this process model. For SQL, pin a local parser compatible with the relevant dialect. Use scratch/in-memory validation and avoid loading cloud CLIs or service credentials into the candidate environment.
 
 ## Authorise future TEST application work
 
 1. Create a dedicated credential for the **TEST** organisation. Use a fine-grained token restricted to the exact target repositories or a narrowly scoped GitHub App installation token. Allow Contents write and Pull requests write only where the manifest requires them. Grant Actions separately to the deployment client for the specifically required workflow repository. Store credentials in private files with mode `0600`. Do not use the current personal GitHub credential, a general SSH identity, or the `chatgpt-ukaq` connector identity as evidence of local CLI permissions. Exclude System Docs from Git write grants.
 2. Verify effective repository rules for that identity. It must be unable to push or merge into TEST `main`, change the reviewed deployment tags, or access LIVE or write System Docs. Verify the installation or fine-grained token resource owner and repositories and review bypass actors, including the app itself. Confirm all branch-triggered workflows and draft PR workflows are compatible with candidate changes and cannot expose private credentials to branch code. Confirm push, PR and workflow permissions independently. A repository returning `main.protected=true` is required by the broker and is only one part of this verification. GitHub [fine-grained credentials](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) and [ruleset controls](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets) document those settings.
-3. Add `docs_checkout` to the config with the authoritative TEST System Docs checkout path. Add `git_credentials` and `authority` with the absolute paths to the private scoped GitHub token file and the private authority record. Set `git_author` to `{"name":"Overnight identity","email":"verified Git author address"}`. Give the manifest `mode: "overnight"` and `docs_revision` set to the full reviewed System Docs commit. Operator options are persisted at `prepare` and are never writable by Oscar. Inspect applicable AGENTS.md before authorising a repository. The controller checks that the fetched main and the selected branch carry exactly the reviewed AGENTS.md bytes. Pin any applicable directory instructions or root override in the repository's optional `agents_files` map of relative path to SHA-256.
+3. Add `docs_checkout` to the config with the authoritative TEST System Docs checkout path. Add `git_credentials` and `authority` with the absolute paths to the private scoped GitHub token file and the private authority record. Set `git_author` to `{"name":"Overnight identity","email":"verified Git author address"}`. Give the manifest `mode: "overnight"` and `docs_revision` set to the full reviewed System Docs commit. Operator options are persisted at `prepare` and are never writable by Oscar. Inspect applicable AGENTS.md before authorising a repository. The controller checks that the fetched main and the selected branch carry exactly the reviewed AGENTS.md bytes. The portable opt-in is the exact `<!-- uk-aq-overnight-authority: system_docs/overnight_development/contract.md -->` line under a scoped authorisation section. The reviewed v1.1 Ops instructions remain recognised by their exact digest. Pin any applicable directory instructions or root override in the repository's optional `agents_files` map of relative path to SHA-256.
 4. Set each named project’s `branch` to an exclusive `overnight/<name>`, its `agents_sha256` to the reviewed file digest and its `git` to the allowed subset of `branch`, `commit`, `push`, `pr` and `revert`. Local branch and commit permissions are required for overnight mode. Include exact files or narrow relative prefixes in `read` and `write`. Include `AGENTS.md` in `read`. Declare structural checks as pinned `argv` and `timeout` pairs. Shell and Command Line Tools Python checks run offline with a minimal environment and disposable files. The controller creates dedicated clones outside Dropbox. It fetches protected test main, then starts or resumes the named branch. Failed unpublished edits are restored from recorded snapshots. Published candidate reversal records a Git revert with separate permission. The controller can push the authorised branch and open or reuse a draft PR. Successive pushes update its branch. The broker has no direct-main, force-push or merge verb.
 5. Use the required authority record below. Its evidence fields refer to completed inspections and boundary demonstrations for this specific scope. Store it privately after verification. Nothing in the examples activates overnight mode. Perform the local protocol/boundary exercises and a separately authorised, bounded TEST trial before unattended operation.
 
@@ -74,7 +113,7 @@ shasum -a 256 "$(command -v codex)" "$scoped_git_token"
 chmod 600 "$scoped_git_token" "$authority_record"
 ```
 
-The controller reads `$authority_record` as JSON with this shape. Enter a UNIX epoch no earlier than the manifest deadline and within seven days. A new run, rotated credential, or changed Codex binary requires new evidence.
+The controller reads `$authority_record` as JSON with this shape. Enter a UNIX epoch no earlier than the manifest deadline and within seven days. Manual prepare binds the record to one run. For the proposal path the operator reviews the same capability record and authorises each exact proposal. Rotated credentials and changed Codex binaries require renewed capability evidence.
 
 ```json
 {
@@ -88,6 +127,7 @@ The controller reads `$authority_record` as JSON with this shape. Enter a UNIX e
     "main_and_merge_protection": "<verified branch rules and bypass review>",
     "system_docs_read_only": "<verified exclusion from write grants>",
     "branch_workflow_permissions": "<verified trigger, credential and environment boundary>",
+    "included_only_account": "<verified ChatGPT profile has no paid credit or overage path>",
     "adapter_credentials": "<verified adapter-only TEST permissions, if needed>",
     "shared_test_coordination": "<record of domain locking and rollback plan, if needed>",
     "candidate_execution_boundary": "<evidence that candidate code cannot read operational credentials, if needed>"
@@ -104,7 +144,7 @@ Every operation is named in the manifest and is scoped to one `class`, repositor
 The trusted executable receives one JSON line on stdin with operation ID, run and task, class, repo, exact candidate, target, resource, previous observation, operation scope, deadline, and the rollback revision when applicable. It never receives a candidate checkout on the Mac. Return one JSON receipt on stdout with:
 
 - `operation_id`, `target`, `status` (`confirmed`, `rejected` or `needs_rollback`) and bounded `evidence` describing provider or domain verification.
-- `revision` and `previous_revision` as full commit SHAs, or null where inapplicable. An affirmative deploy or rollback needs both observed revisions and must agree with the requested target.
+- `revision` and `previous_revision` as full commit SHAs, or null where inapplicable. Deploy, validate, write, migration, reconcile and backfill evidence must name the exact requested candidate. An inspection can be independent of any candidate. A rollback names the journalled restoration revision and the exact formerly deployed revision. An affirmative deploy or rollback needs both observed revisions. After an exact restoration, the failed deployment remains in history as rolled back and code reversal may proceed if no uncertain mutation remains.
 - Optional `provider_id`, `metrics` and `accepted`. Only a real validation adapter can affirm `accepted`, and only for the exact candidate. Use comparable baseline and candidate workloads and identify whether metrics represent billed or estimated costs.
 
 An approved adapter must use the existing domain lock and compare-and-swap semantics for the actual service, verify its own credential target and enforce workload scope. It owns the confirmation that work is safe and authorised to finish after a stop. An unconfirmed operation blocks another mutation of that shared resource. Use a read-only `inspect` capability or validate independently using the domain's recovery procedure. An operator can record the observed outcome:
@@ -132,7 +172,7 @@ printf '%s\n' '{"id":1,"method":"status"}' '{"id":2,"method":"experiments"}' \
   | python3 "$od/overnight.py" --root "$state" oscar "$run"
 ```
 
-The interface supports `status`, `tasks`, `experiments`, `evidence`, `report`, `submit`, `reprioritise`, `steer`, `pause` and `stop`. A submission takes `params.task` with a new ID, priority and `template` ID, copying that template's repository, objective, completion, baseline and required receipts exactly. The operator can put unqueued objectives into the manifest's optional `templates` list. This prevents expanding the authored objective or any per-run budgets. Actual access from Oscar's Dot requires a local bridge that can launch the fixed command and pipe requests. No remote listener is installed.
+The interface supports `status`, `tasks`, `experiments`, `evidence`, `report`, `submit`, `reprioritise`, `steer`, `pause` and `stop`. A submission takes `params.task` with a new ID, priority and `template` ID, copying that template's repository, objective, completion, baseline and required receipts exactly. The operator can put unqueued objectives into the manifest's optional `templates` list. This prevents expanding the authored objective or any per-run budgets. For a first actual Oscar trial, connect this Mac under Oscar’s profile in ChatGPT desktop, open **Computers**, confirm **Allow access**, and keep the app and Mac online. This connection alone does not establish a restricted controller tool. Use a supported local plugin/bridge that invokes only the two fixed stdio entry points with operator-chosen state, config, catalogue and run arguments. Alternatively, exchange only request JSON and summarised reports through an approved folder and run the operator CLI locally. Confirm the active Mac and bridge binding with a scratch proposal and status read before enabling pause or steering. The controller has no public listener. [Connect computers and apps to your dot](https://learn.chatgpt.com/docs/dots/computers-and-apps)
 
 ## Rollback and evidence
 
@@ -143,4 +183,4 @@ python3 "$od/overnight.py" --root "$state" reconcile-git "$run" "$git_journal_id
   --verified-no-effect --evidence "$provider_evidence_reference"
 ```
 
-Check the journal ID in the run report. If a local commit was interrupted while staged, inspect `git status`, the index and the expected candidate files in the dedicated checkout before continuing. Preserve any unrelated change. Use the draft PR and recorded branch, commit and provider identifiers to investigate or revert an accepted candidate. Avoid resetting a shared branch or deployment from the report alone. Source rollback for this bootstrap is removal of the new directory after reviewing the uncommitted files. The controller made no schema or repository environment-variable changes.
+Check the journal ID in the run report. A failed reversal push stays pending and the affected repository waits on resume while independent repositories may continue. When an operator independently verifies the exact reversed branch head, use the same command with `--confirmed-revision "$reversal_sha"` in place of `--verified-no-effect`. If a local commit was interrupted while staged, inspect `git status`, the index and the expected candidate files in the dedicated checkout before continuing. Preserve any unrelated change. Use the draft PR and recorded branch, commit and provider identifiers to investigate or revert an accepted candidate. Avoid resetting a shared branch or deployment from the report alone. To roll back these corrections, restore the reviewed implementation from the pre-change commit or dated source archive and keep the private journal. The added proposal table is backward-compatible. Preserve operational state before restarting an older controller. The controller made no schema or repository environment-variable changes.

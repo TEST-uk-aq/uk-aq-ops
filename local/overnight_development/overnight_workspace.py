@@ -6,18 +6,18 @@ from tempfile import mkdtemp
 from datetime import datetime
 import shutil
 
-from overnight_isolation import candidate_check
-from overnight_policy import LONDON, PolicyError, SENSITIVE, candidate_digest, clean, content_digest, relative
+from overnight_isolation import candidate_check, profile_check
+from overnight_policy import LONDON, PolicyError, candidate_digest, clean, contains_secret, content_digest, fingerprint, relative
 from overnight_state import write_atomic
 
 
 MAX_FILE = 1_000_000
 MAX_TRANSFER = 48_000
 PROTECTED = {".git", ".github", ".codex", ".agents", "archive", "system_docs",
-             "node_modules", "package-lock.json", "auth.json"}
+             "node_modules", "auth.json"}
+REPO_METADATA = {"package-lock.json", ".gitignore", ".gitattributes"}
 SENSITIVE_FILES = {".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".ssh",
-                   "credentials.json", "secrets.json", ".gitmodules", ".gitattributes",
-                   ".gitconfig", ".gitignore", "known_hosts"}
+                   "credentials.json", "secrets.json", ".gitmodules", ".gitconfig", "known_hosts"}
 
 
 def permitted(path, allow):
@@ -30,7 +30,10 @@ def safe_name(path, *, write=False):
         if (lower in SENSITIVE_FILES or lower.startswith((".env.", ".aws", ".gnupg", ".config")) or
                 lower.endswith((".pem", ".p12", ".key", ".sqlite", ".sqlite3", ".keystore"))):
             raise PolicyError("Protected credential or state path")
-        if (lower in PROTECTED and (write or lower not in {".github"})) or lower.startswith(".git") and lower != ".github":
+        if not write and lower in REPO_METADATA:
+            continue
+        if ((lower in PROTECTED or lower in REPO_METADATA) and (write or lower != ".github")
+                or lower.startswith(".git") and lower != ".github"):
             raise PolicyError("Protected repository path")
         if write and lower in {"agents.md", "agents.override.md", "makefile", "dockerfile", "package.json"}:
             raise PolicyError("Protected instructions or execution entry point")
@@ -87,8 +90,8 @@ class Workspace:
         if len(content.encode()) > MAX_TRANSFER:
             return {"path": name, "sha256": content_digest(body), "lines": len(content.splitlines()),
                     "hint": "Select a smaller line range"}
-        if SENSITIVE.search(content):
-            raise PolicyError("Refusing to share a file section containing credential-like text")
+        if contains_secret(body.decode("utf-8")):
+            raise PolicyError("File contains a probable literal credential and cannot be shared")
         return {"path": name, "sha256": content_digest(body), "text": content}
 
     def edit(self, name, find, replacement, expected):
@@ -97,7 +100,7 @@ class Workspace:
         original = self.file(self.scoped(name, write=True))
         if original is None or content_digest(original) != expected:
             raise PolicyError("Read the current file digest before editing")
-        if SENSITIVE.search(replacement):
+        if contains_secret(replacement):
             raise PolicyError("The proposed edit appears to contain credentials")
         before = original.decode("utf-8")
         if before.count(find) != 1:
@@ -107,7 +110,7 @@ class Workspace:
     def list_files(self):
         found = {}
         for prefix in sorted(set(self.spec["read"] + self.spec["write"])):
-            candidate = self.path / relative(prefix)
+            candidate = self.scoped(prefix, write=not permitted(relative(prefix), self.spec["read"]))
             if candidate.is_dir() and not candidate.is_symlink():
                 for root, dirs, files in os.walk(candidate, followlinks=False):
                     dirs[:] = [name for name in sorted(dirs) if not name.startswith(".") and
@@ -177,12 +180,13 @@ class Workspace:
             raise PolicyError("Proposed edit does not change the file")
         limit = MAX_FILE if internal or narrow_edit else MAX_TRANSFER
         if content is not None and (len(content) > limit or not internal and not narrow_edit
-                                    and SENSITIVE.search(content.decode("utf-8"))):
+                                    and contains_secret(content.decode("utf-8"))):
             raise PolicyError("Proposed content exceeds file limits or appears to contain credentials")
         mode = stat.S_IMODE(target.stat().st_mode) if before is not None else file_mode
-        row = self.store.one("SELECT expected,pending FROM snapshots WHERE run=? AND task=? AND experiment=? AND path=?",
+        row = self.store.one("SELECT expected,pending,mode FROM snapshots WHERE run=? AND task=? AND experiment=? AND path=?",
                              *self.identity, name)
-        if row and (row["pending"] or row["expected"] != old_digest):
+        if row and (row["pending"] or row["expected"] != old_digest or
+                    before is not None and bool(mode & 0o100) != bool((row["mode"] or 0) & 0o100)):
             raise PolicyError("File has an unresolved or external edit")
         if row is None and len(self.rows()) >= 40:
             raise PolicyError("Experiment file limit reached")
@@ -192,7 +196,7 @@ class Workspace:
         self.store.update("INSERT INTO snapshots (run,task,experiment,path,original,mode,expected,pending) "
                           "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(run,task,experiment,path) DO UPDATE SET pending=excluded.pending",
                           *self.identity, name, before, mode, old_digest, new_digest)
-        self.apply(target, content, mode)
+        self.apply(target, content, row["mode"] if row else mode)
         self.store.update("UPDATE snapshots SET expected=?,pending=NULL WHERE run=? AND task=? AND experiment=? AND path=?",
                           new_digest, *self.identity, name)
         return {"path": name, "sha256": new_digest}
@@ -209,9 +213,11 @@ class Workspace:
 
     def reconcile(self):
         for row in self.rows():
-            observed = content_digest(self.file(self.target(row["path"])))
-            if observed not in (row["pending"], row["expected"]):
-                raise PolicyError("Workspace differs from its recorded experiment; operator review required")
+            target = self.target(row["path"])
+            observed = content_digest(self.file(target))
+            if (observed not in (row["pending"], row["expected"]) or observed != "missing" and
+                    bool(target.stat().st_mode & 0o100) != bool((row["mode"] or 0) & 0o100)):
+                raise PolicyError(f"Workspace content or executable mode changed outside the broker: {row['path']}")
             if row["pending"]:
                 self.store.update("UPDATE snapshots SET expected=?,pending=NULL WHERE run=? AND task=? AND experiment=? AND path=?",
                                   observed, *self.identity, row["path"])
@@ -242,43 +248,85 @@ class Workspace:
     def candidate_hash(self):
         return candidate_digest(self.rows())
 
+    def search(self, query):
+        if not isinstance(query, str) or not 1 <= len(query) <= 200 or "\n" in query:
+            raise PolicyError("Search requires a nonempty single-line literal")
+        matches, withheld = [], []
+        for name, data, _ in self.inputs(self.spec["read"]):
+            content = data.decode("utf-8", errors="replace")
+            if contains_secret(content):
+                withheld.append(name)
+                continue
+            for line, value in enumerate(content.splitlines(), 1):
+                if query.casefold() in value.casefold():
+                    matches.append({"path": name, "line": line, "text": value[:300]})
+                    if len(matches) == 80:
+                        return {"matches": matches, "withheld": withheld[:50], "truncated": True}
+        return {"matches": matches, "withheld": withheld[:50], "truncated": False}
+
+    def inputs(self, paths):
+        seen = set()
+        total = 0
+        for prefix in sorted(set(paths)):
+            path = self.path / relative(prefix)
+            # Validate prefixes before walking them, including symlink ancestors.
+            if not path.exists() and not path.is_symlink():
+                continue
+            self.scoped(prefix, write=not permitted(relative(prefix), self.spec["read"]))
+            for entry in self.walk_files(path) if path.is_dir() else (path,):
+                if entry in seen:
+                    continue
+                name = entry.relative_to(self.path).as_posix()
+                # Reserved metadata and dependency trees are intentionally outside the export.
+                try:
+                    safe_name(relative(name), write=not permitted(relative(name), self.spec["read"]))
+                except PolicyError:
+                    continue
+                target = self.scoped(name, write=not permitted(relative(name), self.spec["read"]))
+                data = self.file(target)
+                if data is None:
+                    raise PolicyError(f"Scoped file disappeared while collecting inputs: {name}")
+                seen.add(entry)
+                total += len(data)
+                if len(seen) > 2000 or total > 32_000_000:
+                    raise PolicyError("Scoped input exceeds the bounded file or byte limit")
+                yield name, data, stat.S_IMODE(target.stat().st_mode)
+
+    @staticmethod
+    def input_digest(inputs):
+        return fingerprint(sorted((name, content_digest(data), bool(mode & 0o100)) for name, data, mode in inputs))
+
+    def validation_digest(self):
+        return self.input_digest(self.inputs(self.spec["read"] + self.spec["write"]))
+
     def check(self, name, scratch_root):
         if name not in self.spec.get("checks", {}):
             raise PolicyError("Structural check is outside run authority")
-        # Export only scoped regular files to disposable storage. The real clone and
-        # broker state never appear in the command's filesystem sandbox.
         temp = Path(mkdtemp(prefix="check-", dir=scratch_root))
         workspace = temp / "candidate"
         workspace.mkdir()
         try:
-            files = set()
-            total_bytes = 0
-            for prefix in sorted(set(self.spec["read"] + self.spec["write"])):
-                path = self.path / relative(prefix)
-                if path.is_symlink():
-                    raise PolicyError("Structural check scope includes a symbolic link")
-                entries = (path,) if not path.is_dir() else self.walk_files(path)
-                for entry in entries:
-                    if not entry.is_file() or entry in files:
-                        continue
-                    name_in_repo = entry.relative_to(self.path).as_posix()
-                    try:
-                        self.scoped(name_in_repo, write=not permitted(relative(name_in_repo), self.spec["read"]))
-                    except PolicyError:
-                        continue
-                    size = entry.stat().st_size
-                    if size > MAX_FILE or len(files) >= 2000 or total_bytes + size > 32_000_000:
-                        raise PolicyError("Structural check export exceeds its bounded file limits")
-                    data = entry.read_bytes()
-                    if SENSITIVE.search(data.decode("utf-8", errors="ignore")):
-                        continue
-                    out = workspace / name_in_repo
-                    out.parent.mkdir(parents=True, exist_ok=True)
-                    out.write_bytes(data)
-                    files.add(entry)
-                    total_bytes += size
-            code, output = candidate_check(workspace, temp / "scratch", self.spec["checks"][name], self.tick, [workspace])
-            return {"check": name, "candidate_digest": self.candidate_hash(), "exit_code": code,
+            self.reconcile()
+            candidate = self.candidate_hash()
+            inputs = list(self.inputs(self.spec["read"] + self.spec["write"]))
+            for path, data, mode in inputs:
+                if contains_secret(data.decode("utf-8", errors="ignore")):
+                    raise PolicyError(f"Structural check incomplete: probable literal credential in {path}")
+                out = workspace / path
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(data)
+                out.chmod(0o700 if mode & 0o100 else 0o600)
+            identity = self.input_digest(inputs)
+            check = self.spec["checks"][name]
+            if "profile" in check:
+                tools = self.run["config"]["tool_profiles"][check["profile"]]
+                code, output = profile_check(workspace, temp / "scratch", check, tools, self.tick)
+            else:
+                code, output = candidate_check(workspace, temp / "scratch", check, self.tick, [workspace])
+            self.reconcile()
+            if candidate != self.candidate_hash() or identity != self.validation_digest():
+                raise PolicyError("Candidate changed while the structural check was running")
+            return {"check": name, "candidate_digest": candidate, "input_digest": identity, "exit_code": code,
                     "output": clean(output.decode(errors="replace"), 4000)}
         finally:
             shutil.rmtree(temp)
@@ -286,7 +334,15 @@ class Workspace:
     @staticmethod
     def walk_files(path):
         for root, dirs, files in os.walk(path, followlinks=False):
-            dirs[:] = [directory for directory in sorted(dirs)
-                       if not directory.startswith(".") and directory.casefold() not in PROTECTED and
-                       not (Path(root) / directory).is_symlink()]
+            allowed = []
+            for directory in sorted(dirs):
+                try:
+                    safe_name(relative(directory))
+                except PolicyError:
+                    continue
+                entry = Path(root) / directory
+                if entry.is_symlink():
+                    raise PolicyError(f"Structural/search scope contains a symbolic link directory: {entry.name}")
+                allowed.append(directory)
+            dirs[:] = allowed
             yield from (Path(root) / file for file in sorted(files))

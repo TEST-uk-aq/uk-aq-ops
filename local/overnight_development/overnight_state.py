@@ -13,6 +13,10 @@ from overnight_policy import PolicyError, candidate_digest, canonical, clean, de
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS proposals (
+    id TEXT PRIMARY KEY, created REAL NOT NULL, config TEXT NOT NULL, manifest TEXT NOT NULL,
+    capabilities TEXT NOT NULL, sha256 TEXT NOT NULL, run TEXT
+);
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, created REAL NOT NULL, deadline REAL NOT NULL, config TEXT NOT NULL,
     manifest TEXT NOT NULL, scope_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ready',
@@ -119,7 +123,7 @@ class Store:
             raise PolicyError("Stored operator scope failed integrity validation")
         return run
 
-    def prepare(self, config, manifest):
+    def prepare(self, config, manifest, *, proposal=None):
         created = time.time()
         run_id = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(created))}_overnight_{uuid4().hex[:8]}'
         (self.root / run_id).mkdir(mode=0o700)
@@ -129,6 +133,9 @@ class Store:
                         fingerprint([config, manifest]))
             for task in manifest["tasks"]:
                 self.insert_task(run_id, task)
+            if proposal is not None and self.update("UPDATE proposals SET run=? WHERE id=? AND run IS NULL",
+                                                    run_id, proposal) != 1:
+                raise PolicyError("This proposal is no longer awaiting authorisation")
         return run_id
 
     def insert_task(self, run_id, task):
@@ -215,11 +222,16 @@ class Store:
         for item in experiments:
             item["detail"] = json.loads(item["detail"]) if item["detail"] else None
             recorded = json.loads(item["structural"]) if item["structural"] else {}
-            item["structural"] = {name: {field: check[field] for field in ("exit_code", "candidate_digest")}
+            item["structural"] = {name: {field: check.get(field) for field in ("exit_code", "candidate_digest", "input_digest", "revision")}
                                   for name, check in recorded.items()}
         ops = self.rows("SELECT * FROM operations WHERE run=? ORDER BY started", run_id)
+        latest = {}
         for op in ops:
+            latest[op["task"], op["experiment"], op["name"], op["candidate"]] = op["id"]
             op["evidence"] = json.loads(op["evidence"]) if op["evidence"] else None
+        deployed = self.rows("SELECT resource,target,revision,operation,last_known,recorded FROM deployed "
+                             "WHERE resource IN (SELECT resource FROM operations WHERE run=?)", run_id)
+        deployed_by_resource = {row["resource"]: row for row in deployed}
         task_repos = {task["id"]: task["repo"] for task in tasks}
         for item in experiments:
             required = run["manifest"]["repos"][task_repos[item["task"]]].get("checks", {})
@@ -229,17 +241,34 @@ class Store:
             tested = {check["candidate_digest"] for check in item["structural"].values()}
             consistent = ((item["status"] == "reverted" and len(tested) == 1) or
                           (tested == {candidate_digest(snapshots)} and not any(row["pending"] for row in snapshots)))
+            candidate = item["candidate"]
+            structural = (bool(required) and set(required) <= item["structural"].keys() and consistent
+                          and all(item["structural"][name]["exit_code"] == 0 for name in required)
+                          and len({item["structural"][name]["input_digest"] for name in required}) == 1
+                          and all(item["structural"][name]["input_digest"] for name in required))
+            bound = (bool(candidate) and all(check["revision"] == candidate for check in item["structural"].values()))
+            history = [op for op in actual if candidate and op["candidate"] == candidate
+                       and (op["evidence"] or {}).get("revision") == candidate]
+            deployments = [op for op in history if op["class"] == "deploy"
+                           and op["status"] in {"confirmed", "rolled_back", "needs_rollback"}]
+            acceptances = [op for op in history if op["class"] == "validate" and op["status"] == "confirmed"
+                           and op["evidence"].get("accepted") is True]
+            def currently_deployed(op):
+                current = deployed_by_resource.get(op["resource"], {})
+                return current.get("last_known") == 1 and current.get("revision") == candidate
             item["verified_stages"] = {
                 "implementation": item["status"],
-                "structural_checks_passed": bool(required) and set(required) <= item["structural"].keys() and
-                all(item["structural"][name]["exit_code"] == 0 for name in required) and consistent,
-                "deployment_confirmed": any(op["class"] == "deploy" and op["status"] in {"confirmed", "rolled_back"}
-                                            for op in actual),
-                "operational_acceptance_recorded": any(op["class"] == "validate" and (op["evidence"] or {}).get("accepted")
-                                                       for op in actual),
+                "workspace_checks_passed": bool(structural),
+                "structural_checks_passed": bool(structural and (run["manifest"]["mode"] == "local" or bound)),
+                "deployment_confirmed": bool(deployments),
+                "deployed_now": any(currently_deployed(op) for op in deployments),
+                "operational_acceptance_recorded": bool(acceptances),
+                "current_deployment_acceptance": any(currently_deployed(op) and
+                    latest[op["task"], op["experiment"], op["name"], op["candidate"]] == op["id"] for op in acceptances),
             }
         usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? ORDER BY id DESC LIMIT 1", run_id)
         last_known_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND snapshot IS NOT NULL ORDER BY id DESC LIMIT 1", run_id)
+        first_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND snapshot IS NOT NULL ORDER BY id LIMIT 1", run_id)
         return {"id": run_id, "mode": run["manifest"]["mode"], "status": run["status"], "phase": run["phase"],
                 "created_at": utc(run["created"]), "deadline": run["manifest"]["deadline"],
                 "elapsed_seconds": max(0, round((run["updated"] if run["status"] in {"stopped", "failed", "finished"} and run["updated"]
@@ -249,9 +278,10 @@ class Store:
                 "git": self.rows("SELECT repo,branch,baseline,head,pushed,pr,pr_url FROM git_state WHERE run=?", run_id),
                 "git_journal": self.rows("SELECT id,repo,action,revision,state,started,resolved,evidence FROM git_journal "
                                          "WHERE run=? ORDER BY started", run_id),
-                "deployed": self.rows("SELECT resource,target,revision,operation,last_known,recorded FROM deployed "
-                                      "WHERE resource IN (SELECT resource FROM operations WHERE run=?)", run_id),
+                "deployed": deployed,
                 "usage_mode": run["manifest"]["usage"]["mode"],
+                "usage_policy": run["manifest"]["usage"],
+                "starting_usage": json.loads(first_usage["snapshot"]) if first_usage else None,
                 "usage_observed_at": utc(usage["observed"]) if usage else None,
                 "usage": json.loads(usage["snapshot"]) if usage and usage["snapshot"] else None,
                 "last_known_usage": json.loads(last_known_usage["snapshot"]) if last_known_usage else None,
@@ -358,8 +388,10 @@ def render_report(report):
                   f'  - Baseline — {exp["baseline"] or "Unrecorded"}',
                   f'  - Candidate — {exp["candidate"] or "Uncommitted or unrecorded"}',
                   f'  - Structural validation — {exp["structural"] or "Unverified"}',
-                  f'  - Deployment confirmed — {exp["verified_stages"]["deployment_confirmed"]}',
-                  f'  - Operational acceptance evidence — {exp["verified_stages"]["operational_acceptance_recorded"]}']
+                  f'  - Historical deployment confirmed — {exp["verified_stages"]["deployment_confirmed"]}',
+                  f'  - Current deployed revision — {exp["verified_stages"]["deployed_now"]}',
+                  f'  - Historical operational acceptance — {exp["verified_stages"]["operational_acceptance_recorded"]}',
+                  f'  - Current deployment acceptance — {exp["verified_stages"]["current_deployment_acceptance"]}']
         for field, value in (exp["detail"] or {}).items():
             if value:
                 lines.append(f'  - {field.replace("_", " ").capitalize()} — {value}')
@@ -382,14 +414,21 @@ def render_report(report):
     if not report["operations"]:
         lines.append("- No deployment or real TEST operation was recorded.")
     lines.extend(["", "## Allowance", "", f'- Mode — {report["usage_mode"]}'])
-    for snapshot in [report["usage"] or report["last_known_usage"]]:
-        if snapshot:
-            lines.append(f'- {snapshot["bucket"]} observed {snapshot["observed_at"]}'
-                         f'{" (last known)" if not report["usage"] else ""}')
-            for name in ("five_hour", "weekly"):
-                if name in snapshot:
-                    window = snapshot[name]
-                    lines.append(f'- {name.replace("_", " ")} · {window["remaining"]:.2f}% remaining · resets {window["reset_at"]}')
+    if report["usage_mode"] == "required":
+        for name in ("five_hour", "weekly"):
+            policy = report["usage_policy"][name]
+            lines.append(f'- {name.replace("_", " ")} stop at {sum(policy.values()):g}% remaining'
+                         f' (reserve {policy["reserve"]:g}%, buffer {policy["buffer"]:g}%)')
+        for label, snapshot in (("Starting", report["starting_usage"]),
+                                ("Final recorded" if report["usage"] else "Last known",
+                                 report["usage"] or report["last_known_usage"])):
+            if not snapshot:
+                lines.append(f"- {label} allowance unavailable")
+                continue
+            values = [f'{name.replace("_", " ")} {snapshot[name]["remaining"]:.2f}%'
+                      f' (resets {snapshot[name]["reset_at"]})'
+                      for name in ("five_hour", "weekly") if name in snapshot]
+            lines.append(f'- {label} allowance at {snapshot["observed_at"]} — ' + ", ".join(values))
     lines.extend(["", "## Follow-up", ""])
     for task in report["tasks"]:
         if task["status"] not in {"completed"}:

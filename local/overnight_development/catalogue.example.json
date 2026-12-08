@@ -1,0 +1,31 @@
+{
+  "defaults": {
+    "mode": "local",
+    "deadline_local": "06:00",
+    "usage": {
+      "mode": "required",
+      "bucket": "codex",
+      "poll_seconds": 15,
+      "max_age_seconds": 45,
+      "five_hour": {"reserve": 20, "buffer": 5},
+      "weekly": {"reserve": 30, "buffer": 5}
+    },
+    "turns_per_task": 12,
+    "experiments_per_task": 3,
+    "max_tasks": 2,
+    "exclusions": ["Use only the run-owned scratch workspace."]
+  },
+  "repositories": {
+    "scratch": {
+      "policy": {
+        "read": ["candidate.sh", "example.sh"],
+        "write": ["candidate.sh", "example.sh"],
+        "git": [],
+        "checks": {
+          "syntax": {"argv": ["/bin/bash", "-n", "candidate.sh"], "timeout": 10}
+        }
+      }
+    }
+  },
+  "operations": {}
+}

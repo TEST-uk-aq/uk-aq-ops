@@ -12,7 +12,7 @@ import subprocess
 import threading
 import time
 
-from overnight_policy import PolicyError
+from overnight_policy import PolicyError, file_hash
 
 
 SANDBOX = "/usr/bin/sandbox-exec"
@@ -192,6 +192,42 @@ def candidate_check(workspace, scratch, spec, tick, allowed):
     limits = 'ulimit -f 8192 && ulimit -n 128 && ulimit -t "$1" && shift && exec "$@"'
     return capture([SANDBOX, "-p", policy, "/bin/bash", "-c", limits, "overnight-check",
                     str(spec["timeout"]), *argv], workspace, minimal_env(scratch), spec["timeout"], tick=tick)
+
+
+def profile_check(workspace, scratch, spec, tool_profile, tick):
+    scratch.mkdir(mode=0o700, exist_ok=False)
+    commands, assets = tool_profile["executables"], tool_profile["assets"]
+    for item in [*commands.values(), *assets]:
+        path = Path(item["path"])
+        if str(path.resolve(strict=True)) != item["resolved"] or file_hash(path) != item["sha256"]:
+            raise PolicyError(f"Trusted tool or asset changed: {path.name}")
+    deadline = time.monotonic() + spec["timeout"]
+    output = bytearray()
+    for number, step in enumerate(spec["steps"], 1):
+        tick()
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError("Structural tool profile exhausted its time limit")
+        exe = commands[step[0]]["resolved"]
+        # The controller starts each step itself. Enabling fork would let a
+        # candidate detach from the process group used for reliable termination.
+        approved = sorted({item[key] for item in assets for key in ("path", "resolved")})
+        parents = {parent for path in approved for parent in Path(path).parents}
+        sandbox = profile(execute=[exe, "/bin/bash"], read=[workspace], write=[scratch], metadata=parents)
+        if approved:
+            sandbox += "\n(allow file-read* " + " ".join(f"(literal {arc(path)})" for path in approved) + ")"
+        dylibs = [path for path in approved if path.endswith((".dylib", ".so", ".bundle"))]
+        if dylibs:
+            sandbox += "\n(allow file-map-executable " + " ".join(f"(literal {arc(path)})" for path in dylibs) + ")"
+        limits = 'ulimit -f 8192 && ulimit -n 128 && ulimit -t "$1" && shift && exec "$@"'
+        argv = [SANDBOX, "-p", sandbox, "/bin/bash", "-c", limits, "overnight-check",
+                str(max(1, int(seconds))), exe, *step[1:]]
+        code, data = capture(argv, workspace, minimal_env(scratch), seconds, tick=tick)
+        if len(output) < 32_768:
+            output.extend((f"[step {number} ({step[0]}) exit {code}]\n".encode() + data)[:32_768 - len(output)])
+        if code:
+            return code, bytes(output)
+    return 0, bytes(output)
 
 
 def verify_isolation(root, tick=lambda: None):

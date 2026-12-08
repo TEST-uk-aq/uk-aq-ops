@@ -1,0 +1,384 @@
+"""Immutable operator scope, deadline and allowance policy."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import time
+from zoneinfo import ZoneInfo
+
+LONDON = ZoneInfo("Europe/London")
+WINDOWS = {"five_hour": 300, "weekly": 10080}
+GIT_ACTIONS = {"branch", "commit", "push", "pr", "revert"}
+REMOTE_CLASSES = {"deploy", "validate", "write", "migration", "reconcile", "backfill", "rollback", "inspect"}
+SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
+REVISION = re.compile(r"[0-9a-f]{40}\Z")
+SENSITIVE = re.compile(
+    r"(?i)(bearer\s+[\w./+=-]+|\b(?:github_pat_|gh[pousr]_|sk-(?:proj-)?)[\w-]+|"
+    r"eyJ[\w-]+\.[\w-]+\.[\w-]+|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)|"
+    r"(?:token|secret|password|api[_-]?key)['\"]?\s*[:=]\s*['\"]?[^\s,'\";]+)"
+)
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+
+class PolicyError(ValueError):
+    """A rejected configuration or scoped request."""
+
+
+def clean(value, limit=2000):
+    return CONTROL.sub("", SENSITIVE.sub("[redacted]", str(value)))[:limit]
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def fingerprint(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def content_digest(data):
+    return hashlib.sha256(data).hexdigest() if data is not None else "missing"
+
+
+def candidate_digest(snapshots):
+    combined = hashlib.sha256()
+    for row in sorted(snapshots, key=lambda item: item["path"]):
+        if row["expected"] != content_digest(row["original"]):
+            combined.update(f'{row["path"]}\0{row["expected"]}\n'.encode())
+    return combined.hexdigest()
+
+
+def file_hash(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def utc(epoch=None):
+    return datetime.fromtimestamp(time.time() if epoch is None else epoch, timezone.utc).isoformat(timespec="seconds")
+
+
+def deadline(value):
+    requested = datetime.fromisoformat(value)
+    wall = requested.replace(tzinfo=None)
+    valid = {option.timestamp(): option for fold in (0, 1)
+             if (option := wall.replace(tzinfo=LONDON, fold=fold))
+             and datetime.fromtimestamp(option.timestamp(), LONDON).replace(tzinfo=None) == wall}
+    matches = [stamp for stamp, option in valid.items()
+               if requested.tzinfo is None or option.utcoffset() == requested.utcoffset()]
+    if len(matches) != 1:
+        raise PolicyError("Use an unambiguous Europe/London deadline, with an explicit offset during the autumn overlap")
+    return matches[0]
+
+
+def keys(value, required, optional=()):
+    if not isinstance(value, dict) or not set(required) <= value.keys() or value.keys() - set(required) - set(optional):
+        raise PolicyError("Expected fields " + ", ".join(required) + " (optional " + ", ".join(optional) + ")")
+
+
+def text(value, field, limit=4000):
+    if not isinstance(value, str) or not value.strip() or len(value) > limit or "\x00" in value:
+        raise PolicyError(f"Invalid {field}")
+    return value
+
+
+def slug(value):
+    if not isinstance(value, str) or not SLUG.fullmatch(value) or value.endswith((".", ".lock")) or ".." in value:
+        raise PolicyError("Invalid identifier")
+    return value
+
+
+def integer(value, low, high, field):
+    if type(value) is not int or not low <= value <= high:
+        raise PolicyError(f"{field} must be an integer from {low} to {high}")
+    return value
+
+
+def relative(value):
+    raw = text(value, "path", 500)
+    path = PurePosixPath(raw)
+    if path.is_absolute() or not path.parts or str(path) != raw or any(part in {".", ".."} for part in path.parts):
+        raise PolicyError("Use a canonical repository-relative path")
+    return path
+
+
+def private_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise PolicyError(f"Expected a private, user-owned regular file named {path.name}")
+    return path
+
+
+def outside_sync(path):
+    resolved = path.expanduser().resolve()
+    parts = {part.casefold() for part in resolved.parts}
+    if "users" == resolved.name.casefold() or resolved in {Path("/"), Path.home().resolve()}:
+        raise PolicyError("Choose a dedicated local directory")
+    if any(part.startswith("dropbox") for part in parts) or parts & {"cloudstorage", "mobile documents"}:
+        raise PolicyError("Choose a dedicated directory outside synced storage")
+    return resolved
+
+
+def private_dir(path):
+    path = outside_sync(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PolicyError(f"Directory {path.name} must be owned by this user and mode 0700")
+    return path
+
+
+def is_within(path, directory):
+    return path == directory or directory in path.parents
+
+
+def load_json(path, max_bytes=1_000_000):
+    with Path(path).open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise PolicyError("JSON file exceeds its size limit")
+    return json.loads(data)
+
+
+def bounded_json(value, max_bytes=32_768):
+    encoded = canonical(value)
+    if len(encoded) > max_bytes:
+        raise PolicyError("JSON payload exceeds its size limit")
+    return value
+
+
+def validate_config(config, root):
+    keys(config, ("version", "codex_binary", "codex_home", "repositories_root", "test_owner", "docs_repo"),
+         ("git_credentials", "git_author", "authority", "docs_checkout"))
+    if type(config["version"]) is not int or config["version"] != 1:
+        raise PolicyError("Unsupported controller configuration version")
+    for field in ("codex_home", "repositories_root"):
+        config[field] = str(outside_sync(Path(text(config[field], field))))
+    runtime = Path(config["codex_home"])
+    repos = Path(config["repositories_root"])
+    if (runtime == repos or is_within(runtime, repos) or is_within(repos, runtime)
+            or is_within(root, repos) or is_within(repos, root) or is_within(root, runtime)
+            or runtime == root or runtime == (Path.home() / ".codex").resolve()):
+        raise PolicyError("Use separate dedicated runtime, Codex and repository directories")
+    binary = Path(text(config["codex_binary"], "codex_binary")).expanduser().resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK) or is_within(binary, runtime) or is_within(binary, repos):
+        raise PolicyError("Use a trusted installed Codex binary outside the managed trees")
+    config["codex_binary"] = str(binary)
+    slug(config["test_owner"])
+    if not config["test_owner"].casefold().startswith("test-"):
+        raise PolicyError("Configure the separately named TEST GitHub owner")
+    slug(config["docs_repo"])
+    for field in ("git_credentials", "authority"):
+        if config.get(field):
+            path = outside_sync(Path(text(config[field], field)))
+            if is_within(path, repos) or is_within(path, runtime):
+                raise PolicyError(f"{field} must be outside the candidate and Codex directories")
+            config[field] = str(path)
+    if config.get("docs_checkout"):
+        config["docs_checkout"] = str(Path(config["docs_checkout"]).expanduser().resolve(strict=True))
+    if config.get("git_author"):
+        keys(config["git_author"], ("name", "email"))
+        for field, value in config["git_author"].items():
+            text(value, field, 180)
+            if any(char in value for char in "\r\n<>"):
+                raise PolicyError("Invalid Git author")
+    return config
+
+
+def validate_manifest(manifest, config, root):
+    keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
+                    "max_tasks", "repos", "operations", "tasks", "exclusions"), ("docs_revision", "templates"))
+    if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
+        raise PolicyError("Unsupported run manifest version or mode")
+    if manifest["mode"] == "overnight" and (not config.get("docs_checkout") or not REVISION.fullmatch(manifest.get("docs_revision", ""))):
+        raise PolicyError("Pin an authoritative TEST System Docs revision and configure its checkout")
+    if deadline(manifest["deadline"]) <= time.time():
+        raise PolicyError("Deadline has already passed")
+    integer(manifest["turns_per_task"], 1, 100, "turns_per_task")
+    integer(manifest["experiments_per_task"], 1, 20, "experiments_per_task")
+    integer(manifest["max_tasks"], 1, 100, "max_tasks")
+    usage = manifest["usage"]
+    if isinstance(usage, dict) and usage.get("mode") == "disabled":
+        keys(usage, ("mode", "operator_reason"))
+        text(usage["operator_reason"], "usage disable reason", 500)
+    else:
+        keys(usage, ("mode", "bucket", "poll_seconds", "max_age_seconds", *WINDOWS))
+        if usage["mode"] != "required":
+            raise PolicyError("Explicitly select required or disabled usage monitoring")
+        slug(usage["bucket"])
+        integer(usage["poll_seconds"], 5, 300, "usage poll_seconds")
+        integer(usage["max_age_seconds"], usage["poll_seconds"] + 5, 900, "usage max_age_seconds")
+        for window in WINDOWS:
+            rule = usage[window]
+            keys(rule, ("reserve", "buffer"))
+            if any(type(v) not in {float, int} or not math.isfinite(v) or not 0 <= v <= 100 for v in rule.values()) or sum(rule.values()) > 100:
+                raise PolicyError("Each reserve and buffer must be a percentage and sum to at most 100")
+    repos = manifest["repos"]
+    if not isinstance(repos, dict) or not 1 <= len(repos) <= 15:
+        raise PolicyError("Authorise between one and 15 repositories or local workspaces")
+    seen = set()
+    for name, spec in repos.items():
+        slug(name)
+        if name.casefold() in seen:
+            raise PolicyError("Repository names must be unique on case-insensitive filesystems")
+        seen.add(name.casefold())
+        keys(spec, ("read", "write", "git"), ("branch", "checks", "agents_sha256", "agents_files"))
+        for field in ("read", "write", "git"):
+            if not isinstance(spec[field], list):
+                raise PolicyError(f"{field} must be a list")
+        for item in spec["read"] + spec["write"]:
+            relative(item)
+        if any(action not in GIT_ACTIONS for action in spec["git"]):
+            raise PolicyError("Unsupported Git permission")
+        if manifest["mode"] == "local" and (spec["git"] or "branch" in spec):
+            raise PolicyError("Local mode uses a new run-owned workspace with no Git operations")
+        if manifest["mode"] == "overnight":
+            branch = spec.get("branch", "")
+            if name.casefold() == config["docs_repo"].casefold():
+                raise PolicyError("System Docs cannot be used as a writable overnight project")
+            if not branch.startswith("overnight/"):
+                raise PolicyError("Overnight branches require the overnight/ namespace")
+            slug(branch.removeprefix("overnight/"))
+            if not {"branch", "commit"} <= set(spec["git"]):
+                raise PolicyError("Overnight repositories require explicit local branch and commit authority")
+            if not re.fullmatch(r"[0-9a-f]{64}", spec.get("agents_sha256", "")):
+                raise PolicyError("Pin the reviewed AGENTS.md with agents_sha256")
+            agents_files = spec.get("agents_files", {})
+            if not isinstance(agents_files, dict) or len(agents_files) > 60:
+                raise PolicyError("Invalid pinned directory agent instruction files")
+            for name, digest in agents_files.items():
+                path = relative(name)
+                if (str(path) == "AGENTS.md" or path.name not in {"AGENTS.md", "AGENTS.override.md"}
+                        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                    raise PolicyError("Pin exact relative AGENTS.md or AGENTS.override.md paths and SHA-256 digests")
+            if "pr" in spec["git"] and "push" not in spec["git"]:
+                raise PolicyError("Pull request permission requires explicit push authority")
+        if "checks" in spec:
+            if not isinstance(spec["checks"], dict) or len(spec["checks"]) > 20:
+                raise PolicyError("Invalid structural checks")
+            for check, rule in spec["checks"].items():
+                slug(check)
+                keys(rule, ("argv", "timeout"))
+                argv = rule["argv"]
+                if not isinstance(argv, list) or not argv or argv[0] not in {"/usr/bin/python3", "/bin/sh", "/bin/bash", "/usr/bin/true", "/usr/bin/false"}:
+                    raise PolicyError("Select a supported absolute structural-check executable")
+                for argument in argv:
+                    text(argument, "structural check argument", 500)
+                integer(rule["timeout"], 1, 180, "structural check timeout")
+    ops = manifest["operations"]
+    if not isinstance(ops, dict) or len(ops) > 20 or (manifest["mode"] == "local" and ops):
+        raise PolicyError("Remote operations require overnight mode")
+    for op, spec in ops.items():
+        slug(op)
+        keys(spec, ("class", "repo", "target", "resource", "adapter", "sha256", "timeout", "max_calls",
+                    "scope", "rollback"))
+        if spec["class"] not in REMOTE_CLASSES or spec["repo"] not in repos:
+            raise PolicyError("Unsupported remote operation class or repository")
+        slug(spec["resource"])
+        text(spec["target"], "target", 200)
+        text(spec["rollback"], "rollback requirements")
+        bounded_json(spec["scope"], 8000)
+        integer(spec["timeout"], 1, 3600, "operation timeout")
+        integer(spec["max_calls"], 1, 20, "operation call limit")
+        path = outside_sync(Path(text(spec["adapter"], "adapter"))).resolve(strict=True)
+        if any(is_within(path, Path(config[field])) for field in ("repositories_root", "codex_home")):
+            raise PolicyError("Operation adapters must be installed outside managed trees")
+        if not path.is_file() or not os.access(path, os.X_OK) or file_hash(path) != spec["sha256"]:
+            raise PolicyError("Operation adapter does not match its pinned executable hash")
+        spec["adapter"] = str(path)
+    if not isinstance(manifest["exclusions"], list):
+        raise PolicyError("exclusions must be a list")
+    for exclusion in manifest["exclusions"]:
+        text(exclusion, "exclusion", 500)
+    if not isinstance(manifest["tasks"], list) or len(manifest["tasks"]) > manifest["max_tasks"]:
+        raise PolicyError("Invalid initial task list")
+    templates = manifest.get("templates", [])
+    if not isinstance(templates, list) or len(templates) > 100:
+        raise PolicyError("Invalid authorised objective templates")
+    objectives = manifest["tasks"] + templates
+    for task in objectives:
+        validate_task(task, manifest)
+    if len({task["id"].casefold() for task in objectives}) != len(objectives):
+        raise PolicyError("Duplicate task or template id")
+    return manifest
+
+
+def validate_task(task, manifest, *, submitted=False):
+    keys(task, ("id", "repo", "objective", "completion", "priority"), ("template", "baseline", "required_operations"))
+    slug(task["id"])
+    if task["repo"] not in manifest["repos"]:
+        raise PolicyError("Task is outside authorised repositories")
+    integer(task["priority"], -100, 100, "priority")
+    for field in ("objective", "completion"):
+        text(task[field], field)
+    if task.get("baseline"):
+        text(task["baseline"], "baseline")
+    required = task.get("required_operations", {})
+    if not isinstance(required, dict):
+        raise PolicyError("required_operations must map authorised names to receipt states")
+    for name, state in required.items():
+        operation = manifest["operations"].get(name)
+        if (not operation or operation["repo"] != task["repo"] or state not in {"confirmed", "accepted"}
+                or state == "accepted" and operation["class"] != "validate"):
+            raise PolicyError("Task requires a receipt outside its authorised operation scope")
+    if submitted:
+        template = next((item for item in manifest["tasks"] + manifest.get("templates", [])
+                         if item["id"] == task.get("template")), None)
+        if (not template or template["repo"] != task["repo"] or task["objective"] != template["objective"]
+                or task["completion"] != template["completion"] or task.get("baseline") != template.get("baseline")
+                or required != template.get("required_operations", {})):
+            raise PolicyError("Submission must match an operator-authorised objective template")
+    return task
+
+
+def rate_observation(payload, bucket, observed):
+    if not isinstance(payload, dict):
+        return None
+    buckets = payload.get("rateLimitsByLimitId") or {}
+    if not isinstance(buckets, dict):
+        return None
+    snapshot = buckets.get(bucket) if buckets else payload.get("rateLimits")
+    if not isinstance(snapshot, dict) or snapshot.get("limitId") not in {bucket, None}:
+        return None
+    if not buckets and snapshot.get("limitId") != bucket:
+        return None
+    result = {"bucket": bucket, "observed_at": utc(observed), "observed_epoch": observed,
+              "ordinary_usage_allowed": payload.get("ordinaryUsageAllowed"),
+              "limit_reached": bool(snapshot.get("rateLimitReachedType") or snapshot.get("spendControlReached"))}
+    names = {duration: name for name, duration in WINDOWS.items()}
+    for slot in ("primary", "secondary"):
+        item = snapshot.get(slot)
+        if not isinstance(item, dict):
+            continue
+        name = names.get(item.get("windowDurationMins"))
+        if not name:
+            continue
+        used = item.get("usedPercent")
+        reset = item.get("resetsAt")
+        if (name in result or type(used) not in {float, int} or not 0 <= used <= 100
+                or type(reset) not in {float, int} or not math.isfinite(reset)
+                or not observed < reset <= observed + 8 * 86400):
+            return None
+        result[name] = {"remaining": 100 - used, "reset_at": utc(reset), "reset_epoch": reset}
+    return result
+
+
+def usage_stop(observation, policy, now):
+    if not observation or now - observation["observed_epoch"] > policy["max_age_seconds"]:
+        return None
+    if observation["ordinary_usage_allowed"] is False or observation["limit_reached"]:
+        return "Codex reported that included allowance or spend control was reached"
+    for name in WINDOWS:
+        window = observation.get(name)
+        if window and now < window["reset_epoch"] and window["remaining"] <= sum(policy[name].values()):
+            return f'{name} allowance reached its stop trigger ({window["remaining"]:.2f}% remaining)'
+    return None
+
+
+def usage_available(observation, policy, now):
+    return (observation is not None and now - observation["observed_epoch"] <= policy["max_age_seconds"]
+            and all(name in observation and now < observation[name]["reset_epoch"] for name in WINDOWS))

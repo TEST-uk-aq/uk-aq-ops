@@ -27,20 +27,46 @@ REQUIRED = {
 FLAGS = (
     "--strict-config", "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
     "--disable", "multi_agent", "--disable", "goals", "--disable", "shell_tool", "--disable", "shell_snapshot",
-    "--disable", "external_agent_memory_import", "--disable", "skill_search",
+    "--disable", "external_agent_memory_import", "--disable", "code_mode_host",
+    "--disable", "code_mode", "--disable", "code_mode_only", "--disable", "skill_search",
     "--disable", "skill_mcp_dependency_install",
     "-c", 'web_search="disabled"', "-c", 'cli_auth_credentials_store="file"',
     "-c", "mcp_servers={}", "-c", "analytics.enabled=false",
     "-c", 'shell_environment_policy.inherit="none"',
 )
 ACTION_FIELDS = ("path", "content", "expected", "name", "summary", "measurements", "uncertainties",
-                 "contract_handover", "next_action", "start_line", "end_line", "find")
-ACTIONS = ("list", "read", "write", "edit", "check", "operation", "retain", "revert", "continue", "block")
-OUTPUT_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["action", *ACTION_FIELDS],
-    "properties": {"action": {"type": "string", "enum": list(ACTIONS)},
-                   **{name: {"type": ["string", "null"]} for name in ACTION_FIELDS}},
+                 "contract_handover", "next_action", "start_line", "end_line", "find", "query")
+LOCAL_ACTIONS = {
+    "list": (),
+    "search": ("query",),
+    "read": ("path",),
+    "write": ("path", "expected", "content"),
+    "edit": ("path", "expected", "find", "content"),
+    "delete": ("path", "expected"),
+    "check": ("name",),
 }
+ACTIONS = (*LOCAL_ACTIONS, "batch", "operation", "retain", "revert", "continue", "block")
+TOOL_SPEC = {
+    "type": "function", "name": "workspace",
+    "description": "Use the controller's scoped workspace broker. Call repeatedly to investigate and change the candidate."
+                   " Search uses a literal query. Read a file or docs:path, with optional start_line and end_line."
+                   " Pass the current SHA-256 (or missing) as expected for write, edit and delete."
+                   " Edit replaces one exact occurrence. Check runs the named operator-authorised structural check.",
+    "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"],
+                    "properties": {"action": {"type": "string", "enum": list(LOCAL_ACTIONS)},
+                                   **{key: {"type": "string"} for key in
+                                      ("path", "query", "expected", "content", "find", "start_line", "end_line", "name")}}},
+}
+def action_schema(actions):
+    return {"type": "object", "additionalProperties": False, "required": ["action", *ACTION_FIELDS],
+            "properties": {"action": {"type": "string", "enum": list(actions)},
+                           **{name: {"type": ["string", "null"]} for name in ACTION_FIELDS}}}
+
+
+OUTPUT_SCHEMA = action_schema(ACTIONS)
+OUTPUT_SCHEMA["required"].append("batch")
+OUTPUT_SCHEMA["properties"]["batch"] = {"type": ["array", "null"], "items": action_schema(LOCAL_ACTIONS),
+                                       "maxItems": 12}
 
 
 class ProtocolError(RuntimeError):
@@ -210,8 +236,12 @@ class Codex:
         if not isinstance(entry, dict):
             raise ProtocolError("Codex app-server closed its message stream")
         if "id" in entry:
-            if "method" in entry:
-                # All unsolicited calls are rejected, including approvals, auth refresh
+            if entry.get("method") == "item/tool/call":
+                if len(self.events) >= 2048:
+                    raise ProtocolError("Codex tool backlog exceeded its limit")
+                self.events.append(entry)
+            elif "method" in entry:
+                # All other unsolicited calls are rejected, including approvals, auth refresh
                 # delegation, generated commands, file writes and input requests.
                 self.send({"id": entry["id"], "error": {"code": -32601, "message": "Operator capability unavailable"}})
             else:
@@ -226,17 +256,24 @@ class Codex:
         # No candidate paths appear in the app-server configuration or working directory.
         args = {"cwd": str(self.cwd), "approvalPolicy": "never", "sandbox": "read-only",
                 "config": {"features": {"apps": False, "plugins": False, "shell_tool": False, "hooks": False,
-                                        "multi_agent": False}, "web_search": "disabled"}}
+                                        "multi_agent": False, "code_mode": False, "code_mode_only": False,
+                                        "code_mode_host": False}, "web_search": "disabled"}}
         if existing:
             args.update({"threadId": existing, "excludeTurns": True})
         else:
             args.update({"environments": [], "ephemeral": False})
+            if "dynamicTools" in self.capabilities.get("thread/start", ()):
+                args["dynamicTools"] = [TOOL_SPEC]
         reply = self.call("thread/resume" if existing else "thread/start", args)
         if (reply.get("approvalPolicy") != "never" or reply.get("modelProvider") != "openai"
                 or reply.get("sandbox") != {"type": "readOnly", "networkAccess": False}
                 or reply.get("cwd") != str(self.cwd)):
             raise PolicyError("Codex returned a runtime profile outside controller policy")
         return reply["thread"]["id"]
+
+    def tool_result(self, request_id, result, *, success=True):
+        self.send({"id": request_id, "result": {"success": success,
+                   "contentItems": [{"type": "inputText", "text": json.dumps(result, ensure_ascii=True)}]}})
 
     def turn_args(self, thread, content):
         return {"threadId": thread, "cwd": str(self.cwd), "input": wire_text(content),

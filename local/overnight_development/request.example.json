@@ -1,0 +1,14 @@
+{
+  "repositories": {"scratch": {}},
+  "operations": [],
+  "reserves": {"five_hour": 25, "weekly": 35},
+  "tasks": [
+    {
+      "id": "scratch-check",
+      "repo": "scratch",
+      "objective": "Create candidate.sh and example.sh as small Bash examples. Run the named syntax check and retain the results if it succeeds.",
+      "completion": "Both authorised scratch files are present and the named syntax check succeeds.",
+      "priority": 10
+    }
+  ]
+}

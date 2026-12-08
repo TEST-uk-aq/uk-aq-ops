@@ -171,6 +171,10 @@ def run(payload):
                 raise ValueError("Workflow evidence is for a different operation")
             if state["conclusion"] != "success" and receipt.get("status") == "confirmed":
                 raise ValueError("Workflow conclusion contradicts its receipt")
+            if receipt.get("status") in {"confirmed", "needs_rollback"} and payload["class"] != "inspect":
+                expected = payload["rollback_to"] if payload["class"] == "rollback" else payload["candidate_revision"]
+                if not expected or receipt.get("revision") != expected:
+                    raise ValueError("Workflow receipt refers to a different candidate or rollback revision")
             receipt["provider_id"] = f"https://github.com/{owner}/{workflow_repo}/actions/runs/{run_id}"
             return receipt
         time.sleep(5)

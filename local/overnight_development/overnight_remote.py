@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+from tempfile import TemporaryDirectory
 from pathlib import Path
 import re
 import time
@@ -9,8 +10,13 @@ from urllib import parse, request, error
 from uuid import uuid4
 
 from overnight_isolation import capture, minimal_env
-from overnight_policy import (PolicyError, REVISION, canonical, clean, file_hash, keys,
+from overnight_policy import (PolicyError, REVISION, canonical, clean, redact, file_hash, keys,
                               load_json, private_file, relative)
+
+
+AUTHORITY_MARKER = "<!-- uk-aq-overnight-authority: system_docs/overnight_development/contract.md -->"
+# Exact previously approved Ops instructions at the v1.1 baseline.
+OPS_LEGACY_RULE = "df47c7a60ad0b2d2c485fb51990d2916f169a32b9612174f570e3f55a280b479"
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -26,7 +32,7 @@ def require_authority(run):
     except KeyError:
         raise PolicyError("Overnight mode requires operator authority evidence and a scoped TEST credential file") from None
     checks = {"codex_boundary", "test_repository_access", "main_and_merge_protection",
-              "system_docs_read_only", "branch_workflow_permissions"}
+              "system_docs_read_only", "branch_workflow_permissions", "included_only_account"}
     if run["manifest"]["operations"]:
         checks.update({"adapter_credentials", "shared_test_coordination", "candidate_execution_boundary"})
     if (attestation.get("scope_sha256") != run["scope_hash"] or
@@ -58,8 +64,10 @@ class Git:
     def url(self, repo):
         return f"https://github.com/{self.owner}/{repo}.git"
 
-    def git(self, directory, *args, remote=False, success=(0,), timeout=45, safe_finish=False, limit=65536):
+    def git(self, directory, *args, remote=False, success=(0,), timeout=45, safe_finish=False, limit=65536, index=None):
         env = minimal_env(self.home)
+        if index is not None:
+            env["GIT_INDEX_FILE"] = str(index)
         command_config = {"core.hooksPath": "/dev/null", "core.fsmonitor": "false", "credential.helper": "",
                           "core.sshCommand": "/usr/bin/false", "http.followRedirects": "false",
                           "protocol.allow": "never", "protocol.https.allow": "always",
@@ -118,7 +126,7 @@ class Git:
         if remote != self.url(self.config["docs_repo"]):
             raise PolicyError("Authoritative System Docs checkout has an unexpected origin")
         revision = self.run["manifest"]["docs_revision"]
-        return {"path": name, "revision": revision, "text": self.git(directory, "show", f"{revision}:{path}")}
+        return {"path": name, "revision": revision, "text": redact(self.git(directory, "show", f"{revision}:{path}"))}
 
     def prepare(self, repo):
         spec = self.run["manifest"]["repos"][repo]
@@ -210,9 +218,11 @@ class Git:
             if code or len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != pins[name]:
                 raise PolicyError(f"Applicable instructions differ from the operator-reviewed {name}")
             if name == "AGENTS.md":
-                instructions = raw.decode("utf-8").lower()
-        if "overnight" not in instructions or "main" not in instructions:
-            raise PolicyError("The repository does not document a compatible overnight Git mode")
+                instructions = raw.decode("utf-8")
+        opted_in = AUTHORITY_MARKER in instructions.splitlines()
+        legacy = repo == "uk-aq-ops" and pins["AGENTS.md"] == OPS_LEGACY_RULE
+        if not (opted_in or legacy):
+            raise PolicyError("Repository instructions lack the explicit Overnight Development contract opt-in")
 
     def state(self, repo):
         return self.store.one("SELECT * FROM git_state WHERE run=? AND repo=?", self.run_id, repo)
@@ -234,36 +244,144 @@ class Git:
         except error.HTTPError as exc:
             raise PolicyError(f"GitHub capability request returned HTTP {exc.code}") from None
 
+    def tree_changes(self, workspace, before, after):
+        output = self.git(workspace.path, "diff-tree", "--no-commit-id", "--no-renames",
+                          "-r", "-z", "--name-only", before, after)
+        return set(filter(None, output.split("\0")))
+
+    def verify_tree(self, workspace, baseline, tree, changes):
+        actual = self.tree_changes(workspace, baseline, tree)
+        if actual != set(changes):
+            raise PolicyError(f"Candidate tree differs: missing {sorted(set(changes) - actual)}, "
+                              f"unexpected {sorted(actual - set(changes))}")
+        for name in changes:
+            path = workspace.target(name)
+            entry = self.git(workspace.path, "--literal-pathspecs", "ls-tree", "-z", tree, "--", name)
+            if not path.exists():
+                if entry:
+                    raise PolicyError(f"Candidate tree retained the deleted file {name}")
+                continue
+            blob = self.git(workspace.path, "hash-object", "--no-filters", "--", name)
+            mode = "100755" if path.stat().st_mode & 0o100 else "100644"
+            if entry != f"{mode} blob {blob}\t{name}\0":
+                raise PolicyError(f"Candidate tree content or executable mode mismatch: {name}")
+
+    def verify_input_tree(self, workspace, tree, *, changing=()):
+        paths = sorted(set(workspace.spec["read"] + workspace.spec["write"]))
+        if not paths:
+            return
+        output = self.git(workspace.path, "--literal-pathspecs", "ls-tree", "-r", "-z", tree, "--", *paths,
+                          limit=1_000_000)
+        entries = dict((path, metadata) for item in output.split("\0") if item
+                       for metadata, path in [item.split("\t", 1)])
+        for name, data, mode in workspace.inputs(paths):
+            if name in changing:
+                continue
+            if name not in entries:
+                raise PolicyError(f"Structural input is absent from the candidate Git tree: {name}")
+            header = f"blob {len(data)}\0".encode()
+            blob = hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
+            expected = "100755" if mode & 0o100 else "100644"
+            if entries[name] != f"{expected} blob {blob}":
+                raise PolicyError(f"Structural input bytes or executable mode differ from the Git tree: {name}")
+
+    def record_candidate(self, workspace, revision, journal=None):
+        experiment = self.store.one("SELECT structural FROM experiments WHERE run=? AND task=? AND number=?",
+                                    *workspace.identity)
+        checks = json.loads(experiment["structural"] or "{}")
+        digest, inputs = workspace.candidate_hash(), workspace.validation_digest()
+        for check in checks.values():
+            if check["candidate_digest"] == digest and check.get("input_digest") == inputs:
+                check["revision"] = revision
+            else:
+                check.pop("revision", None)
+        with self.store.tx():
+            self.store.update("UPDATE git_state SET head=? WHERE run=? AND repo=?", revision, self.run_id,
+                              workspace.task["repo"])
+            self.store.update("UPDATE experiments SET candidate=?,structural=? WHERE run=? AND task=? AND number=?",
+                              revision, canonical(checks), *workspace.identity)
+            if journal:
+                self.confirm(journal, "Exact parent, tree, index and commit verified")
+
+    def pending_candidate(self, workspace):
+        return self.store.one("SELECT * FROM git_journal WHERE run=? AND repo=? AND task=? AND action='commit_local' "
+                              "AND state='pending'", self.run_id, workspace.task["repo"], workspace.task["id"])
+
+    def recover_candidate(self, workspace, journal):
+        evidence = json.loads(journal["evidence"])
+        revision, parent, tree = journal["revision"], evidence["parent"], evidence["tree"]
+        if evidence["experiment"] != workspace.identity[2] or workspace.validation_digest() != evidence["inputs"]:
+            raise PolicyError("Pending local candidate no longer matches the verified workspace")
+        self.verify_tree(workspace, parent, tree, workspace.changes())
+        self.verify_input_tree(workspace, tree)
+        provenance = self.git(workspace.path, "show", "-s", "--format=%P%n%T", revision)
+        if provenance.splitlines() != [parent, tree]:
+            raise PolicyError("Candidate commit differs from its journalled parent or tree")
+        head = self.git(workspace.path, "rev-parse", "HEAD")
+        index_tree = self.git(workspace.path, "write-tree")
+        old_tree = self.git(workspace.path, "rev-parse", parent + "^{tree}")
+        if head not in {parent, revision} or index_tree not in {old_tree, tree}:
+            raise PolicyError("An unrelated HEAD or staged index blocks local commit recovery")
+        if head == parent:
+            self.tick()
+            self.git(workspace.path, "update-ref", "HEAD", revision, parent, safe_finish=True)
+        if index_tree != tree:
+            self.git(workspace.path, "read-tree", revision, safe_finish=True)
+        self.record_candidate(workspace, revision, journal["id"])
+        return revision
+
+    def verify_candidate(self, workspace, experiment):
+        revision = experiment["candidate"]
+        actual = self.git(workspace.path, "rev-parse", "HEAD")
+        if actual != revision or actual != self.state(workspace.task["repo"])["head"]:
+            raise PolicyError("The validated candidate is no longer the branch head")
+        if self.git(workspace.path, "status", "--porcelain=v1", "--untracked-files=all"):
+            raise PolicyError("Candidate checkout has unrelated or uncommitted changes")
+        self.verify_tree(workspace, experiment["baseline"], revision, workspace.changes())
+        self.verify_input_tree(workspace, revision)
+        return revision
+
     def commit(self, workspace, summary):
         repo = workspace.task["repo"]
         row = self.state(repo)
-        changes = workspace.changes()
+        changes = set(workspace.changes())
         actual = self.git(workspace.path, "rev-parse", "HEAD")
         if actual != row["head"]:
-            # A crash after commit but before recording it is safe only after operator reconciliation.
             raise PolicyError("Unknown local commit outcome; inspect the clone before retrying")
-        modified = set(filter(None, self.git(workspace.path, "diff", "--name-only", "-z", "HEAD").split("\0")))
+        modified = set(filter(None, self.git(workspace.path, "diff", "--no-renames", "--name-only", "-z", "HEAD").split("\0")))
         untracked = set(filter(None, self.git(workspace.path, "ls-files", "--others", "--exclude-standard", "-z").split("\0")))
-        if not modified | untracked <= set(changes) or self.git(workspace.path, "diff", "--cached", "--name-only"):
-            raise PolicyError("Dedicated clone contains unrelated or staged changes")
-        if not modified and not untracked:
+        unexpected = (modified | untracked) - changes
+        if unexpected or self.git(workspace.path, "diff", "--cached", "--name-only"):
+            raise PolicyError(f"Dedicated clone has staged or unrelated changes: {sorted(unexpected)}")
+        for name in sorted(changes - (modified | untracked)):
+            if self.git(workspace.path, "check-ignore", "-v", "--", name, success=(0, 1)):
+                raise PolicyError(f"Git ignores intended candidate path {name}; choose a tracked path or request review")
+            raise PolicyError(f"Intended candidate change is missing from Git: {name}")
+        self.verify_input_tree(workspace, actual, changing=changes)
+        if not changes:
+            self.record_candidate(workspace, actual)
             return actual
         if "commit" not in workspace.spec["git"]:
             raise PolicyError("Candidate commits are outside run authority")
-        for name in sorted(modified | untracked):
-            path = workspace.target(name)
-            if path.is_file():
+        for name in sorted(changes):
+            if workspace.target(name).is_file():
                 raw = self.git(workspace.path, "hash-object", "--no-filters", "--", name)
-                staged = self.git(workspace.path, "hash-object", f"--path={name}", "--", name)
-                if raw != staged:
-                    raise PolicyError("Git attributes would change checked candidate bytes; use the repository's canonical encoding")
-        self.git(workspace.path, "--literal-pathspecs", "add", "-A", "--", *sorted(modified | untracked))
-        # Git transaction must finish once the index has been staged.
-        self.git(workspace.path, "commit", "--no-verify", "-m",
-                 "Overnight candidate: " + clean(summary, 160).replace("\n", " "), safe_finish=True)
-        candidate = self.git(workspace.path, "rev-parse", "HEAD", safe_finish=True)
-        self.store.update("UPDATE git_state SET head=? WHERE run=? AND repo=?", candidate, self.run_id, repo)
-        return candidate
+                filtered = self.git(workspace.path, "hash-object", f"--path={name}", "--", name)
+                if raw != filtered:
+                    raise PolicyError(f"Git attributes would change the checked bytes of {name}")
+        with TemporaryDirectory(prefix="stage-", dir=self.home) as stage:
+            index = Path(stage) / "index"
+            self.git(workspace.path, "read-tree", actual, index=index)
+            self.git(workspace.path, "--literal-pathspecs", "add", "-A", "--", *sorted(changes), index=index)
+            tree = self.git(workspace.path, "write-tree", index=index)
+            self.verify_tree(workspace, actual, tree, changes)
+            self.verify_input_tree(workspace, tree)
+        candidate = self.git(workspace.path, "commit-tree", tree, "-p", actual, "-m",
+                             "Overnight candidate: " + clean(summary, 160).replace("\n", " "))
+        evidence = canonical({"parent": actual, "tree": tree, "experiment": workspace.identity[2],
+                              "inputs": workspace.validation_digest()})
+        ident = self.journal(workspace, "commit_local", candidate, evidence=evidence)
+        return self.recover_candidate(workspace, {"id": ident, "revision": candidate, "evidence": evidence})
 
     def pending_revert(self, workspace, experiment):
         return self.store.one("SELECT id FROM git_journal WHERE run=? AND repo=? AND task=? AND action='revert' "
@@ -296,16 +414,26 @@ class Git:
             raise PolicyError("Candidate reversal could not be verified against its parent and original tree")
         return actual, ident, state["pushed"] == candidate
 
-    def candidate(self, workspace, summary, publish=False):
-        repo = workspace.task["repo"]
-        revision = self.commit(workspace, summary)
-        self.store.update("UPDATE experiments SET candidate=? WHERE run=? AND task=? AND number=?",
-                          revision, *workspace.identity)
-        if publish:
-            self.publish(workspace, revision)
-        return revision
+    def candidate(self, workspace, summary):
+        experiment = self.store.one("SELECT * FROM experiments WHERE run=? AND task=? AND number=?", *workspace.identity)
+        if experiment["candidate"]:
+            revision = self.verify_candidate(workspace, experiment)
+            self.record_candidate(workspace, revision)
+            return revision
+        pending = self.pending_candidate(workspace)
+        return self.recover_candidate(workspace, pending) if pending else self.commit(workspace, summary)
 
-    def publish(self, workspace, revision):
+    def publish_reversal(self, workspace, journal):
+        revision = journal["revision"]
+        if "push" not in workspace.spec["git"]:
+            raise PolicyError("Exact reversal publication requires push authority")
+        if (self.state(workspace.task["repo"])["head"] != revision or
+                self.git(workspace.path, "rev-parse", "HEAD") != revision):
+            raise PolicyError("Reversal publication requires the exact journalled checkout head")
+        self.publish(workspace, revision, update_pr=False)
+        self.confirm(journal["id"], "Remote branch confirmed at the exact reversal commit")
+
+    def publish(self, workspace, revision, *, update_pr=True):
         repo = workspace.task["repo"]
         allowed = workspace.spec["git"]
         row = self.state(repo)
@@ -335,7 +463,7 @@ class Git:
                 raise PolicyError("Push outcome is uncertain")
             self.confirm(ident, "ls-remote confirmed exact branch revision")
         self.store.update("UPDATE git_state SET pushed=? WHERE run=? AND repo=?", revision, self.run_id, repo)
-        if "pr" not in allowed:
+        if not update_pr or "pr" not in allowed:
             return
         self.tick()
         endpoint = f"/repos/{self.owner}/{repo}/pulls"
@@ -366,14 +494,14 @@ class Git:
                           "WHERE run=? AND repo=? AND action='pr' AND state='pending'",
                           time.time(), url, self.run_id, repo)
 
-    def journal(self, workspace, action, revision):
+    def journal(self, workspace, action, revision, *, evidence=None):
         self.tick()
         ident = uuid4().hex
         with self.store.tx():
             self.store.assert_open(self.run_id)
-            self.store.update("INSERT INTO git_journal (id,run,repo,task,action,revision,state,started) VALUES (?,?,?,?,?,?,?,?)",
+            self.store.update("INSERT INTO git_journal (id,run,repo,task,action,revision,state,started,evidence) VALUES (?,?,?,?,?,?,?,?,?)",
                               ident, self.run_id, workspace.task["repo"], workspace.task["id"], action, revision,
-                              "pending", time.time())
+                              "pending", time.time(), evidence)
         return ident
 
     def confirm(self, ident, evidence):
@@ -381,9 +509,36 @@ class Git:
                           time.time(), evidence, ident)
 
 
+def verify_receipt_revision(op_class, candidate, restores, previous, receipt):
+    status = receipt["status"]
+    if status == "needs_rollback" and op_class not in {"deploy", "validate"}:
+        raise PolicyError("Only deployment or validation may declare a rollback incident")
+    if status == "rejected" or op_class == "inspect":
+        return
+    expected = restores if op_class == "rollback" else candidate
+    if not expected or receipt["revision"] != expected:
+        raise PolicyError(f"{op_class} receipt revision does not match {expected}")
+    if op_class in {"deploy", "rollback"} and (not receipt["previous_revision"] or
+                                                receipt["previous_revision"] == expected or
+                                                previous is not None and receipt["previous_revision"] != previous):
+        raise PolicyError("Deployment receipt lacks matching previous revision evidence")
+
+
 class Operations:
     def __init__(self, store, run, tick):
         self.store, self.run, self.tick = store, run, tick
+
+    def candidate_has_impact(self, revision):
+        if self.store.one("SELECT 1 FROM operations WHERE candidate=? AND class!='inspect' "
+                          "AND status IN ('pending','unknown','needs_rollback')", revision):
+            return True
+        if self.store.one("SELECT 1 FROM deployed WHERE revision=?", revision):
+            return True
+        # A historical deployment is harmless only once independently superseded
+        # or marked rolled_back by a confirmed restoration.
+        return self.store.one("SELECT 1 FROM operations o LEFT JOIN deployed d USING(resource) "
+                              "WHERE o.candidate=? AND o.class='deploy' AND o.status='confirmed' "
+                              "AND (d.last_known IS NOT 1 OR d.revision IS NULL)", revision) is not None
 
     def execute(self, workspace, name, revision):
         spec = self.run["manifest"]["operations"].get(name)
@@ -400,15 +555,18 @@ class Operations:
         prior = current["revision"] if current and current["last_known"] else None
         if current and current["target"] != spec["target"]:
             raise PolicyError("Shared resource identity has a different target")
-        pending = self.store.one("SELECT id,candidate,previous,status FROM operations WHERE resource=? "
+        if op_class == "deploy" and prior == revision:
+            raise PolicyError("This exact revision is already deployed; use its validation capability")
+        pending = self.store.one("SELECT id,candidate,previous,status FROM operations WHERE resource=? AND class!='inspect' "
                                  "AND status IN ('pending','unknown','needs_rollback') ORDER BY started DESC", resource)
         if pending and op_class not in {"inspect", "rollback"}:
             raise PolicyError("An earlier operation has an unresolved outcome for this resource")
         if op_class == "rollback":
             pending = self.store.one("SELECT id,candidate,previous,status FROM operations WHERE resource=? AND class='deploy' "
                                      "AND status='needs_rollback' ORDER BY started DESC", resource)
-            if (not pending or not pending["previous"] or prior != pending["candidate"] or
-                    self.store.one("SELECT 1 FROM operations WHERE resource=? AND status IN ('pending','unknown')", resource)):
+            if (not pending or not pending["previous"] or pending["previous"] == pending["candidate"]
+                    or prior != pending["candidate"] or revision != pending["candidate"] or
+                    self.store.one("SELECT 1 FROM operations WHERE resource=? AND class!='inspect' AND status IN ('pending','unknown')", resource)):
                 raise PolicyError("Rollback requires an identified incident, a known deployed candidate and no unknown outcome")
         ident = uuid4().hex
         expiry = self.run["deadline"]
@@ -445,11 +603,7 @@ class Operations:
                     or any(sha is not None and not REVISION.fullmatch(sha)
                            for sha in (receipt["revision"], receipt["previous_revision"]))):
                 raise PolicyError("Adapter receipt does not match the authorised operation")
-            wanted = scope["rollback_to"] if op_class == "rollback" else revision
-            if (op_class in {"deploy", "rollback"} and receipt["status"] != "rejected" and
-                    (receipt["revision"] != wanted or not receipt["previous_revision"] or
-                     prior is not None and receipt["previous_revision"] != prior)):
-                raise PolicyError("Deployment receipt lacks matching candidate and previous revision evidence")
+            verify_receipt_revision(op_class, revision, scope["rollback_to"], prior, receipt)
             if not isinstance(receipt["evidence"], str) or not receipt["evidence"].strip():
                 raise PolicyError("Adapter must return provider or domain evidence")
             if "accepted" in receipt and (type(receipt["accepted"]) is not bool or op_class != "validate"):
@@ -469,19 +623,19 @@ class Operations:
                     deployment = self.store.one("SELECT id,previous FROM operations WHERE resource=? AND candidate=? "
                                                 "AND class='deploy' AND status='confirmed' ORDER BY started DESC",
                                                 resource, revision)
-                    if deployment and deployment["previous"]:
+                    if deployment and deployment["previous"] and deployment["previous"] != revision:
                         self.store.update("UPDATE operations SET status='needs_rollback' WHERE id=?", deployment["id"])
                         result_status = "rejected"
                     else:
                         raise PolicyError("Validation identified a rollback need without a confirmed deployment baseline")
-                if op_class in {"deploy", "rollback", "inspect"} and receipt["status"] != "rejected":
+                if op_class in {"deploy", "rollback", "inspect"} and receipt["status"] != "rejected" and receipt["revision"]:
                     self.set_deployed(spec, receipt["revision"], ident, 1)
                 self.store.update("UPDATE operations SET status=?,previous=?,finished=?,evidence=? WHERE id=?",
                                   result_status, receipt["previous_revision"] or prior, time.time(),
                                   canonical(safe_receipt), ident)
                 if op_class == "rollback" and receipt["status"] == "confirmed":
                     self.store.update("UPDATE operations SET status='rolled_back' WHERE id=?", pending["id"])
-            return {"id": ident, "status": receipt["status"], **safe_receipt}
+            return {"id": ident, "status": result_status, "disposition": receipt["status"], **safe_receipt}
         except (ValueError, OSError, RuntimeError, TypeError, TimeoutError) as exc:
             with self.store.tx():
                 self.store.update("UPDATE operations SET status='unknown',finished=?,evidence=? WHERE id=?",

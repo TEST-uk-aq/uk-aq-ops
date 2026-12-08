@@ -16,11 +16,23 @@ GIT_ACTIONS = {"branch", "commit", "push", "pr", "revert"}
 REMOTE_CLASSES = {"deploy", "validate", "write", "migration", "reconcile", "backfill", "rollback", "inspect"}
 SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
-SENSITIVE = re.compile(
-    r"(?i)(bearer\s+[\w./+=-]+|\b(?:github_pat_|gh[pousr]_|sk-(?:proj-)?)[\w-]+|"
-    r"eyJ[\w-]+\.[\w-]+\.[\w-]+|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)|"
-    r"(?:token|secret|password|api[_-]?key)['\"]?\s*[:=]\s*['\"]?[^\s,'\";]+)"
+SECRET_SIGNATURE = re.compile(
+    r"(?i)\b(?:github_pat_|gh[pousr]_|sk-(?:proj-)?)[\w-]{16,}|"
+    r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}|"
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)"
 )
+SECRET_LITERAL = re.compile(
+    r"""(?ix)\b[\w-]*(?:token|secret|password|api[_-]?key|credentials?)['"]?\s*[:=]\s*
+         (?: (?P<quote>['"])(?P<quoted>[^'"\r\n]+)(?P=quote)(?!['"])
+             | (?P<bare>[^\s'",;]+))"""
+)
+PLACEHOLDER = re.compile(
+    r"(?i)^(?:<[^>]+>|\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|"
+    r"(?:your|example|sample|dummy|placeholder|replace[-_]?me|change[-_]?me|redacted|test|fake)(?:[-_].*)?|"
+    r"null|none|undefined|true|false|str|string|x{3,}|\*{3,})$"
+)
+CREDENTIAL_URL = re.compile(r"(?i)https?://[^\s/:@]+:(?P<password>[^\s/@]+)@")
+BEARER_VALUE = re.compile(r"(?i)\bbearer\s+(?P<value>[a-z0-9_./+=-]{16,})(?![\w-])")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -29,8 +41,36 @@ class PolicyError(ValueError):
     """A rejected configuration or scoped request."""
 
 
+def redact(value):
+    value = SECRET_SIGNATURE.sub("[redacted]", value)
+    value = CREDENTIAL_URL.sub(lambda match: match[0] if PLACEHOLDER.fullmatch(match["password"])
+                                else "[redacted]", value)
+
+    def literal(match):
+        captured = match["quoted"] or match["bare"]
+        if PLACEHOLDER.fullmatch(captured):
+            return match[0]
+        if match["bare"]:
+            # Plain identifiers and expressions are common in source. Only recognise
+            # unquoted assignments in explicit, shell-style uppercase key syntax.
+            key, delimiter, bare_value = match[0].partition("=")
+            if (not delimiter or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key)
+                    or bare_value != captured or re.search(r"[(){}$\[\]\\]", captured)
+                    or re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+", captured)):
+                return match[0]
+        return "[redacted]"
+
+    value = SECRET_LITERAL.sub(literal, value)
+    return BEARER_VALUE.sub(lambda match: match[0] if PLACEHOLDER.fullmatch(match["value"])
+                            else "[redacted]", value)
+
+
+def contains_secret(value):
+    return redact(value) != value
+
+
 def clean(value, limit=2000):
-    return CONTROL.sub("", SENSITIVE.sub("[redacted]", str(value)))[:limit]
+    return CONTROL.sub("", redact(str(value)))[:limit]
 
 
 def canonical(value):
@@ -151,9 +191,58 @@ def bounded_json(value, max_bytes=32_768):
     return value
 
 
-def validate_config(config, root):
+SYSTEM_TOOL_ROOTS = tuple(Path(path) for path in (
+    "/bin", "/usr/bin", "/usr/lib", "/opt/local", "/opt/homebrew", "/usr/local",
+    "/Library/Developer/CommandLineTools",
+))
+
+
+def validate_tool_profiles(config, root, *, fill=False):
+    profiles = config.get("tool_profiles", {})
+    if not isinstance(profiles, dict) or len(profiles) > 20:
+        raise PolicyError("Provide up to 20 named tooling profiles")
+    managed = [root, Path(config["codex_home"]), Path(config["repositories_root"]),
+               *(Path(config[field]) for field in ("git_credentials", "authority", "docs_checkout") if config.get(field))]
+    tool_root = outside_sync(Path(config["tools_root"])) if config.get("tools_root") else None
+    if tool_root and any(is_within(tool_root, tree) or is_within(tree, tool_root) for tree in managed):
+        raise PolicyError("The optional operator tools directory must be separate from managed state")
+    allowed_roots = SYSTEM_TOOL_ROOTS + ((tool_root,) if tool_root else ())
+    for name, profile in profiles.items():
+        slug(name)
+        keys(profile, ("executables", "assets"))
+        commands, assets = profile["executables"], profile["assets"]
+        if not isinstance(commands, dict) or not 1 <= len(commands) <= 12 or not isinstance(assets, list) or len(assets) > 500:
+            raise PolicyError("Invalid tool profile executable or asset list")
+        for alias in commands:
+            slug(alias)
+        size = 0
+        for descriptor in [*commands.values(), *assets]:
+            keys(descriptor, ("path",), ("sha256", "resolved"))
+            requested = Path(text(descriptor["path"], "trusted tool path")).expanduser()
+            if not requested.is_absolute() or ".." in requested.parts:
+                raise PolicyError("Use an absolute installed tool or asset path")
+            path = outside_sync(requested).resolve(strict=True)
+            if (not path.is_file() or not all(any(item != tree and is_within(item, tree) for tree in allowed_roots)
+                                             for item in (requested, path))
+                    or any(is_within(item, tree) for tree in managed for item in (requested, path))):
+                raise PolicyError("Allowlist individual installed tool or asset files outside managed state")
+            size += path.stat().st_size
+            if size > 512_000_000:
+                raise PolicyError("Tool profile assets exceed the byte budget")
+            digest = file_hash(path)
+            if ((not fill or "sha256" in descriptor) and descriptor.get("sha256") != digest
+                    or descriptor.get("resolved", str(path)) != str(path)):
+                raise PolicyError(f"Pinned tool or asset changed: {path.name}")
+            descriptor.update(path=str(requested), resolved=str(path), sha256=digest)
+        for desc in commands.values():
+            if not os.access(desc["path"], os.X_OK):
+                raise PolicyError("Tool profile executable must be executable")
+    return profiles
+
+
+def validate_config(config, root, *, fill_tool_hashes=False):
     keys(config, ("version", "codex_binary", "codex_home", "repositories_root", "test_owner", "docs_repo"),
-         ("git_credentials", "git_author", "authority", "docs_checkout"))
+         ("git_credentials", "git_author", "authority", "docs_checkout", "tool_profiles", "tools_root"))
     if type(config["version"]) is not int or config["version"] != 1:
         raise PolicyError("Unsupported controller configuration version")
     for field in ("codex_home", "repositories_root"):
@@ -180,6 +269,7 @@ def validate_config(config, root):
             config[field] = str(path)
     if config.get("docs_checkout"):
         config["docs_checkout"] = str(Path(config["docs_checkout"]).expanduser().resolve(strict=True))
+    validate_tool_profiles(config, root, fill=fill_tool_hashes)
     if config.get("git_author"):
         keys(config["git_author"], ("name", "email"))
         for field, value in config["git_author"].items():
@@ -262,12 +352,22 @@ def validate_manifest(manifest, config, root):
                 raise PolicyError("Invalid structural checks")
             for check, rule in spec["checks"].items():
                 slug(check)
-                keys(rule, ("argv", "timeout"))
-                argv = rule["argv"]
-                if not isinstance(argv, list) or not argv or argv[0] not in {"/usr/bin/python3", "/bin/sh", "/bin/bash", "/usr/bin/true", "/usr/bin/false"}:
-                    raise PolicyError("Select a supported absolute structural-check executable")
-                for argument in argv:
-                    text(argument, "structural check argument", 500)
+                if "profile" in rule:
+                    keys(rule, ("profile", "steps", "timeout"))
+                    profile = config.get("tool_profiles", {}).get(rule["profile"])
+                    steps = rule["steps"]
+                    if not profile or not isinstance(steps, list) or not 1 <= len(steps) <= 12:
+                        raise PolicyError("Select an approved tool profile and up to 12 steps")
+                    allowed = profile["executables"]
+                else:
+                    keys(rule, ("argv", "timeout"))
+                    steps = [rule["argv"]]
+                    allowed = {"/usr/bin/python3", "/bin/sh", "/bin/bash", "/usr/bin/true", "/usr/bin/false"}
+                for argv in steps:
+                    if not isinstance(argv, list) or not argv or argv[0] not in allowed:
+                        raise PolicyError("Structural check executable is outside the approved profile")
+                    for argument in argv:
+                        text(argument, "structural check argument", 4000)
                 integer(rule["timeout"], 1, 180, "structural check timeout")
     ops = manifest["operations"]
     if not isinstance(ops, dict) or len(ops) > 20 or (manifest["mode"] == "local" and ops):
@@ -323,6 +423,7 @@ def validate_task(task, manifest, *, submitted=False):
     for name, state in required.items():
         operation = manifest["operations"].get(name)
         if (not operation or operation["repo"] != task["repo"] or state not in {"confirmed", "accepted"}
+                or operation["class"] in {"inspect", "rollback"}
                 or state == "accepted" and operation["class"] != "validate"):
             raise PolicyError("Task requires a receipt outside its authorised operation scope")
     if submitted:
@@ -333,6 +434,15 @@ def validate_task(task, manifest, *, submitted=False):
                 or required != template.get("required_operations", {})):
             raise PolicyError("Submission must match an operator-authorised objective template")
     return task
+
+
+def paid_capacity(payload):
+    if not isinstance(payload, dict):
+        return False
+    buckets = payload.get("rateLimitsByLimitId")
+    snapshots = [payload.get("rateLimits"), *(buckets.values() if isinstance(buckets, dict) else ())]
+    return any(isinstance(credits, dict) and (credits.get("hasCredits") is True or credits.get("unlimited") is True)
+               for item in snapshots if isinstance(item, dict) for credits in [item.get("credits")])
 
 
 def rate_observation(payload, bucket, observed):
@@ -346,7 +456,7 @@ def rate_observation(payload, bucket, observed):
         return None
     if not buckets and snapshot.get("limitId") != bucket:
         return None
-    result = {"bucket": bucket, "observed_at": utc(observed), "observed_epoch": observed,
+    result = {"paid_capacity": paid_capacity(payload), "bucket": bucket, "observed_at": utc(observed), "observed_epoch": observed,
               "ordinary_usage_allowed": payload.get("ordinaryUsageAllowed"),
               "limit_reached": bool(snapshot.get("rateLimitReachedType") or snapshot.get("spendControlReached"))}
     names = {duration: name for name, duration in WINDOWS.items()}
@@ -370,6 +480,8 @@ def rate_observation(payload, bucket, observed):
 def usage_stop(observation, policy, now):
     if not observation or now - observation["observed_epoch"] > policy["max_age_seconds"]:
         return None
+    if observation.get("paid_capacity"):
+        return "Codex reported available paid usage credits; included-only operation required"
     if observation["ordinary_usage_allowed"] is False or observation["limit_reached"]:
         return "Codex reported that included allowance or spend control was reached"
     for name in WINDOWS:
@@ -380,5 +492,6 @@ def usage_stop(observation, policy, now):
 
 
 def usage_available(observation, policy, now):
-    return (observation is not None and now - observation["observed_epoch"] <= policy["max_age_seconds"]
+    return (observation is not None and observation["ordinary_usage_allowed"] is True
+            and not observation.get("paid_capacity") and now - observation["observed_epoch"] <= policy["max_age_seconds"]
             and all(name in observation and now < observation[name]["reset_epoch"] for name in WINDOWS))

@@ -60,6 +60,8 @@ For agents operating in a local checkout, including VS Code Codex:
 
 ### Controller-managed overnight agents
 
+<!-- uk-aq-overnight-authority: system_docs/overnight_development/contract.md -->
+
 - Only an explicitly operator-authorised controller-managed overnight run uses this mode. The ordinary interactive local/editor defaults above remain unchanged, including for a VS Code task building the controller itself.
 - Read the future Overnight Development contract via the authoritative system overview and `system_docs/overnight_development/README.md` before implementing or operating this mode.
 - Where the current run explicitly authorises the named TEST repository and branch creation, commits, pushes and PRs, the agent may perform those operations on its dedicated overnight development branch and open/update a PR targeting TEST `main`. No direct push to main, force push, merge or LIVE operation.

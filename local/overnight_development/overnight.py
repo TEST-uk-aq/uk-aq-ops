@@ -15,6 +15,7 @@ from overnight_isolation import verify_isolation
 from overnight_policy import (PolicyError, clean, keys, load_json, private_dir, rate_observation,
                               slug, text, validate_config, validate_manifest)
 from overnight_runner import Runner
+from overnight_proposals import authorise, propose, summary as proposal_summary
 from overnight_state import Store, lock, render_report
 from overnight_remote import Operations
 
@@ -43,9 +44,10 @@ def launcher(store, run_id, *, background, caffeinate):
     return 0
 
 
-def oscar(store, run_id):
+def oscar(store, run_id=None, *, config=None, catalogue=None):
     """Attach a trusted bridge to this process's stdio. The bridge gets no operator verbs."""
-    store.run(run_id)
+    if run_id:
+        store.run(run_id)
     views = {"status", "tasks", "experiments", "evidence", "report"}
     controls = {"submit": {"task"}, "reprioritise": {"task", "priority"}, "steer": {"task", "message"},
                 "pause": set(), "stop": set()}
@@ -65,7 +67,16 @@ def oscar(store, run_id):
             if not isinstance(method, str):
                 raise PolicyError("Invalid request method")
             params = payload.get("params", {})
-            if method in views:
+            if not run_id:
+                if method == "propose":
+                    keys(params, ("request",))
+                    result = propose(store, config, catalogue, params["request"])
+                elif method == "proposal":
+                    keys(params, ("id",))
+                    result = proposal_summary(store, slug(params["id"]))
+                else:
+                    raise PolicyError("Unsupported Oscar proposal action")
+            elif method in views:
                 keys(params, ())
                 result = view(store, run_id, method)
             elif method in controls:
@@ -97,6 +108,18 @@ def parser():
     prepare = commands.add_parser("prepare", help="authorise and persist a new run as the operator")
     prepare.add_argument("--config", required=True, type=Path)
     prepare.add_argument("--manifest", required=True, type=Path)
+    for command in ("propose", "oscar-propose"):
+        draft = commands.add_parser(command)
+        draft.add_argument("--config", required=True, type=Path)
+        draft.add_argument("--catalogue", required=True, type=Path)
+        if command == "propose":
+            draft.add_argument("--request", required=True, type=Path)
+    proposal = commands.add_parser("proposal")
+    proposal.add_argument("id")
+    approval = commands.add_parser("authorise")
+    approval.add_argument("id")
+    approval.add_argument("--sha256", required=True)
+    approval.add_argument("--capability-evidence", type=Path)
     for name in ("start", "resume"):
         sub = commands.add_parser(name, help=f"{name} a prepared run using its original scope")
         sub.add_argument("run")
@@ -118,7 +141,9 @@ def parser():
             sub.add_argument("message")
         elif name == "reconcile-git":
             sub.add_argument("journal")
-            sub.add_argument("--verified-no-effect", action="store_true", required=True)
+            result = sub.add_mutually_exclusive_group(required=True)
+            result.add_argument("--verified-no-effect", action="store_true")
+            result.add_argument("--confirmed-revision")
             sub.add_argument("--evidence", required=True)
         elif name == "reconcile":
             sub.add_argument("operation")
@@ -141,16 +166,18 @@ def reconcile(store, arguments):
                        arguments.run, arguments.operation)
         if op is None:
             raise PolicyError("No unresolved operation matches this run")
-        latest = store.one("SELECT id,class,candidate FROM operations WHERE resource=? ORDER BY started DESC LIMIT 1",
-                           op["resource"])
-        if latest["id"] != op["id"] and latest["class"] != "inspect":
-            raise PolicyError("A newer operation controls this shared resource; reconcile it first")
+        latest = store.one("SELECT id FROM operations WHERE resource=? AND started>? AND "
+                           "(class IN ('deploy','rollback') OR status IN ('pending','unknown','needs_rollback')) "
+                           "ORDER BY started DESC LIMIT 1", op["resource"], op["started"])
+        if latest:
+            raise PolicyError("A newer deployment or unresolved operation controls this resource; reconcile it first")
         evidence = clean(text(arguments.evidence, "operator evidence", 3000), 3000)
         revision = arguments.observed_revision
         if op["class"] in {"deploy", "rollback", "inspect"}:
             if not revision or not REVISION.fullmatch(revision):
                 raise PolicyError("Report the exact revision independently observed in TEST")
-            if arguments.result == "needs_rollback" and (op["class"] != "deploy" or revision != op["candidate"] or not op["previous"]):
+            if arguments.result == "needs_rollback" and (op["class"] != "deploy" or revision != op["candidate"] or not op["previous"]
+                                                         or op["previous"] == op["candidate"]):
                 raise PolicyError("Rollback needs the exact deployed candidate and a recorded previous revision")
             if arguments.result == "confirmed" and op["class"] == "deploy" and revision != op["candidate"]:
                 raise PolicyError("The reported revision does not confirm this deployment candidate")
@@ -161,8 +188,12 @@ def reconcile(store, arguments):
                                 op["incident"]) != 1:
                     raise PolicyError("The rollback incident no longer matches its journal")
             Operations(store, run, lambda: None).set_deployed(op, revision, op["id"], 1)
-        elif arguments.result == "needs_rollback" or revision:
-            raise PolicyError("Supply operation evidence. Only deployment state uses a revision or a rollback incident.")
+        elif arguments.result == "needs_rollback":
+            raise PolicyError("Record the incident against the deployment that would be restored")
+        elif arguments.result == "confirmed" and revision != op["candidate"]:
+            raise PolicyError("Candidate-specific reconciliation requires the exact observed candidate revision")
+        elif revision is not None and revision != op["candidate"]:
+            raise PolicyError("Reconciliation evidence refers to a different candidate")
         store.update("UPDATE operations SET status=?,finished=?,evidence=? WHERE id=?",
                      arguments.result, time.time(), json.dumps({"operator_evidence": evidence,
                      "revision": revision, "accepted": False}), op["id"])
@@ -172,15 +203,22 @@ def reconcile(store, arguments):
 
 def reconcile_git(store, args):
     with lock(store.root / "controller.lock"), store.tx():
-        row = store.one("SELECT id FROM git_journal WHERE run=? AND id=? AND state='pending' "
-                        "AND action IN ('push','pr')", args.run, args.journal)
-        if row is None:
-            raise PolicyError("No pending push or pull request matches this run")
+        row = store.one("SELECT id,repo,action,revision FROM git_journal WHERE run=? AND id=? AND state='pending'",
+                        args.run, args.journal)
+        if not row:
+            raise PolicyError("No pending Git operation matches this run")
+        if args.verified_no_effect and row["action"] in {"push", "pr"}:
+            status = "rejected"
+        elif args.confirmed_revision and row["action"] == "revert_publish" and row["revision"] == args.confirmed_revision:
+            status = "confirmed"
+            store.update("UPDATE git_state SET pushed=? WHERE run=? AND repo=?", row["revision"], args.run, row["repo"])
+        else:
+            raise PolicyError("Evidence does not resolve this journal type or exact revision")
         evidence = clean(text(args.evidence, "provider evidence", 3000), 3000)
-        store.update("UPDATE git_journal SET state='rejected',resolved=?,evidence=? WHERE id=?",
-                     time.time(), evidence, args.journal)
-        store.event(args.run, "git_reconciled", f"{args.journal} independently verified as having no effect")
-    return {"journal": args.journal, "state": "rejected"}
+        store.update("UPDATE git_journal SET state=?,resolved=?,evidence=? WHERE id=?",
+                     status, time.time(), evidence, args.journal)
+        store.event(args.run, "git_reconciled", f"{args.journal} reconciled from operator evidence as {status}")
+    return {"journal": args.journal, "state": status}
 
 
 def main():
@@ -211,6 +249,16 @@ def main():
             run_id = store.prepare(config, manifest)
             json_output({"run": run_id, "scope_sha256": store.run(run_id)["scope_hash"],
                          "directory": str(root / run_id)})
+        elif args.command in {"propose", "oscar-propose"}:
+            config = load_json(args.config)
+            catalogue = load_json(args.catalogue)
+            if args.command == "oscar-propose":
+                return oscar(store, config=config, catalogue=catalogue)
+            json_output(propose(store, config, catalogue, load_json(args.request)))
+        elif args.command == "proposal":
+            json_output(proposal_summary(store, args.id))
+        elif args.command == "authorise":
+            json_output(authorise(store, args.id, args.sha256, args.capability_evidence))
         elif args.command == "runs":
             json_output(store.rows("SELECT id,status,deadline,stop_reason FROM runs ORDER BY created DESC LIMIT 100"))
         elif args.command in {"start", "resume"}:
