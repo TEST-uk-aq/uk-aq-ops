@@ -52,6 +52,9 @@
     loaded: new Set(),
     selectors: { publications: [], authors: [] },
     articles: [],
+    articleRows: [],
+    groupSyndicated: null,
+    memberPages: new Map(),
     articleCursor: null,
     articleHasMore: false,
     filters: { status: new Set(["pending"]), source: new Set(), author: new Set(), hasImage: "", titleState: new Set(), q: "", sort: "published_desc" },
@@ -332,6 +335,7 @@
     state.filters.titleState.forEach(value => params.append("title_state", value));
     if (state.filters.hasImage) params.set("has_image", state.filters.hasImage);
     if (state.filters.q) params.set("q", state.filters.q);
+    if (groupSyndicated()) params.set("group_syndicated", "1");
     if (cursor) params.set("cursor", cursor);
     return params;
   }
@@ -673,7 +677,7 @@
     });
   }
 
-  function articleRow(article) {
+  function articleRow(article, memberGroup = null) {
     const title = article.display_title || article.title;
     const [titleState, titleLabel] = titleStatus(article);
     const isExpanded = state.expandedArticleIds.has(String(article.id));
@@ -685,8 +689,12 @@
     const possibleDuplicate = Number(article.possible_duplicate_active) === 1
       ? `<span class="media-possible-duplicate">Possible duplicate</span><span class="media-subtext">${esc(possibleDuplicateReasonLabel(article.possible_duplicate_reason_code))}</span>`
       : "";
+    const memberActions = memberGroup === null ? "" : `
+      <a href="${esc(article.canonical_url)}" target="_blank" rel="noopener noreferrer">Publisher article</a>
+      ${article.syndication_different_reporting ? '<span class="media-subtext">Reviewed as different reporting · excluded from group rejection</span>' :
+        `<button class="media-button" data-keep-member="${memberGroup}">Keep this article</button>`}`;
     return `<tr data-article-id="${article.id}"><td class="media-select-cell"><input type="checkbox" data-select-article aria-label="Select ${esc(title)}"${state.selectedArticleIds.has(String(article.id)) ? " checked" : ""}></td><td>${thumb}<span class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</span></td>
-      <td class="media-title-cell"><button type="button" class="media-title-button" data-open-article>${esc(displayTitleWrapping(title))}</button>${reviewEvidenceHtml(article)}${article.display_title ? `<span class="media-subtext">Original: ${esc(article.title)}</span>` : ""}${possibleDuplicate}${article.admission_hold
+      <td class="media-title-cell"><button type="button" class="media-title-button" data-open-article>${esc(displayTitleWrapping(title))}</button>${memberActions}${reviewEvidenceHtml(article)}${article.display_title ? `<span class="media-subtext">Original: ${esc(article.title)}</span>` : ""}${possibleDuplicate}${article.admission_hold
         ? `<span class="media-subtext">${article.admission_hold.outcome === "approved_anomaly" ? "Review" : "Hold"} · ${esc(admissionReason(article.admission_hold))}</span>`
         : ""}</td>
       <td>${esc(article.publisher)}</td><td>${esc(article.author || "—")}</td>
@@ -700,7 +708,8 @@
   }
 
   function articleTableHtml(error = "") {
-    const rows = state.articles.map(articleRow).join("");
+    const rows = state.articleRows.map(article => article.syndication_group
+      ? syndicationGroupRow(article) : articleRow(article)).join("");
     const selectedLoaded = state.articles.filter(article => state.selectedArticleIds.has(String(article.id))).length;
     const allSelected = state.articles.length > 0 && selectedLoaded === state.articles.length;
     return `${error ? message(error, "error") : ""}${bulkToolbarHtml()}<div class="media-table-wrap"><table class="media-table">
@@ -710,7 +719,7 @@
   }
 
   async function renderArticles(append) {
-    articleRefreshSequence += 1;
+    const sequence = ++articleRefreshSequence;
     if (!append) {
       setView(`<section class="media-card"><div class="media-loading">Loading Articles…</div></section>`);
     }
@@ -722,20 +731,22 @@
         aiUsageUnavailable = true;
         return null;
       })]);
+      if (sequence !== articleRefreshSequence) return;
       state.aiUsage = usage;
       state.aiUsageUnavailable = aiUsageUnavailable;
-      state.articles = append ? state.articles.concat(data.articles || []) : (data.articles || []);
-      pruneArticleSelectionToLoadedRows();
+      receiveArticleRows(data.articles || [], append);
       state.articleCursor = data.page?.next_cursor || null;
       state.articleHasMore = Boolean(data.page?.has_more);
       setView(`<section class="media-card"><div class="media-toolbar"><div><h3>Articles</h3><p>Authoritative Media D1 editorial state.</p></div>
         <div class="media-actions"><button class="media-button" data-open-bluesky>Bluesky</button><button class="media-button" data-open-facebook>Facebook</button><button class="media-button" data-open-threads>Threads</button></div></div>
         <form class="media-url-form" data-url-lookup><label class="media-field media-field--grow"><span>Search / Add article URL</span><input name="url" type="url" required placeholder="https://publisher.example/article"></label><button class="media-button media-button--primary">Search</button></form>
-        <div data-url-result></div>${aiUsageHtml()}<details class="media-syndication" data-syndication-panel><summary>Possible syndicated articles · cross-publisher review</summary><p>Unverified publisher-title matches. This is separate from the automatic <strong>Possible duplicate</strong> safety hold. Article Status and social/email publication remain independent.</p><div data-syndication-content></div></details></section>
+        <div data-url-result></div>${aiUsageHtml()}<details class="media-syndication" data-syndication-panel><summary>Possible syndicated articles · cross-publisher review</summary><p>Unverified publisher-title matches. This is separate from the automatic <strong>Possible duplicate</strong> safety hold. Article Status and social/email publication remain independent.</p><div data-syndication-content></div></details>
+        <details class="media-syndication" data-editorial-activity><summary>Syndication actions and future rejection rules</summary><div data-editorial-content></div></details></section>
         <section class="media-card"><div class="media-toolbar"><form class="media-toolbar__group" data-table-search><label class="media-field"><span>Search existing rows</span><input name="q" type="search" value="${esc(state.filters.q)}" placeholder="Title, URL or author"></label><button class="media-button">Search</button><button type="button" class="media-button" data-clear-filters>Clear filters</button></form></div>
-          ${filterPanel()}<div class="media-article-controls">${articleSortControl()}</div><div data-article-table>${articleTableHtml()}</div></section>`);
+          ${filterPanel()}<div class="media-article-controls">${articleSortControl()}<label><input type="checkbox" data-group-syndicated${groupSyndicated() ? " checked" : ""}${pendingOnly() ? "" : " disabled"}> Group syndicated candidates</label></div><div data-article-table>${articleTableHtml()}</div></section>`);
       bindArticleEvents();
     } catch (error) {
+      if (sequence !== articleRefreshSequence) return;
       setView(`<section class="media-card"><h3>Articles</h3>${message(error.message || "Media admin unavailable.", "error")}</section>`);
     }
   }
@@ -753,8 +764,7 @@
       const cursor = append ? state.articleCursor : null;
       const data = await request("articles", { params: articleParams(cursor) });
       if (refreshSequence !== articleRefreshSequence) return;
-      state.articles = append ? state.articles.concat(data.articles || []) : (data.articles || []);
-      pruneArticleSelectionToLoadedRows();
+      receiveArticleRows(data.articles || [], append);
       state.articleCursor = data.page?.next_cursor || null;
       state.articleHasMore = Boolean(data.page?.has_more);
       table.innerHTML = articleTableHtml();
@@ -776,6 +786,11 @@
     if (search) search.value = state.filters.q;
     const sort = state.root.querySelector("[data-article-sort]");
     if (sort) sort.value = state.filters.sort;
+    const grouped = state.root.querySelector("[data-group-syndicated]");
+    if (grouped) {
+      grouped.checked = groupSyndicated();
+      grouped.disabled = !pendingOnly();
+    }
     state.root.querySelectorAll("[data-filter]").forEach(input => {
       input.checked = state.filters[input.dataset.filter].has(input.value);
     });
@@ -783,6 +798,379 @@
       input.checked = state.filters[input.dataset.filterRadio] === input.value;
     });
     updateFilterScrolls();
+  }
+
+  function pendingOnly() {
+    return state.filters.status.size === 1 && state.filters.status.has("pending");
+  }
+
+  function groupSyndicated() {
+    return pendingOnly() && (state.groupSyndicated ?? true);
+  }
+
+  function updateLoadedArticles() {
+    state.articles = state.articleRows.flatMap(row => row.syndication_group
+      ? (state.memberPages.get(row.syndication_group.id)?.articles || []) : [row]);
+    pruneArticleSelectionToLoadedRows();
+  }
+
+  function receiveArticleRows(rows, append) {
+    if (!append) state.memberPages.clear();
+    const key = row => row.syndication_group ? `group:${row.syndication_group.id}` : `article:${row.id}`;
+    const loaded = new Map((append ? state.articleRows : []).map(row => [key(row), row]));
+    rows.forEach(row => loaded.set(key(row), row));
+    state.articleRows = [...loaded.values()];
+    updateLoadedArticles();
+  }
+
+  function syndicationCounts(counts) {
+    return ["pending", "approved", "hidden", "rejected"].map(status =>
+      `${Number(counts[status])} ${STATUS_LABELS[status]}`).join(" · ");
+  }
+
+  function syndicationGroupRow(article) {
+    const group = article.syndication_group;
+    const page = state.memberPages.get(group.id);
+    const id = Number(group.id);
+    const title = displayTitleWrapping(article.title);
+    const members = page?.articles || [];
+    return `<tr class="media-syndication-row"><td colspan="9">
+      <strong>${esc(title)}</strong><span class="media-subtext">Possible syndicated copies · ${group.matching} match filters · ${group.total} in whole group</span>
+      <span class="media-subtext">${esc(syndicationCounts(group))} · ${group.different_reporting} reviewed as different reporting</span>
+      <div class="media-actions">
+        <button type="button" class="media-button" aria-expanded="${Boolean(page)}" data-group-expand="${id}">${page ? "Collapse members" : "Expand members"}</button>
+        <button type="button" class="media-button" data-review-group="${id}">Review syndication</button>
+        ${group.pending ? `<button type="button" class="media-button" data-group-reject="${id}">Reject all Pending copies</button>
+          <button type="button" class="media-button" data-group-keep="${id}">Keep selected article; reject other Pending copies</button>` : ""}
+      </div><div role="status" data-group-feedback="${id}">${page?.choosing ? "Choose Keep this article beside the member you want to retain. Browse member pages to find it." : ""}</div>
+    </td></tr>${page ? `<tr class="media-syndication-member-nav"><td colspan="9">Whole-group members · ${members.length} on this page · includes articles outside the current filters</td></tr>
+      ${members.map(member => articleRow(member, id)).join("")}
+      <tr class="media-syndication-member-nav"><td colspan="9" class="media-actions">
+        ${page.cursor ? `<button class="media-button" data-group-first="${id}">First members</button>` : ""}
+        ${page.next ? `<button class="media-button" data-group-next="${id}">More members</button>` : ""}
+      </td></tr>` : ""}`;
+  }
+
+  async function showMemberPage(id, cursor, choosing, button) {
+    const table = state.root.querySelector("[data-article-table]");
+    const feedback = table.querySelector(`[data-group-feedback="${id}"]`);
+    const sequence = articleRefreshSequence;
+    button.disabled = true;
+    feedback.textContent = "Loading group members…";
+    try {
+      const params = new URLSearchParams({ syndication_group_id: String(id), sort: state.filters.sort, limit: "20" });
+      if (cursor) params.set("cursor", cursor);
+      const data = await request("articles", { params });
+      if (!table.isConnected || !button.isConnected || sequence !== articleRefreshSequence) return;
+      state.memberPages.set(id, { articles: data.articles || [], cursor, next: data.page?.next_cursor, choosing });
+      redrawArticleRows(table);
+      table.querySelector(`[data-group-expand="${id}"]`)?.focus();
+    } catch (error) {
+      feedback.innerHTML = message(error.message, "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function redrawArticleRows(table) {
+    updateLoadedArticles();
+    table.innerHTML = articleTableHtml();
+    bindArticleTableEvents();
+  }
+
+  function openSyndicationReview(id) {
+    const panel = state.root.querySelector("[data-syndication-panel]");
+    panel.dataset.loaded = "true";
+    panel.open = true;
+    syndication.memberAfter = 0;
+    syndication.historyAfter = 0;
+    syndicationContent().innerHTML = '<button class="media-button" data-review-all>Browse title groups</button><div data-syndication-detail></div>';
+    syndicationContent().querySelector("[data-review-all]").addEventListener("click", () => void loadSyndicationGroups());
+    panel.scrollIntoView({ block: "nearest" });
+    void loadSyndicationDetail(id);
+  }
+
+  function bindSyndicationGroupRows() {
+    const table = state.root.querySelector("[data-article-table]");
+    if (!table) return;
+    table.querySelectorAll("[data-group-expand]").forEach(button => button.addEventListener("click", () => {
+      const id = Number(button.dataset.groupExpand);
+      if (state.memberPages.delete(id)) {
+        redrawArticleRows(table);
+        table.querySelector(`[data-group-expand="${id}"]`)?.focus();
+      } else void showMemberPage(id, null, false, button);
+    }));
+    table.querySelectorAll("[data-group-first], [data-group-next], [data-group-keep]").forEach(button =>
+      button.addEventListener("click", () => {
+        const id = Number(button.dataset.groupFirst || button.dataset.groupNext || button.dataset.groupKeep);
+        const page = state.memberPages.get(id);
+        void showMemberPage(id, button.dataset.groupNext ? page.next : null,
+          Boolean(button.dataset.groupKeep || page?.choosing), button);
+      }));
+    table.querySelectorAll("[data-review-group]").forEach(button => button.addEventListener("click",
+      () => openSyndicationReview(Number(button.dataset.reviewGroup))));
+    table.querySelectorAll("[data-group-reject], [data-keep-member]").forEach(button => button.addEventListener("click", () => {
+      const groupId = Number(button.dataset.groupReject || button.dataset.keepMember);
+      const row = state.articleRows.find(article => article.syndication_group?.id === groupId);
+      const keeperId = button.dataset.keepMember ? Number(button.closest("[data-article-id]").dataset.articleId) : null;
+      const keeper = state.articles.find(article => article.id === keeperId);
+      openEditorialPreview(groupId, row.title, keeper);
+    }));
+  }
+
+  function editorialDialog(title, content) {
+    let dialog = document.querySelector("#media-editorial-dialog");
+    if (!dialog) {
+      dialog = document.createElement("dialog");
+      dialog.className = "media-detail";
+      dialog.id = "media-editorial-dialog";
+      dialog.setAttribute("aria-labelledby", "media-editorial-title");
+      document.body.append(dialog);
+    }
+    dialog.innerHTML = `<div class="media-detail__inner"><div class="media-detail__header">
+      <h3 id="media-editorial-title">${esc(title)}</h3><button type="button" class="media-button" data-editorial-close>Close</button></div>
+      <div data-editorial-dialog-content>${content}</div></div>`;
+    dialog.querySelector("[data-editorial-close]").addEventListener("click", () => dialog.close());
+    if (!dialog.open) dialog.showModal();
+    return dialog.querySelector("[data-editorial-dialog-content]");
+  }
+
+  const EDITORIAL_ERRORS = {
+    syndication_preview_stale_or_action_in_progress: "The group changed, the preview expired, or an action is already in progress. Reopen the group to preview again or view saved progress.",
+    syndication_rule_already_active: "A future rejection rule is already active. Manage it in Syndication actions and future rejection rules.",
+    syndication_rule_reference_ambiguous: "The group has different-reporting evidence or incomplete publisher references. Future rejection is unavailable.",
+    syndication_rule_changed_or_references_stale: "The rule or its publisher references changed. Refresh the rule and review the group.",
+    syndication_keeper_changed: "The selected article changed. Refresh the group before selecting a keeper.",
+    syndication_keeper_ineligible: "The selected article is no longer eligible to be kept in this group action.",
+    syndication_no_pending_targets: "The group has no eligible Pending articles to reject.",
+    syndication_group_no_eligible_cross_publisher_peers: "The group has fewer than two eligible publisher domains after different-reporting exclusions.",
+    syndication_action_group_too_large: "This group exceeds the 2,000-member action limit.",
+  };
+
+  function editorialError(error) {
+    return message(EDITORIAL_ERRORS[error.message] || error.message, "error");
+  }
+
+  function openEditorialPreview(id, title, keeper) {
+    const label = keeper ? "Keep selected article; reject other Pending copies" : "Reject all Pending copies";
+    const target = editorialDialog(label, `<p>${esc(title)}</p>
+      ${keeper ? `<p>Keep ${esc(keeper.publisher)} · ${esc(keeper.title)} · ${esc(STATUS_LABELS[keeper.status])}</p>` : ""}
+      <form class="media-syndication-form"><label class="media-field"><span>Reason for rejection</span><textarea name="rationale" required maxlength="500"></textarea></label>
+        ${keeper ? "" : '<label><input type="checkbox" name="future"> Reject future matching Pending copies of this story for the next 7 days</label>'}
+        <div><button type="submit" class="media-button">Preview whole-group scope</button></div>
+        <div role="status" data-editorial-output></div></form>`);
+    const form = target.querySelector("form");
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const values = new FormData(form);
+      const output = target.querySelector("[data-editorial-output]");
+      const button = form.querySelector("button");
+      button.disabled = true;
+      output.textContent = "Reading current whole-group scope…";
+      try {
+        const preview = await request(`syndication/${id}/editorial/preview`, { method: "POST", body: {
+          keeper_id: keeper?.id ?? null, future_rejection: values.get("future") === "on",
+          rationale: String(values.get("rationale")).trim(),
+        } });
+        if (!target.isConnected) return;
+        showEditorialConfirmation(target, preview, label);
+      } catch (error) {
+        output.innerHTML = editorialError(error);
+        button.disabled = false;
+      }
+    });
+  }
+
+  function showEditorialConfirmation(target, preview, label) {
+    const { action, keeper, title } = preview;
+    const scope = action.scope;
+    target.innerHTML = `<p><strong>${esc(title)}</strong></p>
+      <p>Reject <strong>${action.target_count}</strong> eligible Pending articles across the whole group, including rows outside current filters and member pages.</p>
+      <p>${scope.total} group members · ${esc(syndicationCounts(scope.statuses))}</p>
+      <p>Excluded from rejection: ${scope.total - action.target_count} · ${scope.pending_different_reporting} Pending articles reviewed as different reporting${scope.pending_without_peer ? ` · ${scope.pending_without_peer} Pending articles without another eligible publisher domain` : ""}.</p>
+      ${keeper ? `<p>Keep <a href="${esc(keeper.canonical_url)}" target="_blank" rel="noopener noreferrer">${esc(keeper.publisher)} · ${esc(keeper.title)}</a> in its current ${esc(STATUS_LABELS[keeper.status])} status. Public News representative stays as recorded.</p>` : ""}
+      ${action.future_rejection ? `<p><strong>Future copies:</strong> Activate on confirmation. Expires seven days after activation (UTC). Projected expiry ${esc(formatUtcDateTime(preview.projected_rule_expiry))}. Eligible new exact-title copies from other publishers that would ordinarily enter Pending will be rejected.</p>` : ""}
+      <p>Reason: ${esc(action.rationale)}. Confirm by ${esc(formatUtcDateTime(action.preview_expires_at))}.</p>
+      <div class="media-actions"><button type="button" class="media-button media-button--primary" data-confirm-editorial${action.target_count || action.future_rejection ? "" : " disabled"}>Confirm whole-group rejection</button>
+      <button type="button" class="media-button" data-cancel-editorial>Cancel</button></div>
+      <div role="status" data-editorial-output></div>`;
+    const path = `syndication/${action.group_id}/editorial/${action.id}`;
+    const dialog = target.closest("dialog");
+    const close = dialog.querySelector("[data-editorial-close]");
+    const cancel = target.querySelector("[data-cancel-editorial]");
+    const button = target.querySelector("[data-confirm-editorial]");
+    cancel.addEventListener("click", () => dialog.close());
+    button.addEventListener("click", async () => {
+      const blockEscape = event => event.preventDefault();
+      dialog.addEventListener("cancel", blockEscape);
+      close.disabled = cancel.disabled = button.disabled = true;
+      target.querySelector("[data-editorial-output]").textContent = "Submitting confirmation…";
+      try {
+        const result = await request(`${path}/confirm`, { method: "POST", body: { confirm_entire_group: true } });
+        if (target.isConnected) void runEditorialAction(target, result.action, label);
+      } catch (error) {
+        if (!target.isConnected) return;
+        target.querySelector("[data-editorial-output]").innerHTML = editorialError(error);
+        cancel.disabled = button.disabled = false;
+      } finally {
+        dialog.removeEventListener("cancel", blockEscape);
+        close.disabled = false;
+      }
+    });
+  }
+
+  function progressText(op) {
+    return `${op.committed} rejected · ${op.conflicted} conflicted · ${op.remaining} remaining`;
+  }
+
+  async function runEditorialAction(target, op, title) {
+    const path = `syndication/${op.group_id}/editorial/${op.id}`;
+    const dialog = target.closest("dialog");
+    target.innerHTML = `<p role="status" data-operation-progress></p>
+      ${op.rule_expires_at ? `<p>Confirmed future rejection window ends ${esc(formatUtcDateTime(op.rule_expires_at))}. Manage the rule under Syndication actions and future rejection rules.</p>` : ""}
+      <div data-operation-result></div>`;
+    const progress = target.querySelector("[data-operation-progress]");
+    const result = target.querySelector("[data-operation-result]");
+    const render = () => {
+      progress.textContent = `${progressText(op)} · ${op.scope.total - op.target_count} excluded`;
+    };
+    render();
+    try {
+      while (op.remaining && dialog.open && target.isConnected) {
+        const response = await request(`${path}/advance`, { method: "POST", body: { after_id: op.after_id } });
+        if (response.action.after_id <= op.after_id && response.action.remaining) {
+          throw new Error("The action did not advance. Reload progress to resume.");
+        }
+        op = response.action;
+        render();
+      }
+      if (!op.remaining) result.innerHTML = message(op.conflicted
+        ? "Finished with conflicts. Review the remaining articles before making another decision."
+        : "Confirmed action complete.", op.conflicted ? "" : "success");
+    } catch (error) {
+      result.innerHTML = `${editorialError(error)}<button class="media-button" data-resume-editorial>Reload progress and resume</button>`;
+      result.querySelector("button").addEventListener("click", () => void resumeEditorialAction(op.group_id, op.id, title));
+    } finally {
+      articleDetailCache.clear();
+      void refreshArticleTable();
+      if (syndication.group?.group.id === op.group_id &&
+          state.root.querySelector("[data-syndication-panel]")?.open) {
+        void loadSyndicationDetail(op.group_id);
+      }
+      if (state.root.querySelector("[data-editorial-activity]")?.open) void loadEditorialActivity();
+    }
+  }
+
+  async function resumeEditorialAction(id, actionId, title) {
+    const target = editorialDialog(title, '<p role="status">Reading saved progress…</p>');
+    try {
+      const data = await request(`syndication/${id}/editorial/${actionId}`);
+      if (target.isConnected && target.closest("dialog").open) void runEditorialAction(target, data.action, title);
+    } catch (error) { target.innerHTML = editorialError(error); }
+  }
+
+  function openRuleChange(rule, action) {
+    const renewing = action === "renew";
+    const title = renewing ? "Renew future rejection rule" : "Cancel future rejection rule";
+    const target = editorialDialog(title, `<p>${esc(rule.title)}</p>
+      <p>${renewing ? "Starts a new seven-day UTC window from confirmation for eligible newly discovered Pending copies."
+        : "Stops future automatic rejections under this rule. Previous rejections remain in editorial history."}</p>
+      <form class="media-syndication-form">
+        ${renewing ? '<label class="media-field"><span>Reason for renewal</span><textarea name="rationale" required maxlength="500"></textarea></label>' : ""}
+        <div><button type="submit" class="media-button media-button--primary">${esc(title)}</button></div>
+        <div role="status"></div></form>`);
+    const requestId = crypto.randomUUID();
+    target.querySelector("form").addEventListener("submit", async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const button = form.querySelector("button");
+      button.disabled = true;
+      const body = { action, rule_id: rule.id, confirm: true };
+      if (renewing) {
+        body.rationale = String(new FormData(form).get("rationale")).trim();
+        body.expected_state = rule.state;
+        body.expected_ended_at = rule.ended_at;
+      }
+      try {
+        await request(`syndication/${rule.group_id}/editorial/rules`, { method: "POST", body, headers: { "Idempotency-Key": requestId } });
+        target.innerHTML = message(renewing ? "Rule renewed." : "Rule cancelled.", "success");
+        void loadEditorialActivity();
+        if (syndication.group?.group.id === rule.group_id) void loadEditorialActivity(rule.group_id);
+      } catch (error) {
+        form.querySelector("[role=status]").innerHTML = editorialError(error);
+        button.disabled = false;
+      }
+    });
+  }
+
+  function bindEditorialActivity(target, data, navigate, cursors) {
+    const actions = data.actions || [];
+    const rules = data.rules || [];
+    const ruleRows = rules.map(rule => `<li><strong>${esc(rule.title)}</strong> · ${esc(rule.state)} · ${rule.applied_count} applied
+        <span class="media-subtext">Activated ${esc(formatUtcDateTime(rule.activated_at))} · expires ${esc(formatUtcDateTime(rule.expires_at))} · ${rule.reference_count} references</span>
+        <span class="media-subtext">${esc(rule.actor_type.replaceAll("_", " "))} · ${esc(rule.rationale)}</span>
+        ${rule.blocked_reason ? `<span class="media-subtext">Matches return to normal policy · ${rule.blocked_reason === "stale_references" ? "reference metadata changed" : "different reporting recorded"}</span>` : ""}
+        ${rule.ended_at ? `<span class="media-subtext">Ended ${esc(formatUtcDateTime(rule.ended_at))} · ${esc(rule.ended_by.replaceAll("_", " "))}</span>` : ""}
+        ${rule.state === "active" ? `<button class="media-button" data-cancel-rule="${esc(rule.id)}">Cancel rule</button>` : ""}
+        ${rule.latest && !rule.blocked_reason ? `<button class="media-button" data-renew-rule="${esc(rule.id)}">Renew for seven days</button>` : ""}</li>`);
+    target.innerHTML = `<h4>Group rejection actions</h4>${actions.length ? `<ul>${actions.map(op =>
+      `<li><strong>${esc(op.title)}</strong> · ${esc(progressText(op))} <button class="media-button" data-resume-action="${esc(op.id)}">${op.remaining ? "Resume action" : "View outcome"}</button></li>`).join("")}</ul>` : "<p>No confirmed group actions.</p>"}
+      ${data.actions_next ? '<button class="media-button" data-more-actions>Older actions</button>' : ""}
+      ${cursors.actions_before ? '<button class="media-button" data-first-actions>Newest actions</button>' : ""}
+      <h4>Future rejection rules</h4>${ruleRows.length ? `<ul>${ruleRows.join("")}</ul>` : "<p>No rules recorded.</p>"}
+      ${data.rules_next ? '<button class="media-button" data-more-rules>Older rules</button>' : ""}
+      ${cursors.rules_before ? '<button class="media-button" data-first-rules>Newest rules</button>' : ""}`;
+    target.querySelector("[data-more-actions]")?.addEventListener("click", () => navigate({ ...cursors, actions_before: data.actions_next }));
+    target.querySelector("[data-first-actions]")?.addEventListener("click", () => navigate({ ...cursors, actions_before: null }));
+    target.querySelector("[data-more-rules]")?.addEventListener("click", () => navigate({ ...cursors, rules_before: data.rules_next }));
+    target.querySelector("[data-first-rules]")?.addEventListener("click", () => navigate({ ...cursors, rules_before: null }));
+    target.querySelectorAll("[data-resume-action]").forEach(button => button.addEventListener("click", () => {
+      const op = actions.find(item => item.id === button.dataset.resumeAction);
+      void resumeEditorialAction(op.group_id, op.id, op.title);
+    }));
+    target.querySelectorAll("[data-cancel-rule], [data-renew-rule]").forEach(button => button.addEventListener("click", () => {
+      const rule = rules.find(item => item.id === (button.dataset.cancelRule || button.dataset.renewRule));
+      openRuleChange(rule, button.dataset.cancelRule ? "cancel" : "renew");
+    }));
+  }
+
+  async function loadEditorialActivity(groupId = null, cursors = {}) {
+    const target = groupId === null ? state.root.querySelector("[data-editorial-content]")
+      : state.root.querySelector("[data-group-editorial-activity] > div");
+    if (!target) return;
+    const params = new URLSearchParams();
+    Object.entries(cursors).forEach(([key, value]) => { if (value) params.set(key, String(value)); });
+    target.setAttribute("aria-busy", "true");
+    try {
+      const data = await request(groupId === null ? "syndication/editorial" : `syndication/${groupId}/editorial`, { params });
+      if (!target.isConnected) return;
+      bindEditorialActivity(target, data, page => void loadEditorialActivity(groupId, page), cursors);
+      if (groupId !== null) return;
+      const diagnostics = document.createElement("details");
+      diagnostics.innerHTML = '<summary>Pending syndication index diagnostics</summary><div></div>';
+      target.append(diagnostics);
+      diagnostics.addEventListener("toggle", () => {
+        if (diagnostics.open && !diagnostics.dataset.loaded) {
+          diagnostics.dataset.loaded = "true";
+          void loadSyndicationDiagnostics(diagnostics.querySelector("div"));
+        }
+      });
+    } catch (error) { target.innerHTML = editorialError(error); }
+    finally { target.removeAttribute("aria-busy"); }
+  }
+
+  async function loadSyndicationDiagnostics(target, after = 0, through = null) {
+    target.textContent = "Reading a bounded Pending diagnostics page…";
+    try {
+      const params = new URLSearchParams({ status: "pending", after: String(after) });
+      if (through !== null) params.set("through_id", String(through));
+      const data = await request("syndication/metadata-diagnostics", { params });
+      target.innerHTML = `<p>${data.gaps.length} eligible gaps in ${data.considered} Pending records checked on this page.</p>
+        ${data.gaps.length ? `<ul>${data.gaps.map(gap => `<li>${gap.article_id} · ${esc(gap.reason)} · ${esc(gap.title)}</li>`).join("")}</ul>` : ""}
+        ${!data.complete ? '<button class="media-button">Next diagnostics page</button>' : ""}`;
+      target.querySelector("button")?.addEventListener("click", () =>
+        void loadSyndicationDiagnostics(target, data.next_after, data.through_id));
+    } catch (error) { target.innerHTML = editorialError(error); }
   }
 
   const syndication = { after: 0, view: "open", group: null, memberAfter: 0, historyAfter: 0,
@@ -857,6 +1245,7 @@
         <p>${esc(data.text_comparison_reason)} Confirm same text is unavailable. Open the publisher links below to review the reporting manually.</p>
         ${data.needs_representative_review ? message("Representative needs review. It is ineligible or its comparison evidence changed; confirmed secondary copies fail open to normal News eligibility.", "error") : ""}
         ${data.representative ? `<p>Current preferred publication: ${publisherReviewLink(data.representative.canonical_url, data.representative.title)} · ${esc(data.representative.publisher)} · ${esc(data.representative.status)}</p>` : ""}
+        <details data-group-editorial-activity><summary>Group rejection actions and future rules</summary><div></div></details>
         <label class="media-field"><span>Comparison representative / preferred publication</span><select data-syndication-representative><option value="">Choose explicitly</option>${[...representatives.values()].map(m => `<option value="${m.id}"${g.representative_article_id === m.id ? " selected" : ""}>${esc(m.publisher)} · ${esc(m.title)} · ${esc(m.status)}</option>`).join("")}</select></label>
         <p>Choosing a different representative resets every earlier relationship and suppression in this group. Save explicitly below to apply the choice. Pending, Hidden and Rejected representatives never become public through this workflow.</p>
         <div class="media-syndication__members">${members.map(m => `<section class="media-syndication__member" data-syndication-member="${m.id}"><h5>${esc(m.title)}</h5>
@@ -864,6 +1253,7 @@
           <p>Original URL: ${publisherReviewLink(m.original_url)}${m.original_url !== m.canonical_url ? `<br>Canonical URL: ${publisherReviewLink(m.canonical_url)}` : ""}</p>
           <p>Published: ${esc(formatPublishedDateTime(m.published_at))} · Discovered: ${esc(formatUtcDateTime(m.discovered_at))}</p>
           <p data-syndication-date>${esc(syndicationDateEvidence(m, data.representative))}</p>
+          ${m.different_reporting ? "<p>A recorded different-reporting relationship excludes this article from whole-group rejection.</p>" : ""}
           <p>Recorded classification: ${esc(SYNDICATION_CLASS_LABELS[m.classification] || "Candidate / unverified")}${m.classification && !m.decision_current ? " · stale metadata; review again" : ""}. ${m.public_suppressed ? "Suppressed from public News while the representative remains eligible." : "Normal editorial visibility applies."}</p>
           ${m.rationale ? `<p>Review note: ${esc(m.rationale)} · ${esc(m.evidence_type)} · ${esc(formatUtcDateTime(m.reviewed_at))}</p>` : ""}
           <form data-syndication-form><label class="media-field"><span>Relationship to selected representative</span><select name="classification">${Object.entries(SYNDICATION_CLASS_LABELS).map(([value, label]) => `<option value="${value}"${m.decision_current && m.classification === value ? " selected" : ""}>${esc(label)}</option>`).join("")}<option value="confirmed_same_text" disabled>Confirm same text — comparison unavailable</option></select></label>
@@ -873,6 +1263,10 @@
           <p data-syndication-eligibility></p><button class="media-button" type="submit">Save relationship and visibility</button><button class="media-button" type="button" data-syndication-undo>Undo / review again</button></form></section>`).join("")}</div>
         <div class="media-actions"><button class="media-button" data-syndication-members-start>First members</button>${data.next_after !== null ? `<button class="media-button" data-syndication-members-next>More members (group continues)</button>` : ""}<button class="media-button" data-syndication-reset>Undo all group decisions and preference</button></div>
         <details><summary>Audited review and reversal history</summary>${(data.history || []).map(e => `<div class="media-syndication__history"><strong>${esc(e.action)} · revision ${esc(e.revision)} · ${esc(e.actor_type)} · ${esc(formatUtcDateTime(e.created_at))}</strong><pre>${esc(e.before_json)}</pre><pre>${esc(e.after_json)}</pre></div>`).join("") || "No operator decisions recorded."}${data.history_next_after !== null ? `<button class="media-button" data-syndication-history-next>More history</button>` : ""}</details><div role="status" data-syndication-feedback></div>`;
+      const activity = target.querySelector("[data-group-editorial-activity]");
+      activity.addEventListener("toggle", () => {
+        if (activity.open) void loadEditorialActivity(id);
+      });
       const select = target.querySelector("[data-syndication-representative]");
       const updateEligibility = () => target.querySelectorAll("[data-syndication-member]").forEach(section => {
         const m = members.find(member => member.id === Number(section.dataset.syndicationMember));
@@ -949,6 +1343,14 @@
   }
 
   function bindArticleEvents() {
+    state.root.querySelector("[data-editorial-activity]")?.addEventListener("toggle", event => {
+      if (event.currentTarget.open) void loadEditorialActivity();
+    });
+    state.root.querySelector("[data-group-syndicated]")?.addEventListener("change", event => {
+      state.groupSyndicated = event.target.checked;
+      clearArticleSelection();
+      void refreshArticleTable();
+    });
     state.root.querySelector("[data-syndication-panel]")?.addEventListener("toggle", event => {
       if (event.currentTarget.open && !event.currentTarget.dataset.loaded) {
         event.currentTarget.dataset.loaded = "true";
@@ -965,6 +1367,7 @@
     state.root.querySelector("[data-table-search]")?.addEventListener("submit", event => { event.preventDefault(); state.filters.q = String(new FormData(event.currentTarget).get("q") || "").trim(); clearArticleSelection(); void refreshArticleTable(); });
     state.root.querySelector("[data-clear-filters]")?.addEventListener("click", () => {
       state.filters = { status: new Set(["pending"]), source: new Set(), author: new Set(), hasImage: "", titleState: new Set(), q: "", sort: "published_desc" };
+      state.groupSyndicated = null;
       clearArticleSelection();
       syncArticleFilterControls();
       const authorSearch = state.root.querySelector("[data-author-search]");
@@ -976,7 +1379,7 @@
     });
     state.root.querySelector("[data-article-sort]")?.addEventListener("change", event => { state.filters.sort = event.target.value; clearArticleSelection(); void refreshArticleTable(); });
     state.root.querySelectorAll("[data-filter]").forEach(input => input.addEventListener("change", event => {
-      const set = state.filters[event.target.dataset.filter]; event.target.checked ? set.add(event.target.value) : set.delete(event.target.value); clearArticleSelection(); void refreshArticleTable();
+      const set = state.filters[event.target.dataset.filter]; event.target.checked ? set.add(event.target.value) : set.delete(event.target.value); clearArticleSelection(); syncArticleFilterControls(); void refreshArticleTable();
     }));
     state.root.querySelectorAll("[data-filter-radio]").forEach(input => input.addEventListener("change", event => { state.filters[event.target.dataset.filterRadio] = event.target.value; clearArticleSelection(); void refreshArticleTable(); }));
     state.root.querySelector("[data-author-search]")?.addEventListener("input", event => {
@@ -988,6 +1391,7 @@
   }
 
   function bindArticleTableEvents() {
+    bindSyndicationGroupRows();
     state.root.querySelector("[data-load-more-articles]")?.addEventListener("click", () => void refreshArticleTable(true));
     state.root.querySelector("[data-select-all]")?.addEventListener("change", event => {
       const ids = state.articles.map(article => String(article.id));

@@ -624,3 +624,9 @@ button.media-save-state { cursor: pointer; }
 .media-syndication__member textarea { width: 100%; box-sizing: border-box; }
 .media-syndication__history { border-top: 1px solid var(--border-color, #cad3d9); padding-block: .75rem; }
 .media-syndication__history pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .75rem; }
+
+.media-syndication-row > td { background: var(--panel-bg, #edf4f8); }
+.media-syndication-row .media-actions { margin-top: .4rem; }
+.media-syndication-member-nav td { padding-block: .5rem; }
+.media-syndication-form { display: grid; gap: .75rem; }
+.media-syndication-form textarea { width: 100%; box-sizing: border-box; }
