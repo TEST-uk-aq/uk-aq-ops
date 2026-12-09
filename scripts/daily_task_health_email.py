@@ -478,6 +478,22 @@ def oauth_token() -> str:
     return token
 
 
+def smtp_response_code(exc: Exception) -> int | None:
+    code = None
+    if isinstance(exc, smtplib.SMTPResponseException):
+        code = exc.smtp_code
+    elif isinstance(exc, smtplib.SMTPRecipientsRefused):
+        # This report has one envelope recipient. Never include its address or reply text.
+        code = next((code for code, _ in exc.recipients.values()), None)
+    return code if type(code) is int and 200 <= code <= 599 else None
+
+
+def smtp_diagnostic(exc: Exception) -> str:
+    code = smtp_response_code(exc)
+    name = type(exc).__name__
+    return f"({name}, SMTP {code})" if code is not None else f"({name})"
+
+
 def send(subject: str, plain: str, body: str, report_day: date, report_type: str) -> None:
     if os.environ.get("UK_AQ_HEALTH_EMAIL_SEND_ENABLED", "").lower() != "true":
         raise ValueError("UK_AQ_HEALTH_EMAIL_SEND_ENABLED must explicitly be true")
@@ -494,23 +510,86 @@ def send(subject: str, plain: str, body: str, report_day: date, report_type: str
                                    domain=sender.split("@", 1)[1])
     msg.set_content(plain)
     msg.add_alternative(body, subtype="html")
+
+    message = msg.as_bytes(policy=msg.policy.clone(linesep="\r\n"))
+    # Dot-stuff the message and terminate DATA so its final acknowledgement can be tracked.
+    payload = re.sub(rb"(?m)^\.", b"..", message)
+    if not payload.endswith(b"\r\n"):
+        payload += b"\r\n"
+    payload += b".\r\n"
+
+    connection = None
+    stage = "connection"
+    data_started = False
     try:
-        with smtplib.SMTP(host=SMTP_RELAY_HOST, port=587, timeout=35) as connection:
-            connection.ehlo()
-            if not connection.has_extn("starttls"):
-                raise RuntimeError("SMTP STARTTLS is unavailable")
-            connection.starttls(context=ssl.create_default_context())
-            connection.ehlo()
-            if "XOAUTH2" not in connection.esmtp_features.get("auth", "").upper().split():
-                raise RuntimeError("SMTP XOAUTH2 is unavailable")
-            connection.auth(
-                "XOAUTH2",
-                lambda challenge=None: f"user={username}\x01auth=Bearer {token}\x01\x01",
-                initial_response_ok=True,
-            )
-            connection.send_message(msg, from_addr=sender, to_addrs=[recipient])
-    except (OSError, smtplib.SMTPException):
-        raise RuntimeError("SMTP submission failed or has an uncertain result") from None
+        connection = smtplib.SMTP(host=SMTP_RELAY_HOST, port=587, timeout=35)
+        stage = "initial EHLO"
+        code, reply = connection.ehlo()
+        if code != 250:
+            raise smtplib.SMTPHeloError(code, reply)
+        stage = "STARTTLS negotiation"
+        connection.starttls(context=ssl.create_default_context())
+        stage = "post-TLS EHLO"
+        code, reply = connection.ehlo()
+        if code != 250:
+            raise smtplib.SMTPHeloError(code, reply)
+        stage = "XOAUTH2 capability check"
+        if "XOAUTH2" not in connection.esmtp_features.get("auth", "").upper().split():
+            raise smtplib.SMTPNotSupportedError()
+        stage = "XOAUTH2 authentication"
+        credentials = f"user={username}\x01auth=Bearer {token}\x01\x01"
+        connection.auth(
+            "XOAUTH2",
+            lambda challenge=None: credentials if challenge is None else "",
+            initial_response_ok=True,
+        )
+
+        stage = "MAIL FROM (sender)"
+        options = [f"size={len(message)}"] if connection.has_extn("size") else []
+        code, reply = connection.mail(sender, options)
+        if code != 250:
+            raise smtplib.SMTPSenderRefused(code, reply, sender)
+        stage = "RCPT TO (recipient)"
+        code, reply = connection.rcpt(recipient)
+        if code not in (250, 251):
+            raise smtplib.SMTPRecipientsRefused({recipient: (code, reply)})
+        stage = "DATA command"
+        code, reply = connection.docmd("DATA")
+        if code != 354:
+            raise smtplib.SMTPDataError(code, reply)
+        stage = "message submission and acceptance"
+        # A write failure may have occurred after the relay received the DATA terminator.
+        data_started = True
+        connection.send(payload)
+        code, reply = connection.getreply()
+        if code != 250:
+            raise smtplib.SMTPDataError(code, reply)
+    except (OSError, ValueError) as exc:
+        code = smtp_response_code(exc)
+        if isinstance(exc, (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused,
+                            smtplib.SMTPDataError)) and code is not None and code >= 400:
+            outcome = "submission explicitly rejected"
+        elif data_started:
+            outcome = "submission outcome uncertain"
+        else:
+            outcome = "failed before message submission"
+        raise RuntimeError(f"SMTP {outcome} during {stage} {smtp_diagnostic(exc)}") from None
+    else:
+        # The relay has accepted DATA. Treat shutdown errors only as warnings.
+        try:
+            code, reply = connection.docmd("QUIT")
+            if code != 221:
+                raise smtplib.SMTPResponseException(code, reply)
+        except (OSError, ValueError) as exc:
+            print(f"SMTP connection shutdown warning after acceptance (QUIT) {smtp_diagnostic(exc)}",
+                  file=sys.stderr)
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except (OSError, ValueError) as exc:
+                print(f"SMTP connection shutdown warning (close) {smtp_diagnostic(exc)}",
+                      file=sys.stderr)
 
 
 def main() -> int:
@@ -578,7 +657,7 @@ def main() -> int:
           ))
     if args.send:
         send(subject, plain, body, report_day, args.report_type)
-        print("Daily Task Health SMTP submission accepted")
+        print("Daily Task Health SMTP submission accepted (SMTP 250). Inbox delivery is unverified.")
     else:
         print("Preview only: no email sent")
     return 0
