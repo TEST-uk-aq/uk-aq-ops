@@ -14,7 +14,7 @@ import {
   validateObservationHistoryExactLeafIndexV3LatestRegistry,
 } from "../shared/uk_aq_observation_history_exact_leaf_index_v3.mjs";
 import { encodeObservationHistoryIndexV3Json } from "../shared/uk_aq_observation_history_index_v3.mjs";
-import { r2GetObject, sha256Hex } from "../shared/r2_sigv4.mjs";
+import { isTerminalPruneR2Error, r2GetObject, sha256Hex } from "../shared/r2_sigv4.mjs";
 import { exactLeafFormatV3 } from "../shared/uk_aq_observation_history_exact_leaf_format_v3.mjs";
 import { verifySelectedExactOnlyRejectionMetadataV3 } from "../shared/uk_aq_observation_history_exact_only_consumer_v3.mjs";
 
@@ -272,7 +272,8 @@ async function inspectPruneFrozenConnectorSnapshot({
       });
     }
   } catch (error) {
-    if (error instanceof PruneCommittedHistoryGuardError) throw error;
+    if (error instanceof PruneCommittedHistoryGuardError || isTerminalPruneR2Error(error) ||
+        error?.code === "PHASE_B_HISTORY_BUDGET_EXHAUSTED") throw error;
     throw new Error(`complete replacement authority cannot be authenticated: ${error instanceof Error ? error.message : String(error)}`);
   }
   throw new PruneCommittedHistoryGuardError({
@@ -289,7 +290,8 @@ export async function admitPruneFrozenConnectorSnapshot(args) {
   try {
     return await inspectPruneFrozenConnectorSnapshot(args);
   } catch (error) {
-    if (error instanceof PruneCommittedHistoryGuardError) throw error;
+    if (error instanceof PruneCommittedHistoryGuardError || isTerminalPruneR2Error(error) ||
+        error?.code === "PHASE_B_HISTORY_BUDGET_EXHAUSTED") throw error;
     throw new PruneCommittedHistoryGuardError({
       dayUtc: args.dayUtc,
       connectorId: args.connectorId,

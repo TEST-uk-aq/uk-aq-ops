@@ -334,3 +334,141 @@ test("r2PutObject does not retry ordinary non-retryable client failures", async 
     restoreSleep();
   }
 });
+
+test("Prune ordinary PUT and GET retry only the DNS 1001 response and replay exact PUT intent", async (t) => {
+  const { r2HeadObject, r2ListObjectsV2, r2PutObjectConditional, sha256Hex } =
+    await import("../workers/shared/r2_sigv4.mjs");
+  const dns = () => new Response("<h1><span>Error</span> <span class='code'> 1001 </span></h1><p>DNS\n resolution error</p>", {
+    status: 409, headers: { "content-type": "text/html; charset=utf-8" },
+  });
+  const body = Buffer.from("original exact JSON bytes");
+  const sha256 = sha256Hex(body);
+  const wire = [];
+  const diagnostics = [];
+  let calls = 0;
+  let respond;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls++;
+    wire.push({ url, body: init.body && Buffer.from(init.body), checksum: init.headers["x-amz-checksum-sha256"],
+      type: init.headers["content-type"] });
+    return respond();
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  async function advance(ms) {
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(ms);
+  }
+  const r2 = { ...TEST_R2_CONFIG, prune_retry: {
+    admit: () => true, assertOwned: async () => {}, log: event => diagnostics.push(event),
+  } };
+  const key = "history/index/manifest.json";
+  const put = () => r2PutObject({ r2, key, body, sha256, content_type: "application/json" });
+  respond = () => calls < 5 ? dns() : new Response("", { headers: { etag: '"ok"' } });
+  const writing = put();
+  for (const delay of [5000, 15000, 30000, 60000]) await advance(delay);
+  await writing;
+  assert.equal(calls, 5);
+  assert.deepEqual(diagnostics.filter(event => event.outcome === "retrying").map(event => event.delay_ms),
+    [5000, 15000, 30000, 60000]);
+  for (const attempt of wire) assert.deepEqual(attempt, wire[0]);
+  assert.equal(diagnostics[0].reason, "cloudflare_dns_1001");
+  assert.equal(diagnostics.at(-1).outcome, "succeeded");
+
+  calls = 0;
+  respond = () => calls === 1 ? dns() : new Response("data");
+  const reading = r2GetObject({ r2, key });
+  await advance(5000);
+  assert.equal((await reading).body.toString(), "data");
+  assert.equal(calls, 2);
+
+  for (const response of [
+    () => new Response("<Code>OperationAborted</Code>", { status: 409, headers: { "content-type": "application/xml" } }),
+    () => new Response("<p>Error in a job with code <span>1001</span></p><p>DNS resolution error</p>",
+      { status: 409, headers: { "content-type": "text/html" } }),
+  ]) {
+    calls = 0;
+    respond = response;
+    await assert.rejects(put, /PUT failed \(409\)/);
+    assert.equal(calls, 1);
+  }
+
+  calls = 0;
+  respond = () => calls === 1 ? new Response("", { status: 503 }) : new Response("<ListBucketResult/>");
+  const listing = r2ListObjectsV2({ r2, prefix: "history/index/" });
+  await advance(5000);
+  assert.deepEqual((await listing).entries, []);
+  assert.equal(calls, 2);
+
+  calls = 0;
+  respond = dns;
+  await assert.rejects(() => r2HeadObject({ r2, key }), { status: 409 });
+  assert.equal(calls, 1);
+
+  calls = 0;
+  await assert.rejects(() => r2PutObjectConditional({ r2, key, body, if_none_match: "*" }),
+    { code: "R2_WRITE_AMBIGUOUS", status: 409 });
+  assert.equal(calls, 1);
+});
+
+test("Prune retries require time and the same original operation after the wait", async (t) => {
+  const { r2PutObjectIfChanged } = await import("../workers/shared/uk_aq_r2_history_index.mjs");
+  const { PRUNE_R2_REQUEST_WORST_CASE_DURATION_MS } = await import("../workers/shared/r2_sigv4.mjs");
+  assert.equal(PRUNE_R2_REQUEST_WORST_CASE_DURATION_MS, 260_000);
+  let calls = 0;
+  let now = 0;
+  let lost = false;
+  let sleepOverrun = 0;
+  let remaining = 285_001;
+  const lockLoss = new Error("original operation lost");
+  const admission = [];
+  const diagnostics = [];
+  const r2 = { ...TEST_R2_CONFIG, prune_retry: {
+    admit: ({ allowanceMs, lockChecks }) => {
+      admission.push(allowanceMs);
+      return now + allowanceMs + lockChecks * 5000 < remaining;
+    },
+    assertOwned: async () => { if (lost) throw lockLoss; },
+    log: event => diagnostics.push(event),
+  } };
+  const setTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 5000) { now += delay + sleepOverrun; callback(...args); return 0; }
+    return setTimeout(callback, delay, ...args);
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    remaining = 120_000;
+    return new Response("", { status: 503 });
+  });
+  const key = "history/index/manifest.json";
+  const put = () => r2PutObject({ r2, key, body: Buffer.from("data") });
+  await assert.rejects(put, /PUT failed \(503\)/);
+  assert.equal(admission[0], 260_000);
+  assert.equal(calls, 1);
+  assert.equal(now, 0);
+  assert.equal(diagnostics.at(-1).outcome, "retry_not_admitted");
+
+  remaining = 285_001;
+  calls = 0;
+  sleepOverrun = 60_000;
+  globalThis.fetch = async () => { calls++; return new Response("", { status: 503 }); };
+  await assert.rejects(put, /PUT failed \(503\)/);
+  assert.equal(now, 65_000);
+  assert.equal(calls, 1);
+  assert.equal(diagnostics.at(-1).outcome, "retry_not_admitted");
+
+  remaining = 285_001;
+  calls = 0;
+  now = 0;
+  sleepOverrun = 0;
+  globalThis.fetch = async () => { calls++; lost = true; return new Response("", { status: 503 }); };
+  await assert.rejects(put, error => error === lockLoss);
+  assert.equal(now, 5000);
+  assert.equal(calls, 1);
+  assert.equal(diagnostics.at(-1).outcome, "authority_lost");
+
+  calls = 0;
+  now = 0;
+  await assert.rejects(() => r2PutObjectIfChanged({ r2, key, body: Buffer.from("data") }), error => error === lockLoss);
+  assert.equal(calls, 0);
+});

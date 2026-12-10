@@ -82,7 +82,7 @@ export async function r2PutObjectIfChanged({
       }
     }
   } catch (error) {
-    if (typeof verifyExisting === "function") throw error;
+    if (r2?.prune_retry || typeof verifyExisting === "function") throw error;
     // HEAD failure is non-fatal — treat as "unknown" and proceed to PUT.
   }
 

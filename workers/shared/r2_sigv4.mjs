@@ -24,6 +24,18 @@ export const R2_REQUEST_WORST_CASE_DURATION_MS =
 export const R2_CHECKSUM_PUT_HEAD_WORST_CASE_DURATION_MS =
   // One complete checksum-aware object is PUT followed by HEAD verification.
   (2 * R2_REQUEST_WORST_CASE_DURATION_MS) + R2_PUBLICATION_SAFETY_MARGIN_MS;
+const PRUNE_R2_RETRY_DELAYS_MS = Object.freeze([5_000, 15_000, 30_000, 60_000]);
+export const PRUNE_R2_REQUEST_MAX_ATTEMPTS = PRUNE_R2_RETRY_DELAYS_MS.length + 1;
+export const PRUNE_R2_REQUEST_WORST_CASE_DURATION_MS =
+  PRUNE_R2_REQUEST_MAX_ATTEMPTS * R2_REQUEST_TIMEOUT_MS
+  + PRUNE_R2_RETRY_DELAYS_MS.reduce((sum, delayMs) => sum + delayMs, 0);
+
+export function isTerminalPruneR2Error(error) {
+  return error?.pruneR2Failure === true ||
+    error?.code === "UK_AQ_PRUNE_ORIGINAL_OPERATION_LOST" ||
+    error?.code === "UK_AQ_OBSERVATIONS_GLOBAL_OPERATION_LOCK_LOST";
+}
+
 const R2_REQUEST_ERROR_CAUSE_MAX_DEPTH = 8;
 const R2_RETRYABLE_ERROR_CODES = new Set([
   "ECONNABORTED",
@@ -313,6 +325,22 @@ function isCloudflareR2Dns1001(response, errorText) {
     && /<span>\s*1001\s*<\/span>/i.test(errorText || "");
 }
 
+function isPruneCloudflareDns1001(response, errorText) {
+  if (response.status !== 409 ||
+      !/^text\/html(?:\s*;|$)/i.test((response.headers.get("content-type") || "").trim())) {
+    return false;
+  }
+  const visible = errorText?.replace(/<[^>]*>/g, " ").replace(/(?:&nbsp;|&#160;)/gi, " ");
+  return /\bError\s+1001\b/i.test(visible || "") &&
+    /\bDNS\s+resolution\s+error\b/i.test(visible || "");
+}
+
+function pruneHttpError(method, target, status, reason) {
+  return Object.assign(new Error(`R2 ${method} failed (${status}) ${target}: ${reason}`), {
+    status, code: `HTTP_${status}`, pruneR2Failure: status !== 404,
+  });
+}
+
 function r2RequestErrorField(error, field) {
   try {
     const value = error?.[field];
@@ -389,64 +417,121 @@ async function fetchR2WithRetry({
   consumeResponse = null,
   maxAttempts = R2_REQUEST_MAX_ATTEMPTS,
   assertHeld = null,
+  pruneRetry = null,
+  key = null,
+  operation = method,
 }) {
-  const boundedMaxAttempts = Number.isSafeInteger(Number(maxAttempts))
-    && Number(maxAttempts) > 0
-    ? Number(maxAttempts)
-    : R2_REQUEST_MAX_ATTEMPTS;
+  const boundedMaxAttempts = pruneRetry ? PRUNE_R2_REQUEST_MAX_ATTEMPTS
+    : Number.isSafeInteger(Number(maxAttempts)) && Number(maxAttempts) > 0
+      ? Number(maxAttempts)
+      : R2_REQUEST_MAX_ATTEMPTS;
+  let lastReason = null;
+  const target = operation === "LIST" ? `prefix=${key}` : `key=${key}`;
+  const report = (attempt, reason, status, delayMs, outcome) => {
+    try {
+      pruneRetry?.log({ method, operation, key, attempt, reason, status, delay_ms: delayMs, outcome });
+    } catch { /* Diagnostics cannot affect publication. */ }
+  };
+  const admit = (attempt, waitMs = 0, checkedOwner = false) => {
+    const remainingAttempts = boundedMaxAttempts - attempt + 1;
+    return pruneRetry.admit({
+      method, operation, key, attempt,
+      allowanceMs: remainingAttempts * R2_REQUEST_TIMEOUT_MS + waitMs
+        + PRUNE_R2_RETRY_DELAYS_MS.slice(attempt - 1).reduce((sum, delayMs) => sum + delayMs, 0),
+      lockChecks: remainingAttempts - Number(checkedOwner),
+    });
+  };
+  const preparePruneAttempt = async (attempt) => {
+    if (!admit(attempt)) return false;
+    try {
+      await pruneRetry.assertOwned();
+    } catch (error) {
+      if (attempt > 1) report(attempt - 1, lastReason.reason, lastReason.status, 0, "authority_lost");
+      throw error;
+    }
+    return admit(attempt, 0, true);
+  };
+
+  if (pruneRetry && !(await preparePruneAttempt(1))) {
+    throw Object.assign(new Error("Prune R2 request does not fit the current deadline"), {
+      code: "PHASE_B_HISTORY_BUDGET_EXHAUSTED",
+    });
+  }
   for (let attempt = 1; attempt <= boundedMaxAttempts; attempt += 1) {
     assertHeld?.();
     const request = buildRequest();
-    let attemptResult, attemptFailed = false;
+    let result, failure, failedHttpStatus;
     try {
-      attemptResult = await fetchWithTimeout(
+      result = await fetchWithTimeout(
         request.url,
-        {
-          method,
-          headers: request.headers,
-          body,
-        },
+        { method, headers: request.headers, body },
         R2_REQUEST_TIMEOUT_MS,
         globalThis.fetch,
         async (response) => {
-          if (
-            isRetryableR2Status(response.status) &&
-            attempt < boundedMaxAttempts
-          ) {
+          if (!response.ok) failedHttpStatus = response.status;
+          if (isRetryableR2Status(response.status) && (pruneRetry || attempt < boundedMaxAttempts)) {
             cancelResponseBody(response);
-            return { retry: true, value: null };
+            return { reason: "retryable_http_status", status: response.status };
           }
           const value = typeof consumeResponse === "function"
             ? await consumeResponse(response)
             : response;
-          if (method === "GET" && attempt < boundedMaxAttempts
-              && isCloudflareR2Dns1001(response, value?.errorText)) {
-            return { retry: true, value: null };
-          }
-          return { retry: false, value };
+          const dns = pruneRetry
+            ? (method === "GET" || method === "PUT") &&
+              isPruneCloudflareDns1001(response, value?.errorText ?? value?.text)
+            : method === "GET" && attempt < boundedMaxAttempts &&
+              isCloudflareR2Dns1001(response, value?.errorText);
+          return { value, status: response.status, reason: dns ? "cloudflare_dns_1001" : null };
         },
       );
     } catch (error) {
-      assertHeld?.();
-      if (
-        !isRetryableR2RequestError(error) ||
-        attempt === boundedMaxAttempts
-      ) {
-        throw error;
-      }
-      attemptFailed = true;
-    }
-    if (!attemptFailed) {
-      assertHeld?.();
-      if (!attemptResult.retry) {
-        return attemptResult.value;
-      }
+      failure = error;
     }
     assertHeld?.();
-    await sleep(computeR2RetryDelayMs(attempt));
-    assertHeld?.();
-  }
 
+    const status = result?.status ?? failedHttpStatus ?? null;
+    const reason = result?.reason ?? (failure && isRetryableR2RequestError(failure) &&
+      (!pruneRetry || status === null || isRetryableR2Status(status)) ? "transient_transport" : null);
+    if (!reason) {
+      if (!pruneRetry) {
+        if (failure) throw failure;
+        return result.value;
+      }
+      if (status !== null && (status < 200 || status >= 300) &&
+          !(operation === "HEAD" && status === 404 && !failure)) {
+        const kind = status === 409 ? "http_conflict" : "http_error";
+        if (status !== 404 || lastReason) report(attempt, kind, status, 0, "failed");
+        throw pruneHttpError(operation, target, status, kind);
+      }
+      if (!failure) {
+        if (lastReason) report(attempt, lastReason.reason, status, 0, "succeeded");
+        return result.value;
+      }
+      report(attempt, "request_failure", status, 0, "failed");
+    } else if (attempt === boundedMaxAttempts) {
+      report(attempt, reason, status, 0, "exhausted");
+    } else {
+      const delayMs = pruneRetry ? PRUNE_R2_RETRY_DELAYS_MS[attempt - 1] : computeR2RetryDelayMs(attempt);
+      if (!pruneRetry || admit(attempt + 1, delayMs)) {
+        if (pruneRetry) {
+          lastReason = { reason, status };
+          report(attempt, reason, status, delayMs, "retrying");
+        }
+        assertHeld?.();
+        await sleep(delayMs);
+        assertHeld?.();
+        if (!pruneRetry || await preparePruneAttempt(attempt + 1)) continue;
+      }
+      report(attempt, reason, status, 0, "retry_not_admitted");
+    }
+
+    if (!pruneRetry) throw failure;
+    if (status !== null) throw pruneHttpError(operation, target, status, reason);
+    throw Object.assign(new Error(`R2 ${operation} transport failed ${target}: ${reason ?? "request_failure"}`,
+      { cause: failure }), {
+      code: failure?.code, pruneR2Failure: true,
+    });
+  }
   throw new Error("R2 request retry loop exhausted unexpectedly.");
 }
 
@@ -472,10 +557,12 @@ export async function r2PutObject({
       ...(expectedSha256 ? { sha256: expectedSha256 } : {}),
     });
   }
-  const bufferBody = body instanceof Uint8Array ? body : Buffer.from(body);
+  const bufferBody = !r2?.prune_retry && body instanceof Uint8Array ? body : Buffer.from(body);
   const payloadHash = createHash("sha256").update(bufferBody).digest("hex");
   const { response, errorText } = await fetchR2WithRetry({
     method: "PUT",
+    key,
+    pruneRetry: r2.prune_retry,
     body: bufferBody,
     buildRequest: () => buildAwsSignedRequest({
       method: "PUT",
@@ -637,6 +724,8 @@ export async function r2HeadObject({ r2, key, accept_encoding_identity = false, 
   }
   const { response, errorText } = await fetchR2WithRetry({
     method: "HEAD",
+    key,
+    pruneRetry: r2.prune_retry,
     buildRequest: () => buildAwsSignedRequest({
       method: "HEAD",
       endpoint: r2.endpoint,
@@ -782,6 +871,8 @@ export async function r2GetObject({
   }
   const { response, arrayBuffer, errorText } = await fetchR2WithRetry({
     method: "GET",
+    key,
+    pruneRetry: r2.prune_retry,
     buildRequest: () => buildAwsSignedRequest({
       method: "GET",
       endpoint: r2.endpoint,
@@ -889,6 +980,9 @@ export async function r2ListObjectsV2({
 
   const { response, text: xml } = await fetchR2WithRetry({
     method: "GET",
+    operation: "LIST",
+    key: prefix,
+    pruneRetry: r2.prune_retry,
     buildRequest: () => buildAwsSignedRequest({
       method: "GET",
       endpoint: r2.endpoint,

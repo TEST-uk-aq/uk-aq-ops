@@ -48,6 +48,7 @@ import {
   validateCanonicalHistoryV2Manifest,
 } from "./uk_aq_r2_history_canonical.mjs";
 import {
+  isTerminalPruneR2Error,
   r2GetObject,
   r2DeleteObjects,
   r2HeadObject,
@@ -416,7 +417,8 @@ async function verifyRebuiltExactV3PublicationObjects({
     const budgetFailure = failures.find(({ error }) =>
       isPhaseBHistoryBudgetError(error)
     );
-    throw (budgetFailure || failures[0]).error;
+    const pruneFailure = failures.find(({ error }) => isTerminalPruneR2Error(error));
+    throw (pruneFailure || budgetFailure || failures[0]).error;
   }
   if (
     evidenceByPosition.filter((entry) => entry?.verified === true).length !==

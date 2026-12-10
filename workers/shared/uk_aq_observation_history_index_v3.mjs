@@ -1,4 +1,5 @@
 // @ts-nocheck -- shared deterministic builder is consumed by Node and Deno callers.
+import { isTerminalPruneR2Error } from "./r2_sigv4.mjs";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { encodeObservationHistoryIndexV3Json } from "./uk_aq_observation_history_index_v3_json.mjs";
@@ -3002,7 +3003,8 @@ export async function finalizeObservationHistoryIndexV3Publication({
     const budgetFailure = failures.find((outcome) =>
       isBudgetExhaustion(outcome.reason)
     );
-    throw (budgetFailure || failures[0]).reason;
+    const pruneFailure = failures.find(({ reason }) => isTerminalPruneR2Error(reason));
+    throw (pruneFailure || budgetFailure || failures[0]).reason;
   }
 
   // A selected selector with incomplete latest/run state is not final success.

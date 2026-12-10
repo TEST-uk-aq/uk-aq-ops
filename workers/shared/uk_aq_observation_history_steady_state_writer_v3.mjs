@@ -50,6 +50,7 @@ import {
   withConnectorDayHistoryLock,
 } from "./uk_aq_r2_history_writer.mjs";
 import {
+  isTerminalPruneR2Error,
   r2HeadObject,
   r2PutObject,
   sha256Hex,
@@ -603,7 +604,11 @@ async function verifyExternalReferencesBounded({
       }
     }
     if (batchFailures.length === 0) continue;
-    if (typeof onFailureBatch === "function") {
+    const terminalR2 = batchFailures.find(({ error }) => isTerminalPruneR2Error(error));
+    if (terminalR2) {
+      failureFromBatchHandler = terminalR2.error;
+      batchHandlerFailed = true;
+    } else if (typeof onFailureBatch === "function") {
       let handled;
       try {
         handled = await onFailureBatch(Object.freeze(batchFailures));

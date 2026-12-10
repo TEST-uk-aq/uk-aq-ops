@@ -12,9 +12,7 @@ import { publicationObjectIdentity } from "../workers/shared/uk_aq_observation_h
 import { getObservationHistoryGeneration } from "../workers/shared/uk_aq_observation_history_generation.mjs";
 import { createV3ParentPublicationBatch } from "../workers/uk_aq_prune_daily/v3_parent_publication_batch.mjs";
 import { createPhaseBRunBudgetForTest } from "../workers/uk_aq_prune_daily/phase_b_history_r2.mjs";
-import { createWorkerBudget } from "../workers/uk_aq_prune_daily/worker_budget.mjs";
-import { ORIGINAL_OPERATION_ASSERTION_MAX_MS } from "../scripts/operations/lib/uk_aq_prune_original_operation.mjs";
-import { R2_PUBLICATION_SAFETY_MARGIN_MS, R2_REQUEST_WORST_CASE_DURATION_MS } from "../workers/shared/r2_sigv4.mjs";
+import { createWorkerBudget, pruneR2AllowanceMs } from "../workers/uk_aq_prune_daily/worker_budget.mjs";
 
 const dayUtc = "2026-06-01";
 function scope(connectorId, day = dayUtc) {
@@ -74,7 +72,7 @@ test("approved repair preserves all existing scopes and sends only a conditional
   assert.deepEqual(writes.map(({ key, if_match }) => [key, if_match]), [[latestKey, '"original"'], [latestKey, '"original"']]);
 });
 
-function parentPublicationFixture({ unchanged = false, loseLock = false, phaseBudget } = {}) {
+function parentPublicationFixture({ unchanged = false, loseLock = false, phaseBudget, publicationState } = {}) {
   const parentKeys = ["day", "month", "year", "root"];
   const stored = new Map([...parentKeys, latestKey].map(key => [key, Buffer.from(`old ${key}`)]));
   const writes = [];
@@ -83,7 +81,7 @@ function parentPublicationFixture({ unchanged = false, loseLock = false, phaseBu
   const budgets = [];
   const put = async ({ key, body }) => { writes.push(key); stored.set(key, body); };
   let allowance = Infinity;
-  const batch = createV3ParentPublicationBatch({ parentKeys, latestKey,
+  const batch = createV3ParentPublicationBatch({ parentKeys, latestKey, publicationState,
     getObject: async ({ key }) => { reads.push(key); return { key, body: stored.get(key) }; },
     putIfChanged: async object => {
       await put(object);
@@ -92,10 +90,10 @@ function parentPublicationFixture({ unchanged = false, loseLock = false, phaseBu
     },
     putObject: put,
     assertOwned: async () => { if (loseLock && writes.length) throw new Error("original lock lost"); },
-    admit: (requests, locks) => {
-      budgets.push([requests, locks]);
-      if (phaseBudget && phaseBudget.now_ms() + requests * R2_REQUEST_WORST_CASE_DURATION_MS
-        + locks * ORIGINAL_OPERATION_ASSERTION_MAX_MS + R2_PUBLICATION_SAFETY_MARGIN_MS >= phaseBudget.deadline_ms) {
+    admit: (requests, lockChecks, conditionalPuts = 0, defaultRequests = 0) => {
+      budgets.push([requests, lockChecks, conditionalPuts, defaultRequests]);
+      if (phaseBudget && phaseBudget.now_ms() + pruneR2AllowanceMs(requests - conditionalPuts - defaultRequests,
+        { conditionalPuts, defaultRequests, lockChecks }) >= phaseBudget.deadline_ms) {
         throw new Error("stopped_budget");
       }
       if (requests > allowance) throw new Error("stopped_budget");
@@ -127,10 +125,10 @@ test("startup and Phase A consume the all-changed parent/latest allowance before
   assert.equal(phaseBudget.local_deadline_ms - phaseBudget.deadline_ms, 300_010);
   const fixture = parentPublicationFixture({ phaseBudget });
   await fixture.prepare();
-  now = workerBudget.deadlineMs - 1_635_500 - 10;
+  now = workerBudget.deadlineMs - 3_250_500 - 10;
   await assert.rejects(fixture.batch.publishParents(fixture.artifact(latestKey)), /stopped_budget/);
   assert.deepEqual(fixture.writes, []);
-  assert.deepEqual(fixture.budgets, [[13, 5]]);
+  assert.deepEqual(fixture.budgets, [[13, 5, 0, 3]]);
   assert.equal(fixture.batch.lastVerified, null);
 });
 
@@ -139,7 +137,7 @@ test("v3 preparation reaches complete batch admission before the first parent PU
   await f.prepare();
   f.setAllowance(12);
   await assert.rejects(f.batch.publishParents(f.artifact(latestKey)), /stopped_budget/);
-  assert.deepEqual(f.budgets, [[13, 5]]);
+  assert.deepEqual(f.budgets, [[13, 5, 0, 3]]);
   assert.deepEqual(f.writes, []);
   assert.deepEqual(f.verifiedKeys, []);
   assert.deepEqual(f.parentKeys.map(key => f.stored.get(key).toString()), f.parentKeys.map(key => `old ${key}`));
@@ -155,6 +153,34 @@ test("v3 preparation reaches complete batch admission before the first parent PU
   assert.equal(f.batch.lastVerified, latestKey);
 });
 
+test("tracked changed v3 batch admits ordinary requests and single-attempt control PUTs before publication", async () => {
+  let now = 0;
+  const control = [];
+  const publicationState = {
+    incremental: true,
+    assertPredecessorObject() {},
+    async assertParentDelta() {},
+    async prepare() { control.push("prepare"); now += 340_000; },
+    async mutate(_keys, write) { return write(); },
+  };
+  const fixture = parentPublicationFixture({
+    publicationState, phaseBudget: { now_ms: () => now, deadline_ms: 3_880_000 },
+  });
+  await fixture.prepare();
+  await assert.rejects(fixture.batch.publishParents(fixture.artifact(latestKey)), /stopped_budget/);
+  assert.deepEqual(fixture.budgets, [[16, 16, 3, 0]]);
+  assert.deepEqual(control, []);
+  assert.deepEqual(fixture.writes, []);
+
+  // One more millisecond admits the full batch. Preparation consumes a
+  // conditional PUT, its GET, four ownership checks and the inter-stage check.
+  now = -1;
+  await fixture.batch.publishParents(fixture.artifact(latestKey));
+  assert.deepEqual(fixture.budgets.slice(1), [[16, 16, 3, 0], [14, 11, 2, 0]]);
+  assert.deepEqual(control, ["prepare"]);
+  assert.deepEqual(fixture.writes, fixture.parentKeys);
+});
+
 test("exact unchanged parents and latest avoid PUT and keep live latest verification", async () => {
   const f = parentPublicationFixture({ unchanged: true });
   await f.prepare();
@@ -167,7 +193,7 @@ test("exact unchanged parents and latest avoid PUT and keep live latest verifica
   // adapter has verified the unchanged latest on the origin.
   await f.batch.getObject({ key: latestKey });
   await f.batch.finishLatest({ ok: true, objects: [{ ...result, durable: true }] });
-  assert.deepEqual(f.budgets, [[2, 1]]);
+  assert.deepEqual(f.budgets, [[2, 1, 0, 0]]);
   assert.deepEqual(f.reads, [...f.parentKeys, latestKey, latestKey, latestKey]);
   assert.deepEqual(f.writes, []);
 });

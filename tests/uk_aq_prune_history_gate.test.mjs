@@ -42,10 +42,7 @@ import {
   setConnectorDayGateIncomplete,
 } from "../workers/shared/uk_aq_connector_day_gate.mjs";
 import { computePruneConnectorSourceIdentity } from "../workers/shared/uk_aq_prune_connector_source_identity.mjs";
-import {
-  R2_PUBLICATION_SAFETY_MARGIN_MS,
-  R2_REQUEST_WORST_CASE_DURATION_MS,
-} from "../workers/shared/r2_sigv4.mjs";
+import { pruneR2AllowanceMs } from "../workers/uk_aq_prune_daily/worker_budget.mjs";
 
 test("connector-day pairs accept canonical text and UTC-midnight Date values only", () => {
   assert.deepEqual(
@@ -2009,11 +2006,10 @@ test("source-change invalidation survives a real Phase B candidate-start budget 
 });
 
 test("v3 candidate admission preserves the real run-finalization reserve without changing v2", async () => {
-  const v3RunFinalizationReserveMs =
-    (3 * R2_REQUEST_WORST_CASE_DURATION_MS) + R2_PUBLICATION_SAFETY_MARGIN_MS;
+  const v3RunFinalizationReserveMs = pruneR2AllowanceMs(3);
   const v3CandidateStartMinimumMs = 180_000 + v3RunFinalizationReserveMs;
 
-  assert.equal(v3RunFinalizationReserveMs, 375_500);
+  assert.equal(v3RunFinalizationReserveMs, 860_000);
   assert.equal(
     phaseBHistoryModule.phaseBCandidateStartMinimumMsForTest("v2"),
     300_000,

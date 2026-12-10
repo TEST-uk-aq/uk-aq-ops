@@ -139,23 +139,30 @@ export function createV3ParentPublicationBatch({
       const remainingRequests = [...staged.values()].reduce(
         (count, entry) => count + entry.requestBound, latestUnchanged ? 2 : publicationState ? 3 : 4,
       );
-      // Unchanged latest needs an exact GET and the existing durability GET.
-      // Changed latest needs HEAD/PUT/verified GET and the durability GET.
+      // Latest always has a durability GET. An unchanged latest also has an
+      // exact GET. A tracked changed latest has one CAS and its exact GET.
+      const latestConditionalPuts = Number(Boolean(publicationState) && !latestUnchanged);
       const remainingLockChecks = [...staged.values()].filter(entry => entry.requestBound > 0).length + 1;
       const latestBody = Buffer.from(latest.body);
       await assertOwned();
       if (publicationState) {
-        const { requests, lockChecks } = V3_STATE_TRANSITION_BUDGET;
+        const { requests, lockChecks, conditionalPuts } = V3_STATE_TRANSITION_BUDGET;
         // Include both control transitions and the assertion between them
         // and the first parent/latest mutation.
         const extraLockChecks = (latestUnchanged ? 0 : 1) + (publicationState.incremental ? 1 : 0);
-        admit(remainingRequests + 2 * requests, remainingLockChecks + 2 * lockChecks + 1 + extraLockChecks);
+        admit(remainingRequests + 2 * requests, remainingLockChecks + 2 * lockChecks + 1 + extraLockChecks,
+          latestConditionalPuts + 2 * conditionalPuts);
         const rootKey = parentKeys.at(-1);
         const canonical_root = staged.get(rootKey)?.object ?? { key: rootKey, ...predecessors.get(rootKey) };
         await publicationState.prepare({ canonical_root, latest_global: latest, plan_sha256: planSha, authorizedChanges: allowedChanges });
         await assertOwned();
-        admit(remainingRequests + requests, remainingLockChecks + lockChecks + extraLockChecks);
-      } else admit(remainingRequests, remainingLockChecks);
+        admit(remainingRequests + requests, remainingLockChecks + lockChecks + extraLockChecks,
+          latestConditionalPuts + conditionalPuts);
+      } else {
+        // An untracked changed latest keeps its legacy HEAD/PUT/GET policy.
+        // The independent durability GET uses the ordinary Prune policy.
+        admit(remainingRequests, remainingLockChecks, 0, latestUnchanged ? 0 : 3);
+      }
       applying = true;
       log("admitted", { remaining_r2_request_bound: remainingRequests,
         remaining_lock_check_bound: remainingLockChecks,

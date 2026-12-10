@@ -1,5 +1,25 @@
 import { readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
+import {
+  PRUNE_R2_REQUEST_MAX_ATTEMPTS,
+  PRUNE_R2_REQUEST_WORST_CASE_DURATION_MS,
+  R2_PUBLICATION_SAFETY_MARGIN_MS,
+  R2_REQUEST_TIMEOUT_MS,
+  R2_REQUEST_WORST_CASE_DURATION_MS,
+} from "../shared/r2_sigv4.mjs";
+import { ORIGINAL_OPERATION_ASSERTION_MAX_MS } from "../../scripts/operations/lib/uk_aq_prune_original_operation.mjs";
+
+// Ordinary requests can require an original-session check before every wire
+// attempt. Control writes have one attempt and separately counted assertions.
+export function pruneR2AllowanceMs(ordinaryRequests, {
+  conditionalPuts = 0, defaultRequests = 0, lockChecks = 0,
+} = {}) {
+  return ordinaryRequests * (PRUNE_R2_REQUEST_WORST_CASE_DURATION_MS
+    + PRUNE_R2_REQUEST_MAX_ATTEMPTS * ORIGINAL_OPERATION_ASSERTION_MAX_MS)
+    + conditionalPuts * R2_REQUEST_TIMEOUT_MS + defaultRequests * R2_REQUEST_WORST_CASE_DURATION_MS
+    + lockChecks * ORIGINAL_OPERATION_ASSERTION_MAX_MS
+    + R2_PUBLICATION_SAFETY_MARGIN_MS;
+}
 
 const SHELL_LIFETIME_MS = 10_800_000;
 const WORK_LIFETIME_MS = 10_680_000;

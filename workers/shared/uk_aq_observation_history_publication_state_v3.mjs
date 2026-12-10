@@ -10,14 +10,15 @@ import {
   serializeR2HistoryV2ObservationsAggregateManifest,
   validateR2HistoryV2ObservationsAggregateManifest,
 } from "./uk_aq_r2_observations_manifest_hierarchy.mjs";
-import { isStrongR2Etag, r2GetObject, r2PutObjectConditional, sha256Hex } from "./r2_sigv4.mjs";
+import { isStrongR2Etag, r2GetObject, r2PutObjectConditional, R2ConditionalWriteError, sha256Hex } from "./r2_sigv4.mjs";
 
 const generation = getObservationHistoryGeneration("v3");
 export const PUBLICATION_STATE_KEY = generation.observations_publication_state_key;
-export const V3_STATE_TRANSITION_BUDGET = Object.freeze({ requests: 2, lockChecks: 4 });
+export const V3_STATE_TRANSITION_BUDGET = Object.freeze({ requests: 2, lockChecks: 4, conditionalPuts: 1 });
 export const V3_STATE_BEGIN_BUDGET = Object.freeze({
   requests: 3 + V3_STATE_TRANSITION_BUDGET.requests,
   lockChecks: 2 + V3_STATE_TRANSITION_BUDGET.lockChecks,
+  conditionalPuts: V3_STATE_TRANSITION_BUDGET.conditionalPuts,
 });
 const rootKey = generation.observations_root_key;
 const latestKey = generation.observations_timeseries_latest_key;
@@ -309,7 +310,8 @@ export function createV3PublicationState({
     try {
       const body = encodeV3PublicationState(next);
       const expected = sha256Hex(body);
-      admit(V3_STATE_TRANSITION_BUDGET.requests, PUBLICATION_STATE_KEY, V3_STATE_TRANSITION_BUDGET.lockChecks);
+      const { requests, lockChecks, conditionalPuts } = V3_STATE_TRANSITION_BUDGET;
+      admit(requests, PUBLICATION_STATE_KEY, lockChecks, conditionalPuts);
       await assertOwned();
       let result;
       let readback;
@@ -319,11 +321,22 @@ export function createV3PublicationState({
       } catch (error) {
         if (error?.code !== "R2_WRITE_AMBIGUOUS") throw error;
         // A predecessor read cannot prove an ambiguous mutation failed to land.
-        readback = await inspect();
+        try {
+          readback = await inspect();
+        } catch (readError) {
+          if (readError?.code === "PHASE_B_HISTORY_BUDGET_EXHAUSTED") throw error;
+          throw readError;
+        }
         if (readback?.identity.sha256 !== expected || readback.identity.byte_size !== body.length) throw error;
         result = readback.identity;
       }
-      readback ??= await inspect();
+      try {
+        readback ??= await inspect();
+      } catch (cause) {
+        if (cause?.code !== "PHASE_B_HISTORY_BUDGET_EXHAUSTED") throw cause;
+        throw new R2ConditionalWriteError("R2_WRITE_AMBIGUOUS",
+          "Publication-state PUT lacks verified readback", { cause });
+      }
       if (readback?.identity.sha256 !== expected || readback.identity.byte_size !== body.length ||
           readback.identity.etag !== result.etag) throw fail("Publication state readback differs");
       await assertOwned();
@@ -395,7 +408,8 @@ export function createV3PublicationState({
       }
     },
     async begin(operationIdentity, declared) {
-      admit(V3_STATE_BEGIN_BUDGET.requests, PUBLICATION_STATE_KEY, V3_STATE_BEGIN_BUDGET.lockChecks);
+      const { requests, lockChecks, conditionalPuts } = V3_STATE_BEGIN_BUDGET;
+      admit(requests, PUBLICATION_STATE_KEY, lockChecks, conditionalPuts);
       record = await inspect();
       if (record?.value.state !== "clean") throw fail("V3 publication authority needs locked recovery or baseline acceptance");
       origins = await pin();
@@ -521,7 +535,7 @@ export function createV3PublicationState({
       if (!record.value.pending.prepared || !isDeepStrictEqual(record.value.pending.prepared.latest_global, expected)) {
         throw fail("Latest PUT differs from the prepared publication");
       }
-      admit(2, latestKey, 1);
+      admit(2, latestKey, 1, 1);
       await assertOwned();
       const result = await this.mutate([latestKey], () => putConditional({
         r2, key: latestKey, body: Buffer.from(artifact.body), sha256: artifact.sha256,
@@ -557,7 +571,8 @@ export function createV3PublicationState({
     async closeWithoutMutation() {
       requireActive();
       if (started || inFlight || uncertain) throw fail("Cannot close a potentially mutated publication as a no-op");
-      admit(2 + V3_STATE_TRANSITION_BUDGET.requests, PUBLICATION_STATE_KEY, V3_STATE_TRANSITION_BUDGET.lockChecks);
+      const { requests, lockChecks, conditionalPuts } = V3_STATE_TRANSITION_BUDGET;
+      admit(2 + requests, PUBLICATION_STATE_KEY, lockChecks, conditionalPuts);
       const authority = await pin();
       if (!samePair(authority, origins, true)) throw fail("Publication predecessor changed before no-op closure");
       record = await transition(record, next({ state: "clean", pending: null }));
@@ -597,6 +612,7 @@ export function createV3PublicationState({
         ...(mode === "incremental" ? { activation_evidence_sha256: sha256Hex(activationEvidence) } : {}) });
     },
     async assertAcceptedAuthority() {
+      admit(3, PUBLICATION_STATE_KEY, 2);
       const current = await inspect();
       if (current?.value.state !== "clean") throw fail("V3 publication authority needs locked recovery or baseline acceptance");
       if (!samePair(await pin(), current.value.accepted, true)) throw fail("Accepted v3 predecessor differs from origin");
