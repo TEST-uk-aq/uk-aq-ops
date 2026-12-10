@@ -185,7 +185,7 @@ notes = "AQ NEWS Daily/recovery; separate credential; Media owns due selection a
 # UK-AIR annual CSVs are reconciled before rebuilding the public profile.
 # This is TEST-owned operational configuration; do not copy jobs.toml to LIVE.
 [jobs.uk_aq_ukair_bc_daily]
-enabled = true
+enabled = false
 cron_expr = "0 8 * * *"
 target_type = "github_workflow"
 github_repo = "TEST-uk-aq/uk-aq-ops"
