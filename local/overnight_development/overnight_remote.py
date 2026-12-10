@@ -50,9 +50,14 @@ def require_authority(run):
     return token
 
 
+class WorkspaceFetchTimeout(TimeoutError):
+    """A read-only workspace fetch exhausted its bounded retries."""
+
+
 class Git:
-    def __init__(self, store, run, tick):
+    def __init__(self, store, run, tick, log=lambda _: None):
         self.store, self.run, self.tick = store, run, tick
+        self.log = log
         self.config = run["config"]
         self.run_id = run["id"]
         self.owner = self.config["test_owner"]
@@ -84,7 +89,11 @@ class Git:
             env[f"GIT_CONFIG_KEY_{i}"] = key
             env[f"GIT_CONFIG_VALUE_{i}"] = value
         tick = (lambda: self.tick(safe_finish=True)) if safe_finish else self.tick
-        status, output = capture(["/usr/bin/git", *args], directory, env, timeout, tick=tick, limit=limit)
+        try:
+            status, output = capture(["/usr/bin/git", *args], directory, env, timeout, tick=tick, limit=limit)
+        except TimeoutError:
+            # Report only the operation name, never the authenticated environment.
+            raise TimeoutError(f"Git {args[0]} timed out after {timeout} seconds") from None
         if status not in success or len(output) > limit:
             # Git stderr may include a remote response or credential-bearing hook output.
             raise PolicyError(f"Git {args[0]} failed or output exceeded its limit (exit {status})")
@@ -176,7 +185,22 @@ class Git:
         refspecs = [f"+refs/heads/main:{remote_main}"]
         if branch_ref in refs:
             refspecs.append(f"+{branch_ref}:{remote_branch}")
-        self.git(directory, "fetch", "--no-tags", self.url(repo), *refspecs, remote=True)
+        # A fresh checkout can need the entire repository history. A timed-out
+        # read-only fetch is safe to retry after capture terminates its process
+        # group. Admission continues to enforce deadline, pause and allowance.
+        for attempt in (1, 2):
+            self.tick()
+            self.log(f"{repo}: Git fetch attempt {attempt}/2 (300-second timeout)")
+            try:
+                self.git(directory, "fetch", "--no-tags", self.url(repo), *refspecs,
+                         remote=True, timeout=300)
+            except TimeoutError:
+                self.log(f"{repo}: Git fetch attempt {attempt}/2 timed out")
+                if attempt == 2:
+                    raise WorkspaceFetchTimeout(f"{repo}: Git fetch timed out on both attempts") from None
+            else:
+                self.log(f"{repo}: Git fetch complete")
+                break
         main_revision = self.git(directory, "rev-parse", remote_main)
         head = self.git(directory, "rev-parse", remote_branch) if branch_ref in refs else main_revision
         self.verify_agents(directory, repo, main_revision)

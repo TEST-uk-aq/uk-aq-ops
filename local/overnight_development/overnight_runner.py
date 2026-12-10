@@ -10,7 +10,7 @@ from overnight_codex import ACTIONS, ACTION_FIELDS, LOCAL_ACTIONS, Codex, Protoc
 from overnight_isolation import verify_isolation
 from overnight_policy import (PolicyError, canonical, clean, fingerprint, keys, private_dir,
                               paid_capacity, rate_observation, usage_available, usage_stop)
-from overnight_remote import Git, Operations, require_authority
+from overnight_remote import Git, Operations, WorkspaceFetchTimeout, require_authority
 from overnight_state import Invocation, lock
 from overnight_workspace import Workspace
 
@@ -38,6 +38,7 @@ class Runner:
         self.git = None
         self.task = None
         self.blocked_repositories = set()
+        self.unavailable_repositories = set()
 
     def tick(self, safe_finish=False):
         self.log.tick()
@@ -180,7 +181,7 @@ class Runner:
                 self.store.event(self.id, "usage", "Monitoring disabled by operator: " + self.usage["operator_reason"])
             self.store.update("UPDATE runs SET status='running' WHERE id=? AND stop_reason IS NULL AND paused=0", self.id)
             if self.mode == "overnight":
-                self.git = Git(self.store, self.run, self.admission_for_remote)
+                self.git = Git(self.store, self.run, self.admission_for_remote, self.log.log)
                 self.recover_reversals()
             self.run_task_loop()
         failures = self.store.one("SELECT count(*) AS total FROM tasks WHERE run=? AND status!='completed'", self.id)
@@ -236,7 +237,8 @@ class Runner:
         tasks = self.store.rows("SELECT * FROM tasks WHERE run=? AND status IN ('queued','paused','interrupted') "
                                 "ORDER BY CASE WHEN status IN ('paused','interrupted') THEN 0 ELSE 1 END, "
                                 "priority DESC,created,id", self.id)
-        return next((task for task in tasks if task["repo"] not in self.blocked_repositories), None)
+        return next((task for task in tasks if task["repo"] not in self.blocked_repositories
+                     and task["repo"] not in self.unavailable_repositories), None)
 
     def run_task_loop(self):
         while True:
@@ -245,6 +247,8 @@ class Runner:
             if task is None:
                 if self.blocked_repositories:
                     raise Suspended("Pending reversal publication needs reconciliation before the affected repository can continue")
+                if self.unavailable_repositories:
+                    raise Suspended("Workspace fetch unavailable after bounded retries; resume before the original deadline")
                 if self.store.exhaust_if_empty(self.id):
                     return
                 continue
@@ -253,6 +257,10 @@ class Runner:
             try:
                 if self.prepare_task(task):
                     self.process_task(task)
+            except WorkspaceFetchTimeout as exc:
+                self.tick()
+                self.unavailable_repositories.add(task["repo"])
+                self.record_task(task, "interrupted", clean(exc, 900))
             except (PolicyError, UnicodeError, TimeoutError, OSError) as exc:
                 self.tick()
                 self.record_task(task, "blocked", clean(exc, 900))
