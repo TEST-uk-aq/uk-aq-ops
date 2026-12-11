@@ -1,0 +1,7 @@
+{
+  "state": "/absolute/private/controller-state",
+  "run": "20000101T000000Z_overnight_00000000",
+  "controller_config": "/absolute/private/controller-config.json",
+  "catalogue": "/absolute/private/capability-catalogue.json",
+  "enable_proposals": false
+}

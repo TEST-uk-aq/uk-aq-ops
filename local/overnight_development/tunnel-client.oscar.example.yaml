@@ -1,0 +1,23 @@
+config_version: 1
+control_plane:
+  base_url: https://api.openai.com
+  tunnel_id: "<existing-tunnel-id>"
+  api_key: "file:/absolute/private/runtime.key"
+  poll_channels: [main]
+health:
+  listen_addr: "127.0.0.1:8080"
+admin_ui:
+  open_browser: false
+log:
+  level: info
+  format: json
+mcp:
+  oauth_discovery: disabled
+  max_concurrent_requests: 1
+  stdio_send_initialized_notification: true
+  commands:
+    - channel: main
+      command: >-
+        /usr/bin/env -i "/absolute/private/venv/bin/python" -E -s -B
+        "/absolute/installed/overnight_development/oscar_mcp.py"
+        --settings "/absolute/private/oscar-mcp.json"

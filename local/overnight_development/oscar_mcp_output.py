@@ -1,0 +1,349 @@
+"""Allowlisted remote views of the controller's private JSON-lines responses."""
+from datetime import datetime
+import math
+import re
+import unicodedata
+
+from overnight_policy import CONTROL, redact, slug
+
+
+OMITTED = "[omitted by MCP projection]"
+REDACTED = "[withheld by MCP projection]"
+HEX = r"[0-9a-f]"
+RUN = rf"[0-9]{{8}}T[0-9]{{6}}Z_(?:local|overnight)_{HEX}{{8}}"
+PROPOSAL = rf"{HEX}{{32}}"
+BRANCH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
+FINDINGS = ("summary", "measurements", "uncertainties", "contract_handover", "next_action")
+SENSITIVE_EXCERPT = re.compile(
+    r"(?im)"  # Paths, URLs, quoted excerpts, code, config, credential and local-account material
+    r"[`<>{}\[\]\\]|(?:^|\s)(?:[/~]|[A-Za-z]:[/\\])|[A-Za-z0-9_.-]+/[A-Za-z_.-]|"
+    r"\b(?:https?|file|ssh)\s*:|[\w.+-]+@[\w.-]+|"
+    r"\b(?:password|passphrase|secret|credential|bearer|api[-_ ]?key|auth\.json|keychain|"
+    r"private[-_ ]?key|runtime\.key|environment variable|config(?:uration)? file|file contents?)\b|"
+    r"(?:^|[\s.(])(?:\.env(?:\.[\w.-]+)?|\.aws|\.ssh|\.config|settings\.json)\b|"
+    r"\b[A-Za-z_][\w.-]*\s*=|\b(?:sk-|ghp_|github_pat_|AKIA|ASIA|AIza|xox[baprs]-)[\w-]+|"
+    r"\b[A-Za-z0-9_+=.-]{32,}\b"
+)
+STOP_REASONS = {
+    "Operator or Oscar stop",
+    "Useful authorised work exhausted",
+    "Europe/London deadline reached",
+    "Codex reported available paid usage credits; included-only operation required",
+    "Codex reported that included allowance or spend control was reached",
+    "Codex reported a hard allowance or spend limit",
+    "Included-only Codex use could not be established",
+    "Unexpected native Codex execution capability surfaced",
+}
+
+
+class ResponseError(ValueError):
+    """Unexpected or out-of-bounds controller response."""
+
+
+def obj(value):
+    if type(value) is not dict:
+        raise ResponseError()
+    return value
+
+
+def string(value):
+    if type(value) is not str:
+        raise ResponseError()
+    return value
+
+
+def number(value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ResponseError()
+    return value
+
+
+def integer(value):
+    if type(value) is not int:
+        raise ResponseError()
+    return value
+
+
+def boolean(value):
+    if type(value) is not bool:
+        raise ResponseError()
+    return value
+
+
+def literal(pattern):
+    def project(value):
+        if not re.fullmatch(pattern, string(value)):
+            raise ResponseError()
+        return value
+    return project
+
+
+def ident(value):
+    slug(string(value))
+    return value if redact(value) == value and not SENSITIVE_EXCERPT.search(value) else REDACTED
+
+
+def revision(value):
+    # Legacy local scratch records can use an empty revision.
+    return None if value == "" else literal(rf"{HEX}{{40}}")(value)
+
+
+def branch(value):
+    if value == "":
+        return None
+    if (len(string(value)) > 160 or not BRANCH.fullmatch(value) or ".." in value
+            or any(redact(part) != part or SENSITIVE_EXCERPT.search(part) for part in value.split("/"))):
+        return REDACTED
+    return value
+
+
+def timestamp(value):
+    literal(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?)?")(value)
+    datetime.fromisoformat(value)
+    return value
+
+
+def nullable(project):
+    return lambda value: None if value is None else project(value)
+
+
+def record(value, fields, *, required=()):
+    value = obj(value)
+    if not set(required) <= value.keys():
+        raise ResponseError()
+    return {field: project(value[field]) for field, project in fields.items() if field in value}
+
+
+def rows(value, project, limit, *, latest=False):
+    if type(value) is not list:
+        raise ResponseError()
+    selected = value[-limit:] if latest else value[:limit]
+    return {"items": [project(item) for item in selected], "total": len(value), "omitted": len(value) - len(selected)}
+
+
+def named(value, project, limit=24):
+    value = obj(value)
+    result = {}
+    for name in list(value)[:limit]:
+        safe_name = ident(name)
+        if safe_name != REDACTED:
+            result[safe_name] = project(value[name])
+    return {"items": result, "omitted": len(value) - len(result)}
+
+
+def prose(value):
+    """Return short prose as data. Keep source, logs and ambiguous excerpts local."""
+    value = string(value)
+    if (len(value) > 12_000 or CONTROL.search(value) or redact(value) != value
+            or any(unicodedata.category(char) in {"Cf", "Cs"} for char in value)):
+        return REDACTED
+    # Split only unequivocal paragraphs. Refuse indented, quoted, fenced, or structured text.
+    safe = []
+    used = 0
+    omitted = False
+    for paragraph in re.split(r"\n\s*\n", value):
+        if not paragraph.strip():
+            continue
+        if (SENSITIVE_EXCERPT.search(paragraph) or
+                re.search(r"(?m)^\s*(?:[>#]|---|from |import |SELECT |curl |Traceback|[ 	]{4})", paragraph) or
+                re.search(r'["“”«»]', paragraph)):
+            omitted = True
+            continue
+        paragraph = " ".join(paragraph.split())
+        used += len(paragraph) + 1
+        if used > 900:
+            omitted = True
+            continue
+        safe.append(paragraph)
+    if omitted:
+        safe.append(OMITTED)
+    return " ".join(safe)
+
+
+def phase(value):
+    value = string(value)
+    if value in {"verifying the local execution boundary", "starting isolated Codex stdio",
+                 "checking included allowance", "restarting the Codex app-server after a protocol failure"}:
+        return value
+    match = re.fullmatch(r"([^ ]+) (workspace and session|experiment \d{1,3} turn \d{1,3}|"
+                         r"reversal publication recovery|processing [a-z_]{1,24} request)", value)
+    if match:
+        return f"{ident(match[1])} {match[2]}"
+    return OMITTED
+
+
+def receipt_id(value):
+    return literal(PROPOSAL)(value)
+
+
+def stop_reason(value):
+    value = string(value)
+    if value in STOP_REASONS or re.fullmatch(r"(?:five_hour|weekly) allowance reached its stop trigger \(\d{1,3}\.\d{2}% remaining\)", value):
+        return value
+    return OMITTED
+
+
+def usage(value):
+    window = lambda item: record(item, {"remaining": number, "reset_at": timestamp})
+    return record(value, {"observed_at": timestamp, "paid_capacity": boolean,
+                          "ordinary_usage_allowed": nullable(boolean), "limit_reached": boolean,
+                          "five_hour": window, "weekly": window})
+
+
+STATUS = {
+    "id": literal(RUN), "mode": literal(r"local|overnight"), "status": ident, "phase": nullable(phase),
+    "deadline": timestamp, "stop_reason": nullable(stop_reason),
+    "invocation_started_at": nullable(timestamp), "invocation_finished_at": nullable(timestamp),
+    "invocation_duration_seconds": nullable(number), "invocation_timing": ident,
+    "usage_mode": ident, "usage_observed_at": nullable(timestamp), "usage": nullable(usage),
+}
+
+
+def objective(value):
+    return record(value, {"id": ident, "repo": ident, "priority": integer, "template": nullable(ident),
+                          "objective": prose, "completion": prose, "baseline": nullable(prose),
+                          "completion_criteria": lambda item: named(item, prose, 12)},
+                  required=("id", "repo", "objective", "completion", "priority"))
+
+
+def task(value):
+    disposition = lambda item: record(item, {"status": ident, "experiment": integer, "turn": integer,
+                                              "evidence": prose}, required=("status",))
+    return record(value, {"id": ident, "repo": ident, "priority": integer, "status": ident, "turns": integer,
+                          "experiment": integer, "note": nullable(prose), "spec": objective,
+                          "completion_dispositions": lambda item: named(item, disposition, 12)},
+                  required=("id", "repo", "status", "spec"))
+
+
+def validation(value):
+    return record(value, {"id": receipt_id, "status": ident, "candidate": nullable(revision),
+                          "accepted": nullable(boolean), "started_at": timestamp})
+
+
+def experiment(value):
+    stages = lambda item: record(item, {
+        "implementation": ident, "workspace_checks_passed": boolean, "structural_checks_passed": boolean,
+        "deployment_confirmed": boolean, "deployed_now": nullable(boolean),
+        "operational_acceptance_recorded": boolean, "current_deployment_acceptance": nullable(boolean),
+        "latest_recorded_validations": lambda values: rows(values, validation, 12),
+    })
+    digest = nullable(literal(rf"{HEX}{{64}}"))
+    check = lambda item: record(item, {"exit_code": nullable(integer), "revision": nullable(revision),
+                                       "candidate_digest": digest, "input_digest": digest})
+    return record(value, {"task": ident, "number": integer, "started": number, "finished": nullable(number),
+                          "status": ident, "baseline": nullable(revision), "candidate": nullable(revision),
+                          "detail": nullable(lambda item: record(item, {
+                              **{field: prose for field in FINDINGS}, "revert_revision": revision})),
+                          "verified_stages": stages, "structural": lambda item: named(item, check),
+                          "findings_evidence": lambda item: record(item, {"task": ident, "experiment": integer})},
+                  required=("task", "number", "started", "status"))
+
+
+def git(value):
+    return record(value, {"repo": ident, "branch": nullable(branch), "baseline": nullable(revision),
+                          "head": nullable(revision), "pushed": nullable(revision), "pr": nullable(integer)},
+                  required=("repo",))
+
+
+def operation(value):
+    receipt = lambda item: record(item, {"accepted": boolean, "revision": nullable(revision)})
+    return record(value, {"id": receipt_id, "task": ident, "experiment": integer, "name": ident, "class": ident,
+                          "candidate": nullable(revision), "previous": nullable(revision), "started": number,
+                          "finished": nullable(number), "status": ident, "evidence": nullable(receipt),
+                          "restores_revision": nullable(revision)}, required=("id", "status"))
+
+
+def diagnostics(value):
+    entry = lambda item: record(item, {"id": integer, "occurred_at": timestamp, "kind": ident, "task": ident,
+                                        "experiment": integer, "turn": integer, "action": ident,
+                                        "step": nullable(integer), "unexecuted": integer}, required=("id", "kind"))
+    return record(value, {"entries": lambda items: rows(items, entry, 30), "next_before": nullable(integer)},
+                  required=("entries",))
+
+
+def deployment(value):
+    def flag(raw):
+        if integer(raw) not in (0, 1):
+            raise ResponseError()
+        return bool(raw)
+    return record(value, {"revision": nullable(revision), "operation": receipt_id, "last_known": flag, "recorded": number})
+
+
+def journal(value):
+    return record(value, {"id": receipt_id, "repo": ident, "action": ident, "revision": revision, "state": ident,
+                          "started": number, "resolved": nullable(number)}, required=("id", "state"))
+
+
+EVIDENCE = {
+    "evidence": lambda items: rows(items, lambda item: record(item, {"occurred": number, "kind": ident}), 25),
+    "broker_diagnostics": diagnostics, "git": lambda items: rows(items, git, 24),
+    "git_journal": lambda items: rows(items, journal, 30, latest=True),
+    "operations": lambda items: rows(items, operation, 24, latest=True),
+    "deployed": lambda items: rows(items, deployment, 24),
+}
+
+
+def proposal(value):
+    policy = lambda item: record(item, {"mode": ident, "five_hour": allowance, "weekly": allowance})
+    repo = lambda item: record(item, {"branch": branch, "git": lambda entries: rows(entries, ident, 10),
+                                      "checks": lambda entries: named(entries, lambda _: True)})
+    return record(value, {"proposal": literal(PROPOSAL), "sha256": literal(rf"{HEX}{{64}}"),
+                          "capabilities_sha256": literal(rf"{HEX}{{64}}"), "created_at": timestamp,
+                          "authorised_run": nullable(literal(RUN)), "deadline": timestamp,
+                          "mode": literal(r"local|overnight"), "usage": policy, "docs_revision": nullable(revision),
+                          "objectives": lambda items: rows(items, objective, 12),
+                          "budgets": lambda item: record(item, {
+                              "turns_per_task": integer, "experiments_per_task": integer, "max_tasks": integer}),
+                          "repositories": lambda item: named(item, repo),
+                          "operations": lambda item: named(item, lambda op: record(op, {
+                              "class": ident, "repo": ident, "max_calls": integer, "timeout": number}))},
+                  required=("proposal", "sha256", "authorised_run", "mode", "deadline", "objectives"))
+
+
+def allowance(value):
+    return record(value, {"reserve": number, "buffer": number})
+
+
+PROSE_FIELDS = {*FINDINGS, "completion", "objective", "note", "evidence"}
+
+
+def without_prose(value):
+    if isinstance(value, list):
+        return [without_prose(item) for item in value]
+    if isinstance(value, dict):
+        return {key: OMITTED if key in PROSE_FIELDS and isinstance(item, str)
+                else without_prose(item) for key, item in value.items()}
+    return value
+
+
+def project(method, value, run, proposal_id=None):
+    if method in ("status", "report"):
+        required = ("id", "status", "mode", "deadline")
+        fields = STATUS
+        if method == "report":
+            fields = {**fields, **EVIDENCE, "authorised_at": timestamp, "proposal_created_at": nullable(timestamp),
+                      "pre_invocation_wait_seconds": nullable(number), "cumulative_active_seconds": nullable(number),
+                      "cumulative_timing": ident, "tasks": lambda items: rows(items, task, 12),
+                      "experiments": lambda items: rows(items, experiment, 12, latest=True)}
+            required += ("tasks", "experiments", "evidence")
+        output = record(value, fields, required=required)
+        if output["id"] != run:
+            raise ResponseError()
+        return output
+    if method == "tasks":
+        return rows(value, task, 24)
+    if method == "experiments":
+        return rows(value, experiment, 20, latest=True)
+    if method == "evidence":
+        return record(value, EVIDENCE, required=("evidence", "operations", "git"))
+    if method in ("proposal", "propose"):
+        output = proposal(value)
+        if proposal_id is not None and output["proposal"] != proposal_id:
+            raise ResponseError()
+        if method == "propose" and output["authorised_run"] is not None:
+            raise ResponseError()
+        return output
+    expected = "stopped" if method == "stop" else "accepted"
+    if obj(value) != {"status": expected}:
+        raise ResponseError()
+    return {"status": expected}
