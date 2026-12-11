@@ -6,11 +6,13 @@ import path from "node:path";
 import test from "node:test";
 
 import {
-  buildUkAirBlackCarbonAnnualUrl,
-  parseUkAirBlackCarbonAnnualCsv,
   requiredBlackCarbonAnnualSourceYears,
   routeBlackCarbonSelectedScopes,
 } from "../scripts/ukair_bc/uk_air_black_carbon_source.mjs";
+import {
+  buildUkAirBlackCarbonAtomUrl,
+  parseUkAirBlackCarbonAtom,
+} from "../scripts/ukair_bc/uk_air_black_carbon_atom.mjs";
 import {
   buildBackfillYearRanges,
   buildDesiredScopes,
@@ -167,248 +169,12 @@ function selectedScopePlan(rows) {
   };
 }
 
-function hourlyDataRow(date, hourlyValues, { provisional = false } = {}) {
-  const values = Array(24).fill("");
-  for (const [hour, value] of Object.entries(hourlyValues)) {
-    values[Number(hour) - 1] = String(value);
-  }
-  return `${provisional ? "##" : ""}${date},${values.join(",")}`;
-}
-
-function annualCsv({
-  series = "Black Carbon (880nm)",
-  unit = "ug/m-3",
-  header = [
-    "Date",
-    ...Array.from({ length: 24 }, (_, index) => `${String(index + 1).padStart(2, "0")}:00`),
-  ],
-  rows = [
-    hourlyDataRow("30-06-2026", { 24: 0 }),
-    hourlyDataRow("01-07-2026", { 1: 1.25 }, { provisional: true }),
-  ],
-} = {}) {
-  return Buffer.from([
-    "Data supplied by UK-AIR on 24/9/2026",
-    "All Data GMT hour ending  ",
-    "Rows begining ## are Provisional",
-    `Shrewsbury Underdale ${series} ${unit}`,
-    header.join(","),
-    ...rows,
-  ].join("\n"), "utf8");
-}
-
-function blackCarbonStation({
-  stationId,
-  timeseriesId,
-  ukAirRef,
-  siteRef,
-  supportingFiles,
-}) {
-  return {
-    station_id: stationId,
-    uk_air_ref: ukAirRef,
-    site_ref: siteRef,
-    raw_payload: supportingFiles === undefined ? {} : {
-      supported_properties: ["bc"],
-      supporting_files: { bc: supportingFiles },
-    },
-    timeseries: new Map([["bc", {
-      timeseries_id: timeseriesId,
-      timeseries_ref: `${ukAirRef}:bc`,
-      pollutant_code: "bc",
-    }]]),
-  };
-}
-
-function acquiredBlackCarbonSource(station, rows, sourceYear = 2026) {
-  return {
-    identity: `${station.uk_air_ref}\u0000bc\u0000${sourceYear}`,
-    status: "pinned",
-    parse_status: "parsed",
-    parsed: parseUkAirBlackCarbonAnnualCsv({
-      bytes: annualCsv({ rows }),
-      sourceProperty: "bc",
-      sourceYear,
-      ukAirRef: station.uk_air_ref,
-      siteRef: station.site_ref,
-    }),
-  };
-}
-
-function buildCurrentYearDesiredScopes({
-  days,
-  stations,
-  acquiredSources,
-  acquisitionPlan = { expectedAbsences: [], metadataBlockers: [] },
-  requiredYearsByDay = new Map(days.map((day) => [day, [2026]])),
-}) {
-  return buildDesiredScopes({
-    days,
-    properties: ["bc"],
-    metadata: {
-      connector_id: 8,
-      selected_stations: stations,
-    },
-    requiredYearsByDay,
-    acquisitionPlan,
-    acquiredSources,
-    currentYear: 2026,
-  });
-}
-
-test("Black Carbon annual parser preserves GMT boundary, P/R, blank and zero semantics", () => {
-  const parsed = parseUkAirBlackCarbonAnnualCsv({
-    bytes: annualCsv(),
-    sourceProperty: "bc",
-    sourceYear: 2026,
-    ukAirRef: "UKA01055",
-    siteRef: "SHUN",
-  });
-
-  assert.deepEqual(parsed.rows, [{
-    observed_at_utc: "2026-07-01T00:00:00.000Z",
-    value: 0,
-    verification_status: "R",
-  }, {
-    observed_at_utc: "2026-07-01T01:00:00.000Z",
-    value: 1.25,
-    verification_status: "P",
-  }]);
-  assert.equal(parsed.source_series, "Black Carbon (880 nm)");
-  assert.equal(parsed.source_supplied_date, "24/9/2026");
-  assert.equal(parsed.source_rows, 2);
-  assert.equal(parsed.valid_observation_count, 2);
-  assert.equal(parsed.missing_cell_count, 46);
-  assert.equal(parsed.provisional_count, 1);
-  assert.equal(parsed.ratified_count, 1);
-  assert.equal(parsed.zero_count, 1);
-  assert.equal(parsed.source_date_count, 2);
-  assert.equal(parsed.first_source_date, "2026-06-30");
-  assert.equal(parsed.last_source_date, "2026-07-01");
-  assert.deepEqual(parsed.source_date_days, ["2026-06-30", "2026-07-01"]);
-  assert.deepEqual(parsed.per_partition_day_row_counts, { "2026-07-01": 2 });
-});
-
-test("Black Carbon annual parser fails closed for a contradictory source series", () => {
-  assert.throws(
-    () => parseUkAirBlackCarbonAnnualCsv({
-      bytes: annualCsv({ series: "UV Particulate Matter (370nm)" }),
-      sourceProperty: "bc",
-      sourceYear: 2026,
-      ukAirRef: "UKA01055",
-      siteRef: "SHUN",
-    }),
-    /source-property declaration mismatch for bc: uv370/,
-  );
-  for (const series of [
-    "UV Particulate Matter (UV-BC)",
-    "Black Carbon (950nm)",
-  ]) {
-    assert.throws(
-      () => parseUkAirBlackCarbonAnnualCsv({
-        bytes: annualCsv({ series }),
-        sourceProperty: "uv370",
-        sourceYear: 2026,
-        ukAirRef: "UKA01055",
-        siteRef: "SHUN",
-      }),
-      /source-property declaration mismatch for uv370/,
-    );
-  }
-});
-
-test("Black Carbon annual parser identifies the official UV370 series", () => {
-  const parsed = parseUkAirBlackCarbonAnnualCsv({
-    bytes: annualCsv({ series: "UV Particulate Matter (370nm)" }),
-    sourceProperty: "uv370",
-    sourceYear: 2026,
-    ukAirRef: "UKA01055",
-    siteRef: "SHUN",
-  });
-
-  assert.equal(parsed.source_property, "uv370");
-  assert.equal(parsed.source_series, "UV Particulate Matter (370 nm)");
-  assert.equal(parsed.valid_observation_count, 2);
-});
-
-test("Black Carbon annual parser rejects unsupported units and malformed hourly layouts", () => {
-  assert.throws(
-    () => parseUkAirBlackCarbonAnnualCsv({
-      bytes: annualCsv({ unit: "mg/m-3" }),
-      sourceProperty: "bc",
-      sourceYear: 2026,
-      ukAirRef: "UKA01055",
-      siteRef: "SHUN",
-    }),
-    /source unit contradicts ug\/m3: mg\/m-3/,
-  );
-
-  assert.throws(
-    () => parseUkAirBlackCarbonAnnualCsv({
-      bytes: annualCsv({
-        header: [
-          "Date",
-          ...Array.from({ length: 23 }, (_, index) =>
-            `${String(index + 1).padStart(2, "0")}:00`
-          ),
-        ],
-      }),
-      sourceProperty: "bc",
-      sourceYear: 2026,
-      ukAirRef: "UKA01055",
-      siteRef: "SHUN",
-    }),
-    /data header must be Date followed by 01:00 through 24:00/,
-  );
-
-  assert.throws(
-    () => parseUkAirBlackCarbonAnnualCsv({
-      bytes: annualCsv({
-        rows: [`01-07-2026,${Array(23).fill("1").join(",")}`],
-      }),
-      sourceProperty: "bc",
-      sourceYear: 2026,
-      ukAirRef: "UKA01055",
-      siteRef: "SHUN",
-    }),
-    /data row at line 6 must contain 24 hourly cells/,
-  );
-});
-
-test("Black Carbon annual parser rejects source dates outside the requested year", () => {
-  assert.throws(
-    () => parseUkAirBlackCarbonAnnualCsv({
-      bytes: annualCsv({ rows: [hourlyDataRow("31-12-2025", { 24: 1 })] }),
-      sourceProperty: "bc",
-      sourceYear: 2026,
-      ukAirRef: "UKA01055",
-      siteRef: "SHUN",
-    }),
-    /row outside source year 2026/,
-  );
-});
-
-test("Black Carbon annual routing is exact and year-boundary selection reuses the shared helper", () => {
+test("Black Carbon ATOM routing is exact and year-boundary selection reuses the shared helper", () => {
   assert.equal(
-    buildUkAirBlackCarbonAnnualUrl({
-      siteRef: "SHUN",
-      sourceProperty: "bc",
-      sourceYear: 2026,
-    }),
-    "https://uk-air.defra.gov.uk/datastore/data_files/site_pol_data/SHUN_BC_2026.csv",
+    buildUkAirBlackCarbonAtomUrl({ siteRef: "SHUN", sourceYear: 2026 }),
+    "https://uk-air.defra.gov.uk/data/atom-dls/observations/auto/GB_FixedObservations_2026_SHUN.xml",
   );
-  assert.equal(
-    buildUkAirBlackCarbonAnnualUrl({
-      siteRef: "SHUN",
-      sourceProperty: "uv370",
-      sourceYear: 2026,
-    }),
-    "https://uk-air.defra.gov.uk/datastore/data_files/site_pol_data/SHUN_U_Violet_2026.csv",
-  );
-  assert.deepEqual(
-    requiredBlackCarbonAnnualSourceYears(["2020-01-01"]).years,
-    [2019, 2020],
-  );
+  assert.deepEqual(requiredBlackCarbonAnnualSourceYears(["2020-01-01"]).years, [2019, 2020]);
 });
 
 test("metadata resolution uses ukair_bc identities and the authoritative site_ref bridge", async () => {
@@ -422,8 +188,8 @@ test("metadata resolution uses ukair_bc identities and the authoritative site_re
       bridge_uk_air_ref: "UKA01055",
       site_ref: "SHUN",
       raw_payload: {
-        supported_properties: ["bc"],
-        supporting_files: { bc: ["SHUN_BC_2026.csv"] },
+        catalogue_row: { "UK-AIR ID": "UKA01055", "EU Site ID": "GB1497A" },
+        supporting_files: {},
       },
     }] },
     { rows: [{
@@ -434,6 +200,14 @@ test("metadata resolution uses ukair_bc identities and the authoritative site_re
       timeseries_ref: "UKA01055:bc",
       uom: "ug/m3",
       pollutant_code: "bc",
+    }, {
+      timeseries_id: 202,
+      station_id: "101",
+      connector_id: 8,
+      service_ref: "ukair_bc",
+      timeseries_ref: "UKA01055:uv370",
+      uom: "ug/m3",
+      pollutant_code: "uv370",
     }] },
   ];
   const metadata = await resolveBlackCarbonMetadata({
@@ -443,7 +217,7 @@ test("metadata resolution uses ukair_bc identities and the authoritative site_re
     },
   }, {
     stationRefs: ["UKA01055"],
-    properties: ["bc"],
+    properties: ["bc", "uv370"],
   });
 
   assert.deepEqual(calls[0].params, ["ukair_bc"]);
@@ -451,13 +225,17 @@ test("metadata resolution uses ukair_bc identities and the authoritative site_re
   assert.equal(metadata.connector_id, 8);
   const acquisition = planAnnualSourceRequests({
     metadata,
-    properties: ["bc"],
+    properties: ["bc", "uv370"],
     requiredYears: [2026],
+    fromDay: TEST_SCOPE.day_utc,
+    toDay: TEST_SCOPE.day_utc,
   });
   assert.equal(acquisition.requests.length, 1);
+  assert.deepEqual(acquisition.requests[0].source_properties, ["bc", "uv370"]);
+  assert.equal(acquisition.requests[0].eu_site_id, "GB1497A");
   assert.equal(
     acquisition.requests[0].source_url,
-    "https://uk-air.defra.gov.uk/datastore/data_files/site_pol_data/SHUN_BC_2026.csv",
+    "https://uk-air.defra.gov.uk/data/atom-dls/observations/auto/GB_FixedObservations_2026_SHUN.xml",
   );
 });
 
@@ -668,306 +446,90 @@ test("valid day-selected connector preserves an unselected station peer", async 
   }), [{ ...stationA, value: 3 }, stationB]);
 });
 
-test("current-year missing station date skips only that timeseries and preserves canonical rows", () => {
-  const missing = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "MISS",
-  });
-  const peer = blackCarbonStation({
-    stationId: 102,
-    timeseriesId: 202,
-    ukAirRef: "UKA00002",
-    siteRef: "PEER",
-  });
-  const routed = buildCurrentYearDesiredScopes({
-    days: ["2026-09-02"],
-    stations: [missing, peer],
-    acquiredSources: [
-      acquiredBlackCarbonSource(missing, [
-        hourlyDataRow("01-09-2026", { 24: 1 }),
-      ]),
-      acquiredBlackCarbonSource(peer, [
-        hourlyDataRow("01-09-2026", { 24: 2 }),
-        hourlyDataRow("02-09-2026", { 1: 3 }),
-      ]),
-    ],
-  });
-
-  assert.equal(routed.blockedScopes.length, 0);
-  assert.equal(routed.partitions.length, 1);
-  assert.deepEqual(routed.partitions[0].selected_timeseries_authority, [{
-    timeseries_id: 202,
-    authoritative_hours_utc: ALL_UTC_HOURS,
-  }]);
-  assert.deepEqual(routed.partitions[0].rows.map((row) => row.timeseries_id), [202, 202]);
-  assert.deepEqual(routed.temporarySourceGaps, [{
-    station: "UKA00001",
+test("ATOM omitted intervals and series cannot delete canonical observations", async () => {
+  const day = TEST_SCOPE.day_utc;
+  const station = {
     station_id: 101,
-    timeseries_id: 201,
-    timeseries_ref: "UKA00001:bc",
-    property: "bc",
-    canonical_day_utc: "2026-09-02",
-    source_year: 2026,
-    missing_source_date: "2026-09-02",
-    reason: "temporary_current_year_source_date_not_present",
-  }]);
-
-  const existingMissingRow = {
-    connector_id: 8,
-    station_id: 101,
-    timeseries_id: 201,
-    pollutant_code: "bc",
-    observed_at_utc: "2026-09-02T01:00:00.000Z",
-    value: 99,
-    verification_status: "R",
+    uk_air_ref: "UKA01055",
+    site_ref: "SHUN",
+    raw_payload: { catalogue_row: { "UK-AIR ID": "UKA01055", "EU Site ID": "GB1497A" } },
+    timeseries: new Map([
+      ["bc", { timeseries_id: 201 }],
+      ["uv370", { timeseries_id: 202 }],
+    ]),
   };
-  const merged = mergeSelectedTimeseriesRows({
-    currentRows: [existingMissingRow],
-    desiredRows: routed.partitions[0].rows,
-    selectedTimeseriesAuthority: routed.partitions[0].selected_timeseries_authority,
-  });
-  assert.ok(merged.some((row) => JSON.stringify(row) === JSON.stringify(existingMissingRow)));
-
-  const later = buildCurrentYearDesiredScopes({
-    days: ["2026-09-02"],
-    stations: [missing, peer],
-    acquiredSources: [
-      acquiredBlackCarbonSource(missing, [
-        hourlyDataRow("01-09-2026", { 24: 1 }),
-        hourlyDataRow("02-09-2026", { 1: 7 }),
-      ]),
-      acquiredBlackCarbonSource(peer, [
-        hourlyDataRow("01-09-2026", { 24: 2 }),
-        hourlyDataRow("02-09-2026", { 1: 3 }),
-      ]),
-    ],
-  });
-  assert.deepEqual(
-    later.partitions[0].selected_timeseries_authority.map((entry) => entry.timeseries_id),
-    [201, 202],
-  );
-  assert.ok(later.partitions[0].rows.some(
-    (row) => row.timeseries_id === 201 && row.value === 7,
-  ));
-});
-
-test("current-year expected-file absence skips only that timeseries and later availability restores authority", () => {
-  const missing = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "MISS",
-    supportingFiles: [],
-  });
-  const peer = blackCarbonStation({
-    stationId: 102,
-    timeseriesId: 202,
-    ukAirRef: "UKA00002",
-    siteRef: "PEER",
-    supportingFiles: ["PEER_BC_2026.csv"],
-  });
+  const metadata = { connector_id: TEST_SCOPE.connector_id, selected_stations: [station] };
+  const properties = ["bc", "uv370"];
   const acquisitionPlan = planAnnualSourceRequests({
-    metadata: { selected_stations: [missing, peer] },
-    properties: ["bc"],
-    requiredYears: [2026],
+    metadata, properties, requiredYears: [2026], fromDay: day, toDay: day,
   });
-  assert.equal(acquisitionPlan.expectedAbsences.length, 1);
-  assert.equal(acquisitionPlan.expectedAbsences[0].timeseries_id, 201);
-  assert.equal(acquisitionPlan.expectedAbsences[0].authority,
-    "ukair_bc_station_refs.raw_payload.supporting_files");
-
-  const routed = buildCurrentYearDesiredScopes({
-    days: ["2026-09-02"],
-    stations: [missing, peer],
+  const request = acquisitionPlan.requests[0];
+  const bytes = Buffer.from(`
+<g:FeatureCollection xmlns:g="http://www.opengis.net/gml/3.2" xmlns:o="http://www.opengis.net/om/2.0"
+    xmlns:s="http://www.opengis.net/swe/2.0" xmlns:x="http://www.w3.org/1999/xlink">
+  <g:featureMember><o:OM_Observation g:id="bc">
+    <o:parameter><o:NamedValue>
+      <o:name x:href="http://dd.eionet.europa.eu/vocabulary/aq/processparameter/Station"/>
+      <o:value x:href="http://environment.data.gov.uk/air-quality/so/GB_Station_GB1497A"/>
+    </o:NamedValue></o:parameter>
+    <o:observedProperty x:href="http://dd.eionet.europa.eu/vocabulary/aq/pollutant/391"/>
+    <o:result><s:DataArray>
+      <s:elementCount><s:Count><s:value>1</s:value></s:Count></s:elementCount>
+      <s:elementType><s:DataRecord>
+        <s:field name="EndTime"/><s:field name="Value">
+          <s:Quantity definition="http://dd.eionet.europa.eu/vocabulary/aq/primaryObservation/hour">
+            <s:uom x:href="http://dd.eionet.europa.eu/vocabulary/uom/concentration/ug.m-3"/>
+          </s:Quantity>
+        </s:field><s:field name="StartTime"/><s:field name="Verification"/><s:field name="Validity"/>
+      </s:DataRecord></s:elementType>
+      <s:encoding><s:TextEncoding decimalSeparator="." tokenSeparator="," blockSeparator="@@"/></s:encoding>
+      <s:values>${day}T02:00:00Z,-99,${day}T01:00:00Z,2,-1</s:values>
+    </s:DataArray></o:result>
+  </o:OM_Observation></g:featureMember>
+</g:FeatureCollection>`);
+  const parsed = parseUkAirBlackCarbonAtom(bytes, request);
+  const routed = buildDesiredScopes({
+    days: [day],
+    properties,
+    metadata,
+    requiredYearsByDay: new Map([[day, [2026]]]),
     acquisitionPlan,
-    acquiredSources: [acquiredBlackCarbonSource(peer, [
-      hourlyDataRow("01-09-2026", { 24: 2 }),
-      hourlyDataRow("02-09-2026", { 1: 3 }),
-    ])],
+    acquiredSources: [{ ...request, status: "pinned", parse_status: "parsed", parsed }],
   });
+  assert.deepEqual(routed.partitions, []);
+  assert.deepEqual(routed.blockedScopes, []);
+  assert.deepEqual(routed.removedScopes, [{
+    scope: TEST_SCOPE,
+    selected_timeseries_authority: [{ timeseries_id: 201, authoritative_hours_utc: [2] }],
+  }]);
+  assert.deepEqual(routed.skippedUncoveredScopes.map((scope) => scope.pollutant_code), ["uv370"]);
+  assert.equal(routed.invalidSelectedHourCount, 1);
 
-  assert.equal(routed.blockedScopes.length, 0);
-  assert.equal(routed.partitions.length, 1);
-  assert.deepEqual(routed.partitions[0].selected_timeseries_authority, [{
-    timeseries_id: 202,
-    authoritative_hours_utc: ALL_UTC_HOURS,
-  }]);
-  assert.deepEqual(routed.temporarySourceGaps, [{
-    station: "UKA00001",
-    station_id: 101,
-    timeseries_id: 201,
-    timeseries_ref: "UKA00001:bc",
-    property: "bc",
-    canonical_day_utc: "2026-09-02",
-    source_year: 2026,
-    source_identity: "UKA00001\u0000bc\u00002026",
-    expected_annual_filename: "MISS_BC_2026.csv",
-    reason: "temporary_current_year_source_file_not_listed",
-  }]);
-  const existingMissingRow = {
-    connector_id: 8,
+  const existing = [0, 2, 3].map((hour) => ({
+    connector_id: TEST_SCOPE.connector_id,
     station_id: 101,
     timeseries_id: 201,
     pollutant_code: "bc",
-    observed_at_utc: "2026-09-02T01:00:00.000Z",
-    value: 99,
+    observed_at_utc: `${day}T0${hour}:00:00.000Z`,
+    value: hour,
     verification_status: "R",
-  };
-  const merged = mergeSelectedTimeseriesRows({
-    currentRows: [existingMissingRow],
-    desiredRows: routed.partitions[0].rows,
-    selectedTimeseriesAuthority: routed.partitions[0].selected_timeseries_authority,
+  }));
+  const fixture = blackCarbonCanonicalFixture(existing);
+  const { r2 } = memoryR2(publishedCanonicalAndExactFixtureObjects(fixture));
+  const filtered = await filterChangedWriterInputs({
+    plan: {
+      target_writer_git_sha: TEST_WRITER_GIT_SHA,
+      partitions: routed.partitions,
+      removed_scopes: routed.removedScopes,
+    },
+    r2,
+    generation: fixture.generation,
   });
-  assert.ok(merged.some((row) => JSON.stringify(row) === JSON.stringify(existingMissingRow)));
-
-  const nowAvailable = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "MISS",
-    supportingFiles: ["MISS_BC_2026.csv"],
-  });
-  const laterPlan = planAnnualSourceRequests({
-    metadata: { selected_stations: [nowAvailable, peer] },
-    properties: ["bc"],
-    requiredYears: [2026],
-  });
-  const later = buildCurrentYearDesiredScopes({
-    days: ["2026-09-02"],
-    stations: [nowAvailable, peer],
-    acquisitionPlan: laterPlan,
-    acquiredSources: [
-      acquiredBlackCarbonSource(nowAvailable, [
-        hourlyDataRow("01-09-2026", { 24: 1 }),
-        hourlyDataRow("02-09-2026", { 1: 7 }),
-      ]),
-      acquiredBlackCarbonSource(peer, [
-        hourlyDataRow("01-09-2026", { 24: 2 }),
-        hourlyDataRow("02-09-2026", { 1: 3 }),
-      ]),
-    ],
-  });
-  assert.equal(later.temporarySourceGaps.length, 0);
-  assert.deepEqual(
-    later.partitions[0].selected_timeseries_authority.map((entry) => entry.timeseries_id),
-    [201, 202],
-  );
+  assert.deepEqual(filtered.removedScopes, []);
+  assert.deepEqual(filtered.partitions[0].rows, [existing[0], existing[2]]);
 });
 
-test("all current-year expected-file absences route to the successful uncovered no-op path", () => {
-  const stations = [
-    blackCarbonStation({
-      stationId: 101,
-      timeseriesId: 201,
-      ukAirRef: "UKA00001",
-      siteRef: "ONE",
-      supportingFiles: [],
-    }),
-    blackCarbonStation({
-      stationId: 102,
-      timeseriesId: 202,
-      ukAirRef: "UKA00002",
-      siteRef: "TWO",
-      supportingFiles: [],
-    }),
-  ];
-  const acquisitionPlan = planAnnualSourceRequests({
-    metadata: { selected_stations: stations },
-    properties: ["bc"],
-    requiredYears: [2026],
-  });
-  const routed = buildCurrentYearDesiredScopes({
-    days: ["2026-09-02"],
-    stations,
-    acquisitionPlan,
-    acquiredSources: [],
-  });
-
-  assert.equal(routed.blockedScopes.length, 0);
-  assert.equal(routed.partitions.length, 0);
-  assert.equal(routed.removedScopes.length, 0);
-  assert.equal(routed.temporarySourceGaps.length, 2);
-  assert.deepEqual(routed.skippedUncoveredScopes, [{
-    day_utc: "2026-09-02",
-    connector_id: 8,
-    pollutant_code: "bc",
-    reason: "all_selected_timeseries_temporarily_uncovered",
-    temporarily_uncovered_timeseries_count: 2,
-  }]);
-});
-
-test("current-year expected-file absence wins over previous-year 24:00 at 1 January", () => {
-  const station = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "BOUND",
-    supportingFiles: ["BOUND_BC_2025.csv"],
-  });
-  const acquisitionPlan = planAnnualSourceRequests({
-    metadata: { selected_stations: [station] },
-    properties: ["bc"],
-    requiredYears: [2025, 2026],
-  });
-  const routed = buildCurrentYearDesiredScopes({
-    days: ["2026-01-01"],
-    stations: [station],
-    acquisitionPlan,
-    acquiredSources: [acquiredBlackCarbonSource(station, [
-      hourlyDataRow("31-12-2025", { 24: 7 }),
-    ], 2025)],
-    requiredYearsByDay: new Map([["2026-01-01", [2025, 2026]]]),
-  });
-
-  assert.equal(routed.blockedScopes.length, 0);
-  assert.equal(routed.partitions.length, 0);
-  assert.equal(routed.removedScopes.length, 0);
-  assert.equal(routed.skippedUncoveredScopes.length, 1);
-  assert.equal(routed.temporarySourceGaps[0].reason,
-    "temporary_current_year_source_file_not_listed");
-});
-
-test("represented current-year blank source dates retain selected removal authority", () => {
-  const station = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "BLNK",
-  });
-  const routed = buildCurrentYearDesiredScopes({
-    days: ["2026-09-02"],
-    stations: [station],
-    acquiredSources: [acquiredBlackCarbonSource(station, [
-      hourlyDataRow("01-09-2026", {}),
-      hourlyDataRow("02-09-2026", {}),
-    ])],
-  });
-
-  assert.equal(routed.temporarySourceGaps.length, 0);
-  assert.equal(routed.removedScopes.length, 1);
-  const removal = routed.removedScopes[0];
-  assert.deepEqual(removal.selected_timeseries_authority, [{
-    timeseries_id: 201,
-    authoritative_hours_utc: ALL_UTC_HOURS,
-  }]);
-  assert.deepEqual(mergeSelectedTimeseriesRows({
-    currentRows: [{
-      connector_id: 8,
-      station_id: 101,
-      timeseries_id: 201,
-      pollutant_code: "bc",
-      observed_at_utc: "2026-09-02T01:00:00.000Z",
-      value: 4,
-      verification_status: "R",
-    }],
-    desiredRows: [],
-    selectedTimeseriesAuthority: removal.selected_timeseries_authority,
-  }), []);
-});
-
-test("represented blank authority materializes through the protected explicit-removal path", async () => {
+test("explicitly selected absence removes an empty scope through the protected writer", async () => {
   const currentRow = {
     connector_id: 8,
     station_id: 101,
@@ -998,156 +560,6 @@ test("represented blank authority materializes through the protected explicit-re
   assert.deepEqual(filtered.partitions, []);
   assert.deepEqual(filtered.removedScopes, [TEST_SCOPE]);
   assert.deepEqual(filtered.unchangedScopes, []);
-});
-
-test("internal current-year source gaps are skipped while resumed dates reconcile covered hours", () => {
-  const station = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "GAPS",
-  });
-  const acquired = acquiredBlackCarbonSource(station, [
-    hourlyDataRow("01-09-2026", { 1: 1 }),
-    hourlyDataRow("10-09-2026", { 1: 10 }),
-  ]);
-  const routed = buildCurrentYearDesiredScopes({
-    days: ["2026-09-05", "2026-09-10"],
-    stations: [station],
-    acquiredSources: [acquired],
-  });
-
-  assert.deepEqual(routed.skippedUncoveredScopes, [{
-    day_utc: "2026-09-05",
-    connector_id: 8,
-    pollutant_code: "bc",
-    reason: "all_selected_timeseries_temporarily_uncovered",
-    temporarily_uncovered_timeseries_count: 1,
-  }]);
-  assert.equal(routed.partitions.length, 1);
-  assert.equal(routed.partitions[0].scope.day_utc, "2026-09-10");
-  assert.deepEqual(
-    routed.partitions[0].selected_timeseries_authority[0].authoritative_hours_utc,
-    ALL_UTC_HOURS.slice(1),
-  );
-  const preservedMidnight = {
-    connector_id: 8,
-    station_id: 101,
-    timeseries_id: 201,
-    pollutant_code: "bc",
-    observed_at_utc: "2026-09-10T00:00:00.000Z",
-    value: 9,
-    verification_status: "R",
-  };
-  const merged = mergeSelectedTimeseriesRows({
-    currentRows: [preservedMidnight, { ...preservedMidnight,
-      observed_at_utc: "2026-09-10T01:00:00.000Z", value: 2 }],
-    desiredRows: routed.partitions[0].rows,
-    selectedTimeseriesAuthority: routed.partitions[0].selected_timeseries_authority,
-  });
-  assert.ok(merged.some((row) => JSON.stringify(row) === JSON.stringify(preservedMidnight)));
-  assert.ok(merged.some((row) => row.observed_at_utc.endsWith("T01:00:00.000Z") && row.value === 10));
-});
-
-test("current-year acquisition and parse failures still block the canonical scope", () => {
-  const station = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "FAIL",
-  });
-  for (const [source, expected] of [[{
-    identity: "UKA00001\u0000bc\u00002026",
-    status: "failed",
-    error: "UK-AIR HTTP 503",
-  }, /UK-AIR HTTP 503/], [{
-    identity: "UKA00001\u0000bc\u00002026",
-    status: "pinned",
-    parse_status: "failed",
-    parse_error: "source series mismatch",
-  }, /source series mismatch/]]) {
-    const routed = buildCurrentYearDesiredScopes({
-      days: ["2026-09-02"],
-      stations: [station],
-      acquiredSources: [source],
-    });
-
-    assert.equal(routed.partitions.length, 0);
-    assert.equal(routed.removedScopes.length, 0);
-    assert.equal(routed.skippedUncoveredScopes.length, 0);
-    assert.equal(routed.blockedScopes.length, 1);
-    assert.match(routed.blockedScopes[0].blocked_reason, expected);
-  }
-});
-
-test("historical parsed files retain the existing conclusive selected-scope semantics", () => {
-  const station = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "HIST",
-  });
-  const parsed = parseUkAirBlackCarbonAnnualCsv({
-    bytes: annualCsv({ rows: [hourlyDataRow("01-01-2025", { 1: 1 })] }),
-    sourceProperty: "bc",
-    sourceYear: 2025,
-    ukAirRef: station.uk_air_ref,
-    siteRef: station.site_ref,
-  });
-  const routed = buildDesiredScopes({
-    days: ["2025-09-02"],
-    properties: ["bc"],
-    metadata: { connector_id: 8, selected_stations: [station] },
-    requiredYearsByDay: new Map([["2025-09-02", [2025]]]),
-    acquisitionPlan: { expectedAbsences: [], metadataBlockers: [] },
-    acquiredSources: [{
-      identity: "UKA00001\u0000bc\u00002025",
-      status: "pinned",
-      parse_status: "parsed",
-      parsed,
-    }],
-    currentYear: 2026,
-  });
-
-  assert.equal(routed.temporarySourceGaps.length, 0);
-  assert.equal(routed.skippedUncoveredScopes.length, 0);
-  assert.equal(routed.removedScopes.length, 1);
-  assert.deepEqual(routed.removedScopes[0].selected_timeseries_authority, [{
-    timeseries_id: 201,
-    authoritative_hours_utc: ALL_UTC_HOURS,
-  }]);
-});
-
-test("historical expected-file absence retains conclusive selected-scope semantics", () => {
-  const station = blackCarbonStation({
-    stationId: 101,
-    timeseriesId: 201,
-    ukAirRef: "UKA00001",
-    siteRef: "HIST",
-    supportingFiles: [],
-  });
-  const acquisitionPlan = planAnnualSourceRequests({
-    metadata: { selected_stations: [station] },
-    properties: ["bc"],
-    requiredYears: [2025],
-  });
-  const routed = buildDesiredScopes({
-    days: ["2025-09-02"],
-    properties: ["bc"],
-    metadata: { connector_id: 8, selected_stations: [station] },
-    requiredYearsByDay: new Map([["2025-09-02", [2025]]]),
-    acquisitionPlan,
-    acquiredSources: [],
-    currentYear: 2026,
-  });
-
-  assert.equal(routed.temporarySourceGaps.length, 0);
-  assert.equal(routed.skippedUncoveredScopes.length, 0);
-  assert.equal(routed.removedScopes.length, 1);
-  assert.deepEqual(routed.removedScopes[0].selected_timeseries_authority, [{
-    timeseries_id: 201,
-    authoritative_hours_utc: ALL_UTC_HOURS,
-  }]);
 });
 
 test("an identical selected-scope lifecycle is a no-op when canonical and exact-v3 bodies match", async () => {

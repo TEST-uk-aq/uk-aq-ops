@@ -12,14 +12,14 @@ import { Client } from "pg";
 import {
   UKAIR_BC_HISTORY_START_DAY,
   UKAIR_BC_PROPERTIES,
-  buildUkAirBlackCarbonAnnualUrl,
   normalizeSiteRef,
   normalizeUkaRef,
-  parseUkAirBlackCarbonAnnualCsv,
   requiredBlackCarbonAnnualSourceYears,
   routeBlackCarbonSelectedScopes,
   sha256Hex,
 } from "./uk_air_black_carbon_source.mjs";
+import { buildUkAirBlackCarbonAtomUrl } from "./uk_air_black_carbon_atom.mjs";
+import { acquireBlackCarbonAtom } from "./uk_air_black_carbon_atom_acquisition.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RECONCILER_PATH = fileURLToPath(import.meta.url);
@@ -34,7 +34,7 @@ const LOCKED_RECONCILER_PATH = path.join(
 );
 const LOCK_OWNER = "ukair_bc_observation_reconciler";
 const REPORT_SCOPE_SAMPLE_LIMIT = 200;
-const DEFAULT_DOWNLOAD_CONCURRENCY = 4;
+const MAX_DOWNLOAD_CONCURRENCY = 3;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
 const DEFAULT_DOWNLOAD_RETRIES = 3;
 const DEFAULT_DAILY_HORIZON_DAYS = 14;
@@ -59,7 +59,7 @@ function usage() {
     "  --environment <TEST|LIVE>  Required target identity; must match UK_AQ_ENV_NAME",
     "  --run-id <id>              Optional stable run identity",
     "  --evidence-root <path>     Parent directory for run evidence (default: tmp/...)",
-    "  --download-concurrency <n> Bounded annual-file downloads (default: 4)",
+    "  --download-concurrency <n> Concurrent station/year XML requests (default and maximum: 3)",
     "  --download-timeout-ms <n>  Per-attempt timeout (default: 60000)",
     "  --download-retries <n>     Total attempts for retryable failures (default: 3)",
     "  -h, --help                 Show this help",
@@ -127,7 +127,7 @@ export function parseReconcilerArgs(argv, { now = new Date() } = {}) {
     environment: "",
     runId: "",
     evidenceRoot: path.join(REPOSITORY_ROOT, "tmp/ukair_bc_observation_reconciler"),
-    downloadConcurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
+    downloadConcurrency: MAX_DOWNLOAD_CONCURRENCY,
     downloadTimeoutMs: DEFAULT_DOWNLOAD_TIMEOUT_MS,
     downloadRetries: DEFAULT_DOWNLOAD_RETRIES,
   };
@@ -152,7 +152,7 @@ export function parseReconcilerArgs(argv, { now = new Date() } = {}) {
     else if (flag === "--run-id") args.runId = requireValue(argv, index++, flag);
     else if (flag === "--evidence-root") args.evidenceRoot = path.resolve(requireValue(argv, index++, flag));
     else if (flag === "--download-concurrency") {
-      args.downloadConcurrency = parsePositiveInteger(requireValue(argv, index++, flag), flag, { min: 1, max: 16 });
+      args.downloadConcurrency = parsePositiveInteger(requireValue(argv, index++, flag), flag, { min: 1, max: MAX_DOWNLOAD_CONCURRENCY });
     } else if (flag === "--download-timeout-ms") {
       args.downloadTimeoutMs = parsePositiveInteger(requireValue(argv, index++, flag), flag, { min: 1_000, max: 600_000 });
     } else if (flag === "--download-retries") {
@@ -362,7 +362,9 @@ order by t.station_id, lower(btrim(op.code)), t.id
       pollutant_code: property,
     });
   }
-  const requestedRefs = stationRefs.length ? stationRefs : [...stationByRef.keys()];
+  const requestedRefs = stationRefs.length ? stationRefs : [...stationByRef.values()]
+    .filter((station) => station.timeseries.size > 0)
+    .map((station) => station.uk_air_ref);
   const missingRequested = requestedRefs.filter((ref) => !stationByRef.has(ref));
   if (missingRequested.length) {
     throw new Error(`Selected canonical stations are missing: ${missingRequested.join(",")}`);
@@ -382,123 +384,54 @@ order by t.station_id, lower(btrim(op.code)), t.id
   });
 }
 
-function supportingFilesFor(station, property) {
-  const values = station.raw_payload?.supporting_files?.[property];
-  if (!Array.isArray(values)) return null;
-  return new Set(values.map((value) => path.basename(String(value || "")).toUpperCase()));
+function sourceIdentity(ukAirRef, year) {
+  return `${ukAirRef}\u0000${year}`;
 }
 
-export function planAnnualSourceRequests({ metadata, properties, requiredYears }) {
+export function planAnnualSourceRequests({ metadata, properties, requiredYears, fromDay, toDay }) {
   const requests = [];
-  const expectedAbsences = [];
   const metadataBlockers = [];
+  const siteRefs = new Set();
+  const euSiteIds = new Set();
   for (const station of metadata.selected_stations) {
-    for (const property of properties) {
-      const timeseries = station.timeseries.get(property);
-      const supportedProperties = new Set(
-        Array.isArray(station.raw_payload?.supported_properties)
-          ? station.raw_payload.supported_properties.map((value) => String(value).toLowerCase())
-          : [],
-      );
-      if (!timeseries) {
-        if (supportedProperties.has(property)) {
-          metadataBlockers.push({
-            uk_air_ref: station.uk_air_ref,
-            source_property: property,
-            reason: "source-supported property has no canonical timeseries mapping",
-          });
-        }
-        continue;
-      }
-      if (!station.site_ref) {
+    const sourceProperties = properties.filter((property) => station.timeseries.has(property));
+    if (!sourceProperties.length) continue;
+    const catalogueRow = station.raw_payload?.catalogue_row;
+    const euSiteId = String(catalogueRow?.["EU Site ID"] || "").trim().toUpperCase();
+    const catalogueUka = String(catalogueRow?.["UK-AIR ID"] || "").trim().toUpperCase();
+    if (!station.site_ref || !/^[A-Z]{2}[A-Z0-9]{3,20}$/.test(euSiteId) ||
+        catalogueUka !== station.uk_air_ref) {
+      for (const property of sourceProperties) {
         metadataBlockers.push({
           uk_air_ref: station.uk_air_ref,
           source_property: property,
-          reason: "authoritative site_ref is unresolved",
+          reason: "authoritative UK-AIR site_ref or catalogue station identity is unresolved or contradictory",
         });
-        continue;
       }
-      const siteRef = normalizeSiteRef(station.site_ref);
-      const supportingFiles = supportingFilesFor(station, property);
-      for (const sourceYear of requiredYears) {
-        const sourceUrl = buildUkAirBlackCarbonAnnualUrl({
-          siteRef,
-          sourceProperty: property,
-          sourceYear,
-        });
-        const basename = path.basename(new URL(sourceUrl).pathname).toUpperCase();
-        const identity = `${station.uk_air_ref}\u0000${property}\u0000${sourceYear}`;
-        const base = {
-          identity,
-          source_url: sourceUrl,
-          uk_air_ref: station.uk_air_ref,
-          site_ref: siteRef,
-          source_property: property,
-          source_year: sourceYear,
-          station_id: station.station_id,
-          timeseries_id: timeseries.timeseries_id,
-        };
-        if (supportingFiles && !supportingFiles.has(basename)) {
-          expectedAbsences.push({
-            ...base,
-            status: "expected_absence",
-            authority: "ukair_bc_station_refs.raw_payload.supporting_files",
-          });
-        } else requests.push(base);
-      }
+      continue;
+    }
+    const siteRef = normalizeSiteRef(station.site_ref);
+    if (siteRefs.has(siteRef) || euSiteIds.has(euSiteId)) {
+      throw new Error(`Ambiguous ATOM station routing for ${station.uk_air_ref}/${siteRef}/${euSiteId}`);
+    }
+    siteRefs.add(siteRef);
+    euSiteIds.add(euSiteId);
+    for (const sourceYear of requiredYears) {
+      requests.push({
+        identity: sourceIdentity(station.uk_air_ref, sourceYear),
+        source_url: buildUkAirBlackCarbonAtomUrl({ siteRef, sourceYear }),
+        uk_air_ref: station.uk_air_ref,
+        site_ref: siteRef,
+        eu_site_id: euSiteId,
+        source_properties: sourceProperties,
+        source_year: sourceYear,
+        station_id: station.station_id,
+        from_day: fromDay,
+        to_day: toDay,
+      });
     }
   }
-  return Object.freeze({
-    requests: Object.freeze(requests),
-    expectedAbsences: Object.freeze(expectedAbsences),
-    metadataBlockers: Object.freeze(metadataBlockers),
-  });
-}
-
-async function wait(delayMs) {
-  await new Promise((resolve) => setTimeout(resolve, delayMs));
-}
-
-async function fetchAnnualSource(request, {
-  fetchImpl = fetch,
-  timeoutMs,
-  retries,
-  userAgent,
-}) {
-  let finalError = null;
-  for (let attempt = 1; attempt <= retries; attempt += 1) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const response = await fetchImpl(request.source_url, {
-        headers: { "user-agent": userAgent, accept: "text/csv,text/plain;q=0.9,*/*;q=0.1" },
-        redirect: "follow",
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        const error = new Error(`UK-AIR HTTP ${response.status}`);
-        error.retryable = response.status === 429 || response.status >= 500;
-        throw error;
-      }
-      const bytes = Buffer.from(await response.arrayBuffer());
-      return Object.freeze({
-        bytes,
-        etag: response.headers.get("etag") || null,
-        last_modified: response.headers.get("last-modified") || null,
-        acquired_at_utc: new Date().toISOString(),
-        attempt_count: attempt,
-      });
-    } catch (error) {
-      finalError = error;
-      const retryable = error?.name === "AbortError" || error?.retryable === true ||
-        ["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN"].includes(error?.code);
-      if (!retryable || attempt === retries) break;
-      await wait(Math.min(5_000, 250 * 2 ** (attempt - 1)));
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  throw finalError || new Error("UK-AIR download failed");
+  return { requests, metadataBlockers };
 }
 
 async function mapLimit(values, limit, mapper) {
@@ -514,110 +447,30 @@ async function mapLimit(values, limit, mapper) {
   return results;
 }
 
-async function pinSourceBytes(runDir, request, acquired) {
-  const sha256 = sha256Hex(acquired.bytes);
-  const directory = path.join(
-    runDir,
-    "source",
-    request.uk_air_ref,
-    request.source_property,
-    String(request.source_year),
-  );
-  const pinnedPath = path.join(directory, `${sha256}.csv`);
-  await fs.mkdir(directory, { recursive: true });
-  try {
-    await fs.writeFile(pinnedPath, acquired.bytes, { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    if (error?.code !== "EEXIST") throw error;
-    const existing = await fs.readFile(pinnedPath);
-    if (existing.byteLength !== acquired.bytes.byteLength || sha256Hex(existing) !== sha256) {
-      throw new Error(`Existing pinned source identity is contradictory: ${pinnedPath}`);
-    }
-  }
-  return Object.freeze({ sha256, pinnedPath });
-}
-
-async function acquireAndParseSources({ requests, args, runDir, fetchImpl = fetch }) {
+async function acquireAndParseSources({ requests, args, runDir }) {
+  const cacheRoot = path.join(REPOSITORY_ROOT, "tmp/ukair_bc_atom_source_cache", args.environment);
   return await mapLimit(requests, args.downloadConcurrency, async (request) => {
     try {
-      const acquired = await fetchAnnualSource(request, {
-        fetchImpl,
-        timeoutMs: args.downloadTimeoutMs,
-        retries: args.downloadRetries,
-        userAgent: `UK-AQ-${args.environment}-ukair-bc-observation-reconciler/1`,
-      });
-      const pinned = await pinSourceBytes(runDir, request, acquired);
-      let parsed = null;
-      let parseError = null;
-      try {
-        parsed = parseUkAirBlackCarbonAnnualCsv({
-          bytes: acquired.bytes,
-          sourceProperty: request.source_property,
-          sourceYear: request.source_year,
-          ukAirRef: request.uk_air_ref,
-          siteRef: request.site_ref,
-        });
-      } catch (error) {
-        parseError = error instanceof Error ? error.message : String(error);
-      }
-      return Object.freeze({
-        ...request,
-        status: "pinned",
-        downloaded_byte_size: acquired.bytes.byteLength,
-        sha256: pinned.sha256,
-        source_supplied_date: parsed?.source_supplied_date || null,
-        http_etag: acquired.etag,
-        http_last_modified: acquired.last_modified,
-        acquired_at_utc: acquired.acquired_at_utc,
-        attempt_count: acquired.attempt_count,
-        pinned_path: pinned.pinnedPath,
-        parse_status: parsed ? "parsed" : "failed",
-        parse_error: parseError,
-        parsed,
-      });
+      return await acquireBlackCarbonAtom(request, { args, runDir, cacheRoot });
     } catch (error) {
-      return Object.freeze({
+      return {
         ...request,
         status: "failed",
         error: error instanceof Error ? error.message : String(error),
-      });
+      };
     }
   });
 }
 
-function sourceIdentity(ukAirRef, property, year) {
-  return `${ukAirRef}\u0000${property}\u0000${year}`;
-}
-
-function summarizeSourceEvidence(entry) {
+function summarizeSourceEvidence({ parsed, ...entry }) {
   return {
-    source_url: entry.source_url,
-    uk_air_ref: entry.uk_air_ref,
-    site_ref: entry.site_ref,
-    source_property: entry.source_property,
-    source_year: entry.source_year,
-    status: entry.status,
-    downloaded_byte_size: entry.downloaded_byte_size || null,
-    sha256: entry.sha256 || null,
-    source_supplied_date: entry.source_supplied_date || null,
-    http_etag: entry.http_etag || null,
-    http_last_modified: entry.http_last_modified || null,
-    acquired_at_utc: entry.acquired_at_utc || null,
-    pinned_path: entry.pinned_path || null,
-    parse_status: entry.parse_status || null,
-    parse_error: entry.parse_error || null,
-    error: entry.error || null,
-    source_rows: entry.parsed?.source_rows || 0,
-    valid_observation_count: entry.parsed?.valid_observation_count || 0,
-    missing_cell_count: entry.parsed?.missing_cell_count || 0,
-    provisional_count: entry.parsed?.provisional_count || 0,
-    ratified_count: entry.parsed?.ratified_count || 0,
-    zero_count: entry.parsed?.zero_count || 0,
-    source_date_count: entry.parsed?.source_date_count || 0,
-    first_source_date: entry.parsed?.first_source_date || null,
-    last_source_date: entry.parsed?.last_source_date || null,
-    first_observed_at_utc: entry.parsed?.first_observed_at_utc || null,
-    last_observed_at_utc: entry.parsed?.last_observed_at_utc || null,
+    ...entry,
+    series: entry.source_properties.map((property) => {
+      const series = parsed?.get(property);
+      if (!series) return { source_property: property, present: parsed ? false : null };
+      const { days, ...evidence } = series;
+      return { ...evidence, present: true };
+    }),
   };
 }
 
@@ -628,156 +481,105 @@ export function buildDesiredScopes({
   requiredYearsByDay,
   acquisitionPlan,
   acquiredSources,
-  currentYear = new Date().getUTCFullYear(),
 }) {
   const acquiredByIdentity = new Map(acquiredSources.map((entry) => [entry.identity, entry]));
-  const absenceByIdentity = new Map(
-    acquisitionPlan.expectedAbsences.map((entry) => [entry.identity, entry]),
-  );
-  const blockerByStationProperty = new Map();
-  for (const blocker of acquisitionPlan.metadataBlockers) {
-    blockerByStationProperty.set(
-      `${blocker.uk_air_ref}\u0000${blocker.source_property}`,
-      blocker.reason,
-    );
-  }
+  const blockerByStationProperty = new Map(acquisitionPlan.metadataBlockers.map((blocker) => [
+    `${blocker.uk_air_ref}\u0000${blocker.source_property}`,
+    blocker.reason,
+  ]));
   const scopes = [];
+  let invalidSelectedHourCount = 0;
   for (const dayUtc of days) {
     for (const property of properties) {
       const rows = [];
       const blockers = [];
       const selectedTimeseriesAuthority = [];
       const temporarySourceGaps = [];
-      const seenTimeseriesTimestamps = new Set();
       if (!metadata.selected_stations.some((station) => station.timeseries.has(property))) {
         blockers.push(`no selected station has a canonical ${property} timeseries mapping`);
       }
       for (const station of metadata.selected_stations) {
         const mapping = station.timeseries.get(property);
-        if (!mapping) {
-          const blocker = blockerByStationProperty.get(`${station.uk_air_ref}\u0000${property}`);
-          if (blocker) blockers.push(`${station.uk_air_ref}: ${blocker}`);
-          continue;
-        }
-        const metadataBlocker = blockerByStationProperty.get(
-          `${station.uk_air_ref}\u0000${property}`,
-        );
+        if (!mapping) continue;
+        const metadataBlocker = blockerByStationProperty.get(`${station.uk_air_ref}\u0000${property}`);
         if (metadataBlocker) {
           blockers.push(`${station.uk_air_ref}: ${metadataBlocker}`);
           continue;
         }
-        const stationRows = [];
-        let currentYearCoverage = null;
-        let currentYearExpectedAbsence = null;
+        const intervals = new Map();
+        let sourceFailed = false;
         for (const sourceYear of requiredYearsByDay.get(dayUtc)) {
-          const identity = sourceIdentity(station.uk_air_ref, property, sourceYear);
-          const expectedAbsence = absenceByIdentity.get(identity) || null;
-          if (expectedAbsence) {
-            if (sourceYear === currentYear && Number(dayUtc.slice(0, 4)) === currentYear) {
-              currentYearExpectedAbsence = expectedAbsence;
-            }
-            continue;
-          }
-          const source = acquiredByIdentity.get(identity);
-          if (!source || source.status !== "pinned" || source.parse_status !== "parsed") {
+          const source = acquiredByIdentity.get(sourceIdentity(station.uk_air_ref, sourceYear));
+          if (source?.parse_status !== "parsed") {
             blockers.push(
               `${station.uk_air_ref}/${property}/${sourceYear}: ${source?.parse_error || source?.error || "source unavailable"}`,
             );
+            sourceFailed = true;
             continue;
           }
-          if (sourceYear === currentYear && Number(dayUtc.slice(0, 4)) === currentYear) {
-            const sourceDates = new Set(source.parsed.source_date_days || []);
-            const previousDay = shiftDay(dayUtc, -1);
-            currentYearCoverage = Object.freeze({
-              selected_source_date_present: sourceDates.has(dayUtc),
-              previous_source_date_present:
-                Number(previousDay.slice(0, 4)) !== currentYear || sourceDates.has(previousDay),
-            });
-          }
-          for (const sourceRow of source.parsed.rows) {
-            if (sourceRow.observed_at_utc.slice(0, 10) !== dayUtc) continue;
-            stationRows.push(Object.freeze({
-              connector_id: metadata.connector_id,
-              station_id: station.station_id,
-              timeseries_id: mapping.timeseries_id,
-              pollutant_code: property,
-              observed_at_utc: sourceRow.observed_at_utc,
-              value: sourceRow.value,
-              verification_status: sourceRow.verification_status,
-            }));
+          const seriesDay = source.parsed.get(property)?.days.get(dayUtc);
+          for (const [hour, row] of seriesDay || []) {
+            if (intervals.has(hour)) {
+              const previous = intervals.get(hour);
+              if (previous?.value !== row?.value ||
+                  previous?.verification_status !== row?.verification_status) {
+                blockers.push(`${station.uk_air_ref}/${property}: conflicting canonical hour ${hour}`);
+                sourceFailed = true;
+              }
+              continue;
+            }
+            intervals.set(hour, row);
           }
         }
-        if (currentYearExpectedAbsence) {
-          temporarySourceGaps.push(Object.freeze({
+        if (sourceFailed) continue;
+
+        const uncoveredHours = ALL_UTC_HOURS.filter((hour) => !intervals.has(hour));
+        if (uncoveredHours.length) {
+          temporarySourceGaps.push({
             station: station.uk_air_ref,
-            station_id: station.station_id,
             timeseries_id: mapping.timeseries_id,
-            timeseries_ref: mapping.timeseries_ref,
             property,
             canonical_day_utc: dayUtc,
-            source_year: currentYear,
-            source_identity: currentYearExpectedAbsence.identity,
-            expected_annual_filename: path.basename(
-              new URL(currentYearExpectedAbsence.source_url).pathname,
-            ),
-            reason: "temporary_current_year_source_file_not_listed",
-          }));
-          continue;
+            uncovered_hours_utc: uncoveredHours,
+            reason: "atom_intervals_not_represented",
+          });
         }
-        if (currentYearCoverage?.selected_source_date_present === false) {
-          temporarySourceGaps.push(Object.freeze({
-            station: station.uk_air_ref,
-            station_id: station.station_id,
-            timeseries_id: mapping.timeseries_id,
-            timeseries_ref: mapping.timeseries_ref,
-            property,
-            canonical_day_utc: dayUtc,
-            source_year: currentYear,
-            missing_source_date: dayUtc,
-            reason: "temporary_current_year_source_date_not_present",
-          }));
-          continue;
-        }
-        const authoritativeHours = currentYearCoverage
-          ? [
-              ...(currentYearCoverage.previous_source_date_present ? [0] : []),
-              ...ALL_UTC_HOURS.slice(1),
-            ]
-          : ALL_UTC_HOURS;
-        selectedTimeseriesAuthority.push(Object.freeze({
+        if (!intervals.size) continue;
+        selectedTimeseriesAuthority.push({
           timeseries_id: mapping.timeseries_id,
-          authoritative_hours_utc: Object.freeze(authoritativeHours),
-        }));
-        const authoritativeHourSet = new Set(authoritativeHours);
-        for (const row of stationRows) {
-          const hourUtc = Number(row.observed_at_utc.slice(11, 13));
-          if (!authoritativeHourSet.has(hourUtc)) continue;
-          const duplicateKey = `${mapping.timeseries_id}\u0000${row.observed_at_utc}`;
-          if (seenTimeseriesTimestamps.has(duplicateKey)) {
-            blockers.push(`${station.uk_air_ref}/${property}: duplicate canonical timestamp`);
+          authoritative_hours_utc: [...intervals.keys()],
+        });
+        for (const row of intervals.values()) {
+          if (row === null) {
+            invalidSelectedHourCount++;
             continue;
           }
-          seenTimeseriesTimestamps.add(duplicateKey);
-          rows.push(row);
+          rows.push({
+            connector_id: metadata.connector_id,
+            station_id: station.station_id,
+            timeseries_id: mapping.timeseries_id,
+            pollutant_code: property,
+            ...row,
+          });
         }
       }
       rows.sort((left, right) =>
         left.observed_at_utc.localeCompare(right.observed_at_utc) ||
         left.timeseries_id - right.timeseries_id
       );
-      scopes.push(Object.freeze({
+      scopes.push({
         day_utc: dayUtc,
         connector_id: metadata.connector_id,
         pollutant_code: property,
-        rows: Object.freeze(rows),
-        selected_timeseries_authority: Object.freeze(selectedTimeseriesAuthority),
-        temporary_source_gaps: Object.freeze(temporarySourceGaps),
+        rows,
+        selected_timeseries_authority: selectedTimeseriesAuthority,
+        temporary_source_gaps: temporarySourceGaps,
         conclusive: blockers.length === 0,
         blocked_reason: blockers.length ? blockers.join("; ") : null,
-      }));
+      });
     }
   }
-  return routeBlackCarbonSelectedScopes(scopes);
+  return { ...routeBlackCarbonSelectedScopes(scopes), invalidSelectedHourCount };
 }
 
 function resolveGitSha(env) {
@@ -800,14 +602,20 @@ async function writeJson(filePath, value) {
 }
 
 function reportSourceTotals(evidence) {
-  const parsed = evidence.filter((entry) => entry.parse_status === "parsed");
+  const parsed = evidence.flatMap((entry) => entry.series).filter((series) => series.present);
   const firstValues = parsed.map((entry) => entry.first_observed_at_utc).filter(Boolean).sort();
   const lastValues = parsed.map((entry) => entry.last_observed_at_utc).filter(Boolean).sort();
   const sum = (field) => parsed.reduce((total, entry) => total + Number(entry[field] || 0), 0);
   return {
     source_rows_parsed: sum("source_rows"),
     valid_observation_count: sum("valid_observation_count"),
-    missing_cell_count: sum("missing_cell_count"),
+    invalid_source_hour_count: sum("invalid_hour_count"),
+    missing_source_series_count: evidence.flatMap((entry) => entry.series)
+      .filter((series) => series.present === false).length,
+    source_http_304_count: evidence.filter((entry) => entry.conditional_not_modified).length,
+    source_cache_reuse_count: evidence.filter((entry) => entry.reused_pinned_bytes).length,
+    source_transferred_byte_size: evidence.reduce((total, entry) => total + (entry.transferred_byte_size || 0), 0),
+    source_decoded_byte_size: evidence.reduce((total, entry) => total + (entry.downloaded_byte_size || 0), 0),
     provisional_count: sum("provisional_count"),
     ratified_count: sum("ratified_count"),
     zero_count: sum("zero_count"),
@@ -1079,7 +887,6 @@ async function withMetadataClient(databaseUrl, callback) {
 export async function runBlackCarbonObservationReconciler({
   argv = process.argv.slice(2),
   env = process.env,
-  fetchImpl = fetch,
   now = new Date(),
   runBackfillYear,
   clock,
@@ -1127,12 +934,13 @@ export async function runBlackCarbonObservationReconciler({
     metadata,
     properties: args.properties,
     requiredYears: requiredYears.years,
+    fromDay: args.fromDay,
+    toDay: args.toDay,
   });
   const acquiredSources = await acquireAndParseSources({
     requests: acquisitionPlan.requests,
     args,
     runDir,
-    fetchImpl,
   });
   const routed = buildDesiredScopes({
     days,
@@ -1141,15 +949,9 @@ export async function runBlackCarbonObservationReconciler({
     requiredYearsByDay,
     acquisitionPlan,
     acquiredSources,
-    currentYear: now.getUTCFullYear(),
   });
-  const sourceEvidence = acquiredSources
-    .filter((entry) => entry.status === "pinned")
-    .map(summarizeSourceEvidence);
-  const allSourceEvidence = [
-    ...acquiredSources.map(summarizeSourceEvidence),
-    ...acquisitionPlan.expectedAbsences,
-  ];
+  const allSourceEvidence = acquiredSources.map(summarizeSourceEvidence);
+  const sourceEvidence = allSourceEvidence.filter((entry) => entry.parse_status === "parsed");
   const sourceTotals = reportSourceTotals(allSourceEvidence);
   const failures = [
     ...acquiredSources.filter((entry) => entry.status === "failed").map((entry) => ({
@@ -1183,8 +985,7 @@ export async function runBlackCarbonObservationReconciler({
     acquisition_ineligible_stations: metadata.acquisition_ineligible_stations,
     source_files_requested: acquisitionPlan.requests.length,
     source_files_successfully_pinned: sourceEvidence.length,
-    source_files_unavailable_or_failed: acquiredSources.filter((entry) => entry.status === "failed").length,
-    source_files_expected_absent: acquisitionPlan.expectedAbsences.length,
+    source_files_unavailable_or_failed: allSourceEvidence.length - sourceEvidence.length,
     source_evidence: allSourceEvidence,
     ...sourceTotals,
     desired_scope_count: days.length * args.properties.length,
@@ -1194,6 +995,11 @@ export async function runBlackCarbonObservationReconciler({
     ),
     source_selected_non_empty_scope_count: routed.partitions.length,
     source_selected_empty_scope_count: routed.removedScopes.length,
+    invalid_selected_hour_count: routed.invalidSelectedHourCount,
+    uncovered_selected_hour_count: routed.temporarySourceGaps.reduce(
+      (total, gap) => total + gap.uncovered_hours_utc.length,
+      0,
+    ),
     temporary_source_gap_count: routed.temporarySourceGaps.length,
     temporary_source_gap_samples:
       routed.temporarySourceGaps.slice(0, REPORT_SCOPE_SAMPLE_LIMIT),

@@ -183,6 +183,15 @@ jobs:
             fi
           fi
 
+      - name: Restore UK-AIR ATOM source cache
+        uses: actions/cache/restore@v5
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          path: tmp/ukair_bc_atom_source_cache/${{ env.UK_AQ_ENV_NAME }}
+          key: ukair-bc-atom-v1-${{ env.UK_AQ_ENV_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ukair-bc-atom-v1-${{ env.UK_AQ_ENV_NAME }}-
+
       - name: Reconcile UK-AIR Black Carbon observations
         id: reconcile
         run: |
@@ -200,6 +209,15 @@ jobs:
           if [ -n "${INPUT_STATIONS}" ]; then args+=(--station "${INPUT_STATIONS}"); fi
           if [ "${INPUT_APPLY}" = "true" ]; then args+=(--apply); else args+=(--dry-run); fi
           node scripts/ukair_bc/uk_aq_ukair_bc_observation_reconciler.mjs "${args[@]}"
+
+      - name: Save UK-AIR ATOM source cache
+        if: ${{ steps.reconcile.outcome == 'success' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        timeout-minutes: 5
+        with:
+          path: tmp/ukair_bc_atom_source_cache/${{ env.UK_AQ_ENV_NAME }}
+          key: ukair-bc-atom-v1-${{ env.UK_AQ_ENV_NAME }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Summarize existing reconciliation evidence
         id: health-summary
