@@ -95,9 +95,11 @@ def view(store, run_id, method):
     result = store.report(run_id)
     if method == "status":
         return {key: result[key] for key in ("id", "mode", "status", "phase", "deadline", "stop_reason",
-                                             "invocation", "usage_mode", "usage_observed_at", "usage")}
+                                             "invocation", "invocation_started_at", "invocation_finished_at",
+                                             "invocation_duration_seconds", "invocation_timing",
+                                             "usage_mode", "usage_observed_at", "usage")}
     if method == "evidence":
-        return {key: result[key] for key in ("evidence", "operations", "deployed", "git", "git_journal")}
+        return {key: result[key] for key in ("evidence", "broker_diagnostics", "operations", "deployed", "git", "git_journal")}
     return result if method == "report" else result[method]
 
 
@@ -131,6 +133,11 @@ def parser():
         sub.add_argument("run")
         if name == "report":
             sub.add_argument("--json", action="store_true")
+        elif name == "evidence":
+            detail = sub.add_mutually_exclusive_group()
+            detail.add_argument("--before", type=int, help="show broker diagnostics before this evidence ID")
+            detail.add_argument("--findings", nargs=2, metavar=("TASK", "EXPERIMENT"),
+                                help="show full stored redacted findings for one experiment")
         elif name == "submit":
             sub.add_argument("task", type=Path)
         elif name == "reprioritise":
@@ -271,6 +278,11 @@ def main():
             json_output(reconcile(store, args))
         elif args.command == "reconcile-git":
             json_output(reconcile_git(store, args))
+        elif args.command == "evidence" and args.before is not None:
+            json_output({"broker_diagnostics": store.diagnostics(args.run, args.before)})
+        elif args.command == "evidence" and args.findings:
+            task, experiment = args.findings
+            json_output(store.findings(args.run, slug(task), int(experiment)))
         elif args.command in {"status", "tasks", "experiments", "evidence", "report"}:
             result = view(store, args.run, args.command)
             if args.command == "report" and not args.json:

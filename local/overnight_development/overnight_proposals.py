@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from overnight_isolation import capture, minimal_env
 from overnight_policy import (LONDON, PolicyError, REVISION, canonical, deadline, file_hash, fingerprint, keys,
-                              load_json, private_file, relative, slug, validate_config, validate_manifest)
+                              load_json, private_file, relative, slug, utc, validate_config, validate_manifest)
 from overnight_state import lock, write_atomic
 
 
@@ -124,7 +124,8 @@ def summary(store, ident):
         raise PolicyError("Unknown run proposal")
     manifest = json.loads(row["manifest"])
     return {"proposal": ident, "sha256": row["sha256"], "capabilities_sha256": row["capabilities"],
-            "authorised_run": row["run"], "deadline": manifest["deadline"], "mode": manifest["mode"],
+            "created_at": utc(row["created"]), "authorised_run": row["run"],
+            "deadline": manifest["deadline"], "mode": manifest["mode"],
             "usage": manifest["usage"], "docs_revision": manifest.get("docs_revision"), "objectives": manifest["tasks"], "exclusions": manifest["exclusions"],
             "budgets": {key: manifest[key] for key in ("turns_per_task", "experiments_per_task", "max_tasks")},
             "repositories": {name: {key: spec[key] for key in ("branch", "git", "read", "write", "checks", "agents_sha256", "agents_files")

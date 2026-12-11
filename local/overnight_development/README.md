@@ -1,4 +1,4 @@
-# UK AQ Overnight Development System v1.1
+# UK AQ Overnight Development System v1.2
 
 The controller runs on macOS with Python 3.11+ and a compatible Codex CLI. It stores immutable run authority and work state in SQLite, drives Codex over private stdio, and brokers file changes, checks, GitHub operations and TEST operations. The isolated Codex working directory has no project checkout. Codex uses a scoped workspace broker for source discovery, literal search, ranged reads, compare-and-swap edits and named checks. Where direct app-server tool calls are available, it can make multiple calls per admitted turn. The fallback groups up to 12 local actions into one structured batch. The controller reviews admission before each action and returns actual results before any separate retain, revert or remote-operation decision. A run continues independently of Oscar.
 
@@ -74,7 +74,56 @@ Use the proposal and digest from the preview, then the run ID printed by `author
 
 A repository catalogue entry has a `policy` with the same repository fields as the run manifest. An overnight entry can add `review` with `checkout`, a full reviewed `revision`, and optional `paths` for nested AGENTS files and overrides. Proposal preparation reads those exact blobs offline and calculates their fingerprints. Give operation entries their existing manifest fields, with an optional pre-pinned `sha256`. The preview calculates adapter and tool fingerprints; reuse the capability record only when the resulting capabilities fingerprint matches. Keep capability evidence and credentials outside synced and candidate paths.
 
+### Objective completion and evidence
+
+Add optional `completion_criteria` to any task as a map of up to 12 criterion IDs to descriptions. The proposal preview and authorised scope include the map. Codex supplies `completion_dispositions` on a `retain`, `complete` or `block` decision. Each entry gives a criterion ID and one of `addressed`, `blocked` or `not_applicable`, with evidence, a concrete blocker or justification respectively. Reports show outstanding criteria and the experiment and turn supporting recorded dispositions. Submissions from objective templates must copy the exact criteria.
+
+`retain` seals a structurally validated candidate. If criteria remain outstanding and both budgets permit it, the task can continue from the retained result in its next experiment. At a budget limit it records the candidate and outstanding work as blocked. A blocked disposition produces a blocked task at conclusion. `complete` records a justified investigation without a code change in a clean experiment. It requires all named dispositions and any mandatory operational receipts. Existing tasks without named criteria can still finish on retention. Independent queued work can continue within the original allowance and deadline. A repository with unresolved workspace changes remains fenced.
+
+For eligible authorised source edits, the controller creates a dated archive from exact original bytes or reuses the same-day original. Successful edit results include `automatic_archive.path` and `automatic_archive.status` (`created` or `reused`). The log and evidence also record the archive. Direct archive writes are protected. An archive failure prevents the affected source edit.
+
+The report includes broker rejections, failed checks, interrupted actions and the unexecuted part of a batch. Check output and replacement bodies are excluded from these diagnostics. Use `evidence "$run" --before "$evidence_id"` to page through older records. Experiment findings preserve up to 12,000 redacted characters per field with an explicit truncation marker. If the report excerpt omits a field, use `evidence "$run" --findings "$task" "$experiment"` to read the full stored field from private state.
+
+Reports distinguish proposal creation and run authorisation from each invocation’s start, finish and monotonic execution duration. The cumulative total sums invocation durations across resumes. Scheduled waiting and time between invocations are excluded. A run with an unknown invocation duration shows a recorded subtotal and an unknown cumulative duration. Legacy logs with identifiable start and finish lines supply labelled estimates. Previously written reports remain in their original directories.
+
 The [TEST Communities trial profile](communities/README.md) supplies a protected workflow, private catalogue examples and the required provider setup and recovery procedure.
+
+### Daytime local-only TEST acceptance
+
+Use a fresh request and capability record from the reviewed TEST Ingest local-only profile. Set catalogue mode to `overnight` for the dedicated Git checkout. Use 18 turns and three experiments per task as ceilings, a two-task queue, required allowance monitoring and the reviewed v1.2 System Docs revision `a1f0818429b2073feaf18a3212d4ab52f2370d12`. Copy the prior verified Deno profile and keep its pinned structural checks. Set catalogue `operations` to `{}` and request `operations` to `[]`. Select only Git `branch` and `commit` on a fresh exclusive branch such as `overnight/daytime-communities-v12`. Set a future London deadline for this session and reserve plus buffer for each allowance window after reviewing current availability.
+
+Use two independent Communities tasks in the request. Give the first higher priority. If a bounded candidate is in scope, limit the repository's write scope to `supabase/functions/ingest_breathelondon/breathelondon_database.ts`. Include the reviewed source, diagnostics, check inputs and applicable instructions in the read scope.
+
+| Task | Suggested named criteria |
+| --- | --- |
+| `checkpoint-exchanges` | `call-sequence` — trace station and species transactions and count the separate client exchanges visible in source. `safe-candidate` — retain a structurally checked improvement only if it preserves independent commits, timeout bounds, error semantics and existing parameterised RPCs. Otherwise record the specific constraint and any handover. |
+| `connection-churn` | `lifecycle` — trace client creation, pool idle timeout and closure on errors without changing source. `measurement` — identify what available diagnostics can establish and the comparable real TEST measurements needed to distinguish connection churn from queue or transaction time. |
+
+```bash
+od=local/overnight_development
+state="$HOME/.local/state/uk-aq-overnight"
+settings="$HOME/.config/uk-aq-overnight"
+odctl() { python3 "$od/overnight.py" --root "$state" "$@"; }
+
+odctl propose --config "$settings/config.json" \
+  --catalogue "$settings/daytime-catalogue.json" --request "$settings/daytime-request.json"
+odctl proposal "$proposal"
+odctl authorise "$proposal" --sha256 "$proposal_sha256" \
+  --capability-evidence "$settings/daytime-capabilities.json"
+odctl start "$run"
+odctl tasks "$run"
+odctl experiments "$run"
+odctl evidence "$run"
+odctl report "$run"
+odctl report "$run" --json
+```
+
+Set `proposal`, `proposal_sha256` and `run` from the corresponding command outputs. Review each criterion, the scope, both allowance limits and the capability fingerprint before authorising. Follow the foreground phase output. To verify pause and resume, use `odctl pause "$run"` from a second terminal, wait for the invocation to exit, then run `odctl resume "$run"` within its original deadline.
+
+- Check that dispositions cite source or validation evidence. A partial retained candidate must stay visible with its outstanding criteria. Check that the second objective runs after the first completes or is safely blocked. The read-only objective can succeed with a `no_change` experiment.
+- Use the report's branch, baseline and candidate revisions to inspect any retained commit in its dedicated checkout. For a newly created archive, compare `git -C "$clone" show "$baseline:$source" | shasum -a 256` with `git -C "$clone" show "$candidate:$archive" | shasum -a 256`. For reuse, compare against the existing dated original. An investigation that finds no justified edit need not generate an archive or candidate.
+- If a broker rejection or failed check occurs naturally, compare its task, experiment, turn, step and unexecuted count across the log and evidence. Use the report's findings reference for any omitted detail.
+- Compare persisted invocation timestamps with `run.log`, and check that a later report query gives the same duration. After resume, compare cumulative active time with the sum of invocation durations. Compare starting and final recorded five-hour and weekly allowance and record the useful outcomes alongside turns and experiments used.
 
 ## Offline tooling profiles
 
@@ -185,4 +234,6 @@ python3 "$od/overnight.py" --root "$state" reconcile-git "$run" "$git_journal_id
   --verified-no-effect --evidence "$provider_evidence_reference"
 ```
 
-Check the journal ID in the run report. A failed reversal push stays pending and the affected repository waits on resume while independent repositories may continue. When an operator independently verifies the exact reversed branch head, use the same command with `--confirmed-revision "$reversal_sha"` in place of `--verified-no-effect`. If a local commit was interrupted while staged, inspect `git status`, the index and the expected candidate files in the dedicated checkout before continuing. Preserve any unrelated change. Use the draft PR and recorded branch, commit and provider identifiers to investigate or revert an accepted candidate. Avoid resetting a shared branch or deployment from the report alone. To roll back these corrections, restore the reviewed implementation from the pre-change commit or dated source archive and keep the private journal. The added proposal table is backward-compatible. Preserve operational state before restarting an older controller. The controller made no schema or repository environment-variable changes.
+Check the journal ID in the run report. A failed reversal push stays pending and the affected repository waits on resume while independent repositories may continue. When an operator independently verifies the exact reversed branch head, use the same command with `--confirmed-revision "$reversal_sha"` in place of `--verified-no-effect`. If a local commit was interrupted while staged, inspect `git status`, the index and the expected candidate files in the dedicated checkout before continuing. Preserve unrelated changes. A run report records historical deployment and acceptance, plus the latest locally recorded validation for the same resource and revision across runs. Establish current serving state and acceptance through the applicable domain evidence. Avoid resetting a shared branch or deployment from the report alone.
+
+To roll back the controller, stop active work, preserve the private SQLite database and reports, and restore the previous reviewed code or dated source archives. The v1.2 state changes add a nullable task field and separate invocation and diagnostic tables. An older controller can use the existing state for legacy task specifications. Review and authorise fresh legacy-compatible tasks for an older controller because it does not enforce named criteria.

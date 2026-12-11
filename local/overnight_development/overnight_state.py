@@ -1,15 +1,18 @@
 """Durable state and operator evidence. SQLite is the run authority."""
 from contextlib import contextmanager
+from datetime import datetime
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import time
 from uuid import uuid4
 
-from overnight_policy import PolicyError, candidate_digest, canonical, clean, deadline, fingerprint, integer, slug, text, utc, validate_task
+from overnight_policy import (PolicyError, bounded_finding, candidate_digest, canonical, clean, deadline, fingerprint,
+                              integer, slug, text, utc, validate_task)
 
 
 SCHEMA = """
@@ -27,6 +30,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status TEXT NOT NULL DEFAULT 'queued', created REAL NOT NULL, thread TEXT, active_turn TEXT,
     turns INTEGER NOT NULL DEFAULT 0, experiment INTEGER NOT NULL DEFAULT 1, context TEXT, note TEXT,
     last_action TEXT, repetitions INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0, pending_action TEXT,
+    dispositions TEXT,
     PRIMARY KEY (run, id)
 );
 CREATE TABLE IF NOT EXISTS experiments (
@@ -57,6 +61,7 @@ CREATE TABLE IF NOT EXISTS operations (
     candidate TEXT NOT NULL, previous TEXT, started REAL NOT NULL, finished REAL, status TEXT NOT NULL,
     rollback TEXT NOT NULL, evidence TEXT, restores_revision TEXT, incident TEXT
 );
+CREATE INDEX IF NOT EXISTS operations_resource_validation ON operations (resource, class, candidate, started);
 CREATE TABLE IF NOT EXISTS deployed (
     resource TEXT PRIMARY KEY, target TEXT NOT NULL, revision TEXT, recorded REAL NOT NULL,
     operation TEXT NOT NULL, last_known INTEGER NOT NULL
@@ -68,7 +73,55 @@ CREATE INDEX IF NOT EXISTS usage_run_id ON usage (run, id);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, run TEXT NOT NULL, occurred REAL NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS invocations (
+    directory TEXT PRIMARY KEY, run TEXT NOT NULL, started REAL NOT NULL,
+    finished REAL, duration REAL, exit_code INTEGER
+);
+CREATE INDEX IF NOT EXISTS invocations_run_started ON invocations (run, started);
+CREATE TABLE IF NOT EXISTS broker_diagnostics (
+    id INTEGER PRIMARY KEY, run TEXT NOT NULL, occurred REAL NOT NULL, detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS broker_diagnostics_run_id ON broker_diagnostics (run, id);
 """
+
+
+INVOCATION_NAME = re.compile(r"\d{8}T\d{6}Z_(?:local|overnight)_[0-9a-f]{8}")
+FINDINGS_REPORT_BYTES = 96_000
+DIAGNOSTIC_LIMIT = 50
+
+
+def legacy_invocation(directory, run_id):
+    """Read only the start and normal finalisation lines from a legacy invocation log."""
+    record = {"directory": str(directory), "started_at": None, "finished_at": None,
+              "duration_seconds": None, "timing": "unknown", "exit_code": None}
+    try:
+        log_path = directory / "run.log"
+        if log_path.is_symlink() or not log_path.is_file():
+            return record
+        with log_path.open("rb") as handle:
+            start = handle.readline(8192).decode()
+            offset = max(0, handle.seek(0, os.SEEK_END) - 8192)
+            handle.seek(offset)
+            tail = handle.read().decode(errors="replace").splitlines()
+        prefix = start.split(" ", 1)[0]
+        if not start.startswith(f"{prefix} Run {run_id} environment=TEST mode="):
+            return record
+        started = datetime.fromisoformat(prefix)
+        if started.utcoffset() is None:
+            return record
+        record["started_at"] = utc(started.timestamp())
+        for line in reversed(tail):
+            end = re.match(r"^(\S+) Run status=\w+ exit=(\d+) report=", line)
+            if end and line.endswith(str(directory / "report.json")):
+                finished = datetime.fromisoformat(end[1])
+                if finished.utcoffset() is None or finished < started:
+                    break
+                record.update(finished_at=utc(finished.timestamp()), duration_seconds=(finished - started).total_seconds(),
+                              timing="estimated_from_legacy_log", exit_code=int(end[2]))
+                break
+    except (OSError, ValueError, OverflowError):
+        pass
+    return record
 
 
 class Store:
@@ -80,7 +133,8 @@ class Store:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(SCHEMA)
         with self.tx():
-            for table, columns in (("tasks", ("pending_action",)), ("operations", ("restores_revision", "incident"))):
+            for table, columns in (("tasks", ("pending_action", "dispositions")),
+                                   ("operations", ("restores_revision", "incident"))):
                 existing = {row["name"] for row in self.rows(f"PRAGMA table_info({table})")}
                 for column in columns:
                     if column not in existing:
@@ -145,6 +199,64 @@ class Store:
     def event(self, run_id, kind, message):
         self.update("INSERT INTO events (run,occurred,kind,message) VALUES (?,?,?,?)",
                     run_id, time.time(), kind, clean(message))
+
+    def diagnostic(self, run_id, detail):
+        return self.db.execute("INSERT INTO broker_diagnostics (run,occurred,detail) VALUES (?,?,?)",
+                               (run_id, time.time(), canonical(detail))).lastrowid
+
+    def diagnostics(self, run_id, before=None):
+        self.run(run_id)
+        rows = self.rows("SELECT id,occurred,detail FROM broker_diagnostics WHERE run=? AND (? IS NULL OR id<?) "
+                         "ORDER BY id DESC LIMIT ?", run_id, before, before, DIAGNOSTIC_LIMIT + 1)
+        page = rows[:DIAGNOSTIC_LIMIT]
+        return {"entries": [{"id": row["id"], "occurred_at": utc(row["occurred"]), **json.loads(row["detail"])}
+                            for row in page],
+                "next_before": page[-1]["id"] if len(rows) > DIAGNOSTIC_LIMIT else None}
+
+    def findings(self, run_id, task, experiment):
+        self.run(run_id)
+        row = self.one("SELECT detail FROM experiments WHERE run=? AND task=? AND number=?", run_id, task, experiment)
+        if not row:
+            raise PolicyError("Unknown task experiment")
+        return {"run": run_id, "task": task, "experiment": experiment,
+                "findings": json.loads(row["detail"]) if row["detail"] else None}
+
+    def invocation_timing(self, run):
+        records = {row["directory"]: {"directory": row["directory"], "started_at": utc(row["started"]),
+                                      "finished_at": utc(row["finished"]) if row["finished"] is not None else None,
+                                      "duration_seconds": row["duration"], "exit_code": row["exit_code"],
+                                      "timing": "measured" if row["duration"] is not None else "unfinished"}
+                   for row in self.rows("SELECT directory,started,finished,duration,exit_code FROM invocations WHERE run=?",
+                                        run["id"])}
+        directory = self.root / run["id"]
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if (str(path) not in records and INVOCATION_NAME.fullmatch(path.name) and
+                        not path.is_symlink() and path.is_dir()):
+                    records[str(path)] = legacy_invocation(path, run["id"])
+        latest = records.get(run["invocation"], {})
+        ordered = sorted(records.values(), key=lambda item: Path(item["directory"]).name)
+        known = [item["duration_seconds"] for item in ordered if item["duration_seconds"] is not None]
+        if latest.get("timing") == "unfinished":
+            latest["timing"] = "finish_unrecorded"
+        for item in ordered:
+            if item["timing"] == "unfinished":
+                item["timing"] = "interrupted_unknown"
+        missing = len(ordered) - len(known)
+        if run["invocation"] and not latest:
+            missing += 1
+        first_start = ordered[0]["started_at"] if ordered else None
+        wait = max(0, round(datetime.fromisoformat(first_start).timestamp() - run["created"])) if first_start else None
+        return {"invocation_started_at": latest.get("started_at"), "invocation_finished_at": latest.get("finished_at"),
+                "invocation_duration_seconds": latest.get("duration_seconds"), "elapsed_seconds": latest.get("duration_seconds"),
+                "pre_invocation_wait_seconds": wait,
+                "invocation_timing": latest.get("timing", "unknown" if run["invocation"] else "not_started"),
+                "cumulative_active_seconds": round(sum(known), 3) if known and not missing else None,
+                "recorded_active_seconds": round(sum(known), 3),
+                "cumulative_timing": ("unknown" if missing or not known else
+                                      "estimated" if any(item["timing"] == "estimated_from_legacy_log" for item in ordered)
+                                      else "measured"),
+                "invocations_with_unknown_duration": missing, "invocations": ordered}
 
     def latch(self, run_id, reason):
         with self.tx():
@@ -213,26 +325,42 @@ class Store:
 
     def report(self, run_id):
         run = self.run(run_id)
-        tasks = self.rows("SELECT id,repo,spec,priority,status,thread,active_turn,turns,experiment,note "
+        proposal = self.one("SELECT id,created FROM proposals WHERE run=?", run_id)
+        tasks = self.rows("SELECT id,repo,spec,priority,status,thread,active_turn,turns,experiment,note,dispositions "
                           "FROM tasks WHERE run=? ORDER BY priority DESC,created", run_id)
         for task in tasks:
             task["spec"] = json.loads(task["spec"])
+            recorded = json.loads(task.pop("dispositions") or "{}")
+            task["completion_dispositions"] = {
+                name: recorded.get(name, {"status": "outstanding"})
+                for name in task["spec"].get("completion_criteria", {})}
         experiments = self.rows("SELECT task,number,started,finished,status,detail,structural,baseline,candidate "
                                 "FROM experiments WHERE run=? ORDER BY started", run_id)
-        for item in experiments:
+        remaining = FINDINGS_REPORT_BYTES
+        for item in reversed(experiments):
             item["detail"] = json.loads(item["detail"]) if item["detail"] else None
+            if item["detail"]:
+                omitted = []
+                for field, value in list(item["detail"].items()):
+                    size = len(canonical(value))
+                    if size > remaining:
+                        item["detail"][field] = "[Omitted from report. See private findings evidence.]"
+                        omitted.append(field)
+                    else:
+                        remaining -= size
+                if omitted:
+                    item["findings_evidence"] = {"task": item["task"], "experiment": item["number"], "fields": omitted}
             recorded = json.loads(item["structural"]) if item["structural"] else {}
             item["structural"] = {name: {field: check.get(field) for field in ("exit_code", "candidate_digest", "input_digest", "revision")}
                                   for name, check in recorded.items()}
         ops = self.rows("SELECT * FROM operations WHERE run=? ORDER BY started", run_id)
-        latest = {}
         for op in ops:
-            latest[op["task"], op["experiment"], op["name"], op["candidate"]] = op["id"]
             op["evidence"] = json.loads(op["evidence"]) if op["evidence"] else None
         deployed = self.rows("SELECT resource,target,revision,operation,last_known,recorded FROM deployed "
                              "WHERE resource IN (SELECT resource FROM operations WHERE run=?)", run_id)
         deployed_by_resource = {row["resource"]: row for row in deployed}
         task_repos = {task["id"]: task["repo"] for task in tasks}
+        validation_cache = {}
         for item in experiments:
             required = run["manifest"]["repos"][task_repos[item["task"]]].get("checks", {})
             actual = [op for op in ops if (op["task"], op["experiment"]) == (item["task"], item["number"])]
@@ -253,26 +381,47 @@ class Store:
                            and op["status"] in {"confirmed", "rolled_back", "needs_rollback"}]
             acceptances = [op for op in history if op["class"] == "validate" and op["status"] == "confirmed"
                            and op["evidence"].get("accepted") is True]
-            def currently_deployed(op):
-                current = deployed_by_resource.get(op["resource"], {})
-                return current.get("last_known") == 1 and current.get("revision") == candidate
+            resources = sorted({op["resource"] for op in history if op["class"] in {"deploy", "validate"}})
+            latest_validations = []
+            for resource in resources:
+                key = (resource, candidate)
+                if key not in validation_cache:
+                    last = self.one("SELECT id,run,target,status,candidate,started,evidence FROM operations "
+                                    "WHERE resource=? AND candidate=? AND class='validate' ORDER BY started DESC,id DESC LIMIT 1",
+                                    *key)
+                    if last:
+                        evidence = json.loads(last.pop("evidence") or "{}")
+                        last["accepted"] = None
+                        if last["status"] == "confirmed" and evidence.get("revision") == candidate:
+                            last["accepted"] = evidence.get("accepted")
+                        elif last["status"] in {"rejected", "needs_rollback"}:
+                            last["accepted"] = False
+                        last["started_at"] = utc(last.pop("started"))
+                        last["resource"] = resource
+                    validation_cache[key] = last
+                if validation_cache[key]:
+                    latest_validations.append(validation_cache[key])
             item["verified_stages"] = {
                 "implementation": item["status"],
                 "workspace_checks_passed": bool(structural),
                 "structural_checks_passed": bool(structural and (run["manifest"]["mode"] == "local" or bound)),
                 "deployment_confirmed": bool(deployments),
-                "deployed_now": any(currently_deployed(op) for op in deployments),
+                "deployed_now": None,
+                "last_recorded_deployment_matches_candidate": [
+                    resource for resource in resources if (current := deployed_by_resource.get(resource))
+                    and current["last_known"] == 1 and current["revision"] == candidate],
                 "operational_acceptance_recorded": bool(acceptances),
-                "current_deployment_acceptance": any(currently_deployed(op) and
-                    latest[op["task"], op["experiment"], op["name"], op["candidate"]] == op["id"] for op in acceptances),
+                "current_deployment_acceptance": None,
+                "acceptance_scope": "Historical run evidence; current provider state unknown",
+                "latest_recorded_validations": latest_validations,
             }
         usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? ORDER BY id DESC LIMIT 1", run_id)
         last_known_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND snapshot IS NOT NULL ORDER BY id DESC LIMIT 1", run_id)
         first_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND snapshot IS NOT NULL ORDER BY id LIMIT 1", run_id)
         return {"id": run_id, "mode": run["manifest"]["mode"], "status": run["status"], "phase": run["phase"],
                 "created_at": utc(run["created"]), "deadline": run["manifest"]["deadline"],
-                "elapsed_seconds": max(0, round((run["updated"] if run["status"] in {"stopped", "failed", "finished"} and run["updated"]
-                                                   else time.time()) - run["created"])),
+                "authorised_at": utc(run["created"]), "proposal_created_at": utc(proposal["created"]) if proposal else None,
+                "proposal": proposal["id"] if proposal else None, **self.invocation_timing(run),
                 "stop_reason": run["stop_reason"], "invocation": run["invocation"],
                 "tasks": tasks, "experiments": experiments, "operations": ops,
                 "git": self.rows("SELECT repo,branch,baseline,head,pushed,pr,pr_url FROM git_state WHERE run=?", run_id),
@@ -285,6 +434,7 @@ class Store:
                 "usage_observed_at": utc(usage["observed"]) if usage else None,
                 "usage": json.loads(usage["snapshot"]) if usage and usage["snapshot"] else None,
                 "last_known_usage": json.loads(last_known_usage["snapshot"]) if last_known_usage else None,
+                "broker_diagnostics": self.diagnostics(run_id),
                 "evidence": self.rows("SELECT occurred,kind,message FROM events WHERE run=? ORDER BY id DESC LIMIT 100", run_id)}
 
 
@@ -313,17 +463,22 @@ def write_atomic(path, data):
 class Invocation:
     """One work directory per launch/resume. Phase logging belongs to the controller."""
     def __init__(self, store, run, mode, mirror=True):
+        started = time.time()
+        self.invoked = time.monotonic()
         self.store = store
         self.run = run
         self.mirror = mirror
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started))
         self.directory = store.root / run / f"{stamp}_{mode}_{uuid4().hex[:8]}"
         self.directory.mkdir(mode=0o700)
         self.handle = (self.directory / "run.log").open("x", encoding="utf-8", buffering=1)
         self.phase = None
         self.started = time.monotonic()
         self.last = self.started
-        self.store.update("UPDATE runs SET invocation=? WHERE id=?", str(self.directory), run)
+        with self.store.tx():
+            self.store.update("INSERT INTO invocations (directory,run,started) VALUES (?,?,?)",
+                              str(self.directory), run, started)
+            self.store.update("UPDATE runs SET invocation=? WHERE id=?", str(self.directory), run)
         self.log(f"Run {run} environment=TEST mode={mode} pid={os.getpid()} work={self.directory}")
 
     def log(self, message):
@@ -359,12 +514,15 @@ class Invocation:
 
     def finalise(self, code):
         try:
+            self.store.update("UPDATE invocations SET finished=?,duration=?,exit_code=? "
+                              "WHERE directory=? AND finished IS NULL",
+                              time.time(), round(time.monotonic() - self.invoked, 3), code, str(self.directory))
             report = self.store.report(self.run)
             report["exit_code"] = code
-            report["invocation_finished_at"] = utc()
             write_atomic(self.directory / "report.json", (json.dumps(report, indent=2) + "\n").encode())
             write_atomic(self.directory / "morning.md", render_report(report).encode())
-            self.log(f'Run status={report["status"]} exit={code} report={self.directory / "report.json"}')
+            self.log(f'Run status={report["status"]} exit={code} active_seconds={report["invocation_duration_seconds"]} '
+                     f'report={self.directory / "report.json"}')
         except (OSError, sqlite3.Error) as exc:
             self.log(f"Unable to write final diagnostic report ({type(exc).__name__}), exit={code}")
         finally:
@@ -374,27 +532,56 @@ class Invocation:
 def render_report(report):
     reason = report["stop_reason"] or "None recorded"
     lines = [f'# UK AQ overnight run {report["id"]}', "",
-             f'**{report["status"]}** · {report["elapsed_seconds"]} seconds elapsed · deadline {report["deadline"]}',
-             "", f"Stop reason — {reason}", "", "## Objectives and tasks", ""]
+             f'**{report["status"]}** · deadline {report["deadline"]}', "", f"Stop reason — {reason}",
+             "", "## Execution timing", "",
+             f'- Proposal created — {report["proposal_created_at"] or "No proposal recorded"}',
+             f'- Run authorised — {report["authorised_at"]}']
+    if report["pre_invocation_wait_seconds"] is not None:
+        lines.append(f'- Time from authorisation to first invocation — {report["pre_invocation_wait_seconds"]} seconds')
+    for item in report["invocations"]:
+        duration = item["duration_seconds"]
+        lines.append(f'- {Path(item["directory"]).name} · {item["started_at"] or "Unknown start"} to '
+                     f'{item["finished_at"] or "Unknown finish"} · '
+                     f'{f"{duration:g} seconds" if duration is not None else "Unknown duration"}'
+                     f' ({item["timing"].replace("_", " ")})')
+    if not report["invocations"]:
+        lines.append("- No invocation timing recorded.")
+    cumulative = report["cumulative_active_seconds"]
+    if cumulative is None:
+        lines.append(f'- Cumulative active time unknown · {report["recorded_active_seconds"]:g} seconds recorded')
+    else:
+        lines.append(f'- Cumulative active time — {cumulative:g} seconds ({report["cumulative_timing"]})')
+    lines.extend(["", "## Objectives and tasks", ""])
     for task in report["tasks"]:
         spec = task["spec"]
         lines += [f'- **{task["id"]}** · {task["status"]} · {task["repo"]} · {task["turns"]} turns',
                   f'  - Objective — {clean(spec["objective"])}', f'  - Completion — {clean(spec["completion"])}']
         if task["note"]:
             lines.append(f'  - Outcome — {task["note"]}')
+        for name, item in task["completion_dispositions"].items():
+            lines.append(f'  - **{name}** · {item["status"].replace("_", " ")} · {clean(spec["completion_criteria"][name])}')
+            if item.get("evidence"):
+                lines.append(f'    - {item["evidence"]} (experiment {item["experiment"]}, turn {item["turn"]})')
     lines.extend(["", "## Experiments", ""])
     for exp in report["experiments"]:
+        stages = exp["verified_stages"]
         lines += [f'- {exp["task"]} #{exp["number"]} · **{exp["status"]}**',
                   f'  - Baseline — {exp["baseline"] or "Unrecorded"}',
                   f'  - Candidate — {exp["candidate"] or "Uncommitted or unrecorded"}',
                   f'  - Structural validation — {exp["structural"] or "Unverified"}',
-                  f'  - Historical deployment confirmed — {exp["verified_stages"]["deployment_confirmed"]}',
-                  f'  - Current deployed revision — {exp["verified_stages"]["deployed_now"]}',
-                  f'  - Historical operational acceptance — {exp["verified_stages"]["operational_acceptance_recorded"]}',
-                  f'  - Current deployment acceptance — {exp["verified_stages"]["current_deployment_acceptance"]}']
+                  f'  - Historical deployment confirmed — {stages["deployment_confirmed"]}',
+                  f'  - Historical operational acceptance in this run — {stages["operational_acceptance_recorded"]}',
+                  '  - Current deployment and acceptance — unknown']
+        for receipt in stages["latest_recorded_validations"]:
+            accepted = receipt["accepted"] if receipt["accepted"] is not None else "unknown"
+            lines.append(f'  - Latest local validation for {receipt["target"]} at this revision — {receipt["status"]}, '
+                         f'accepted={accepted} · run {receipt["run"]} · operation {receipt["id"]}')
         for field, value in (exp["detail"] or {}).items():
             if value:
+                value = str(value).replace("\n", "\n    ")
                 lines.append(f'  - {field.replace("_", " ").capitalize()} — {value}')
+        if exp.get("findings_evidence"):
+            lines.append(f'  - Private findings — `evidence {report["id"]} --findings {exp["task"]} {exp["number"]}`')
     lines.extend(["", "## Git, deployments and operational validation", ""])
     for row in report["git"]:
         lines.append(f'- {row["repo"]} `{row["branch"]}` · baseline `{row["baseline"]}` · head `{row["head"]}`'
@@ -409,10 +596,22 @@ def render_report(report):
         if evidence:
             lines.append(f'  - Evidence — {json.dumps(evidence, ensure_ascii=False)}')
     for row in report["deployed"]:
-        lines.append(f'- {row["target"]} · {"last confirmed" if row["last_known"] else "current state uncertain"}'
+        lines.append(f'- {row["target"]} · {"last recorded confirmation" if row["last_known"] else "local record uncertain"}'
                      f' · revision `{row["revision"] or "unknown"}` at {utc(row["recorded"])}')
     if not report["operations"]:
         lines.append("- No deployment or real TEST operation was recorded.")
+    diagnostics = report["broker_diagnostics"]
+    lines.extend(["", "## Broker diagnostics", ""])
+    if not diagnostics["entries"]:
+        lines.append("- No structured broker diagnostics recorded.")
+    for entry in diagnostics["entries"]:
+        step = f' · step {entry["step"]}' if entry["step"] is not None else ""
+        identifier = f' ({entry["identifier"]})' if entry["identifier"] else ""
+        lines.append(f'- #{entry["id"]} {entry["occurred_at"]} · {entry["task"]} experiment {entry["experiment"]} '
+                     f'turn {entry["turn"]}{step} · {entry["kind"]} · {entry["action"]}{identifier} '
+                     f'· {entry["reason"]} · unexecuted {entry["unexecuted"]}')
+    if diagnostics["next_before"] is not None:
+        lines.append(f'- Earlier diagnostics — `evidence {report["id"]} --before {diagnostics["next_before"]}`')
     lines.extend(["", "## Allowance", "", f'- Mode — {report["usage_mode"]}'])
     if report["usage_mode"] == "required":
         for name in ("five_hour", "weekly"):

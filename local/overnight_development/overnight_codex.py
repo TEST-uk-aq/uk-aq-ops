@@ -45,7 +45,8 @@ LOCAL_ACTIONS = {
     "delete": ("path", "expected"),
     "check": ("name",),
 }
-ACTIONS = (*LOCAL_ACTIONS, "batch", "operation", "retain", "revert", "continue", "block")
+DISPOSITIONS = ("addressed", "blocked", "not_applicable")
+ACTIONS = (*LOCAL_ACTIONS, "batch", "operation", "retain", "complete", "revert", "continue", "block")
 TOOL_SPEC = {
     "type": "function", "name": "workspace",
     "description": "Use the controller's scoped workspace broker. Call repeatedly to investigate and change the candidate."
@@ -64,9 +65,15 @@ def action_schema(actions):
 
 
 OUTPUT_SCHEMA = action_schema(ACTIONS)
-OUTPUT_SCHEMA["required"].append("batch")
+OUTPUT_SCHEMA["required"].extend(("batch", "completion_dispositions"))
 OUTPUT_SCHEMA["properties"]["batch"] = {"type": ["array", "null"], "items": action_schema(LOCAL_ACTIONS),
                                        "maxItems": 12}
+OUTPUT_SCHEMA["properties"]["completion_dispositions"] = {
+    "type": ["array", "null"], "maxItems": 12,
+    "items": {"type": "object", "additionalProperties": False, "required": ["criterion", "status", "evidence"],
+              "properties": {"criterion": {"type": "string"}, "status": {"type": "string", "enum": list(DISPOSITIONS)},
+                             "evidence": {"type": "string"}}},
+}
 
 
 class ProtocolError(RuntimeError):

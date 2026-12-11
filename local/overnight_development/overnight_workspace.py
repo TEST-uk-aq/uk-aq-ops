@@ -148,8 +148,17 @@ class Workspace:
         archive = f'archive/{datetime.now(LONDON).date().isoformat()}/{path.as_posix()}'
         self.archive_target(archive)
         target = self.path / archive
-        if not target.exists():
-            self.save(archive, before, internal=True, file_mode=mode)
+        if target.exists():
+            archived = self.file(target)
+            recorded = self.store.one("SELECT expected,pending FROM snapshots "
+                                      "WHERE run=? AND task=? AND experiment=? AND path=?", *self.identity, archive)
+            if archived is None or (recorded and (recorded["pending"] or recorded["expected"] != content_digest(archived))):
+                raise PolicyError("Original-source archive has unresolved or changed bytes")
+            return {"path": archive, "status": "reused"}
+        self.save(archive, before, internal=True, file_mode=mode)
+        if self.file(target) != before:
+            raise PolicyError("Original-source archive bytes could not be verified")
+        return {"path": archive, "status": "created"}
 
     def archive_target(self, name):
         path = relative(name)
@@ -190,8 +199,7 @@ class Workspace:
             raise PolicyError("File has an unresolved or external edit")
         if row is None and len(self.rows()) >= 40:
             raise PolicyError("Experiment file limit reached")
-        if not internal:
-            self.archive(path, before, mode)
+        archive = None if internal else self.archive(path, before, mode)
         new_digest = content_digest(content)
         self.store.update("INSERT INTO snapshots (run,task,experiment,path,original,mode,expected,pending) "
                           "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(run,task,experiment,path) DO UPDATE SET pending=excluded.pending",
@@ -199,7 +207,10 @@ class Workspace:
         self.apply(target, content, row["mode"] if row else mode)
         self.store.update("UPDATE snapshots SET expected=?,pending=NULL WHERE run=? AND task=? AND experiment=? AND path=?",
                           new_digest, *self.identity, name)
-        return {"path": name, "sha256": new_digest}
+        result = {"path": name, "sha256": new_digest}
+        if archive:
+            result["automatic_archive"] = archive
+        return result
 
     @staticmethod
     def apply(target, content, mode):

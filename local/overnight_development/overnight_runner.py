@@ -2,17 +2,22 @@
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import re
 import signal
+import sqlite3
 import time
 from uuid import uuid4
 
-from overnight_codex import ACTIONS, ACTION_FIELDS, LOCAL_ACTIONS, Codex, ProtocolError, wire_text
+from overnight_codex import ACTIONS, ACTION_FIELDS, DISPOSITIONS, LOCAL_ACTIONS, Codex, ProtocolError, wire_text
 from overnight_isolation import verify_isolation
-from overnight_policy import (PolicyError, canonical, clean, fingerprint, keys, private_dir,
-                              paid_capacity, rate_observation, usage_available, usage_stop)
+from overnight_policy import (PolicyError, bounded_finding, canonical, clean, fingerprint, keys, private_dir,
+                              paid_capacity, rate_observation, relative, slug, text, usage_available, usage_stop)
 from overnight_remote import Git, Operations, WorkspaceFetchTimeout, require_authority
 from overnight_state import Invocation, lock
-from overnight_workspace import Workspace
+from overnight_workspace import Workspace, permitted, safe_name
+
+
+FINDING_FIELDS = ("summary", "measurements", "uncertainties", "contract_handover", "next_action")
 
 
 class Stopped(Exception):
@@ -130,6 +135,7 @@ class Runner:
                     code = 3
                 except Suspended as exc:
                     self.log.log(f"Suspended: {exc}")
+                    self.store.event(self.id, "suspended", str(exc))
                     code = 75
                 except (PolicyError, ProtocolError, TimeoutError, OSError) as exc:
                     self.log.log(clean(exc, 1000))
@@ -285,7 +291,7 @@ class Runner:
 
     def record_task(self, task, status, detail):
         self.store.update("UPDATE tasks SET status=?,note=?,active_turn=NULL WHERE run=? AND id=?",
-                          status, clean(detail, 1000), self.id, task["id"])
+                          status, bounded_finding(detail, 1000), self.id, task["id"])
         self.store.event(self.id, status, f'{task["id"]}: {detail}')
         self.log.log(f'{task["id"]} {status}: {detail}')
 
@@ -317,6 +323,8 @@ class Runner:
                 return False
         else:
             self.workspace.reconcile()
+            if self.git and not self.workspace.rows():
+                self.require_clean_checkout(self.workspace)
         self.store.update("INSERT OR IGNORE INTO experiments (run,task,number,started,baseline) VALUES (?,?,?,?,?)",
                           *self.workspace.identity, time.time(), baseline)
         thread = self.codex.thread(task["thread"])
@@ -330,12 +338,17 @@ class Runner:
         rule = self.workspace.spec
         steering = self.take_steering(task)
         context = json.loads(task["context"]) if task["context"] else None
-        details = {"objective": spec["objective"], "completion": spec["completion"], "baseline": spec.get("baseline"), "required_operations": spec.get("required_operations", {}),
+        recorded = json.loads(task["dispositions"] or "{}")
+        criteria = {name: {"description": description, "status": recorded.get(name, {}).get("status", "outstanding")}
+                    for name, description in spec.get("completion_criteria", {}).items()}
+        details = {"objective": spec["objective"], "completion": spec["completion"], "baseline": spec.get("baseline"),
+                   "completion_criteria": criteria, "required_operations": spec.get("required_operations", {}),
                    "project": task["repo"], "mode": self.mode, "exclusions": self.run["manifest"]["exclusions"],
                    "read_paths": rule["read"], "write_paths": rule["write"], "checks": list(rule.get("checks", {})),
                    "operation_names": {name: op["class"] for name, op in self.run["manifest"]["operations"].items()
                                        if op["repo"] == task["repo"]},
-                   "experiment": task["experiment"], "turns_remaining": self.run["manifest"]["turns_per_task"] - task["turns"],
+                   "experiment": task["experiment"], "experiment_limit": self.run["manifest"]["experiments_per_task"],
+                   "turns_remaining": self.run["manifest"]["turns_per_task"] - task["turns"],
                    "prior_controller_result": context, "operator_steering": steering and steering["message"]}
         instructions = (
             "Use the workspace tool repeatedly within this turn for investigation, edits and structural checks. Return JSON for the next experiment decision, operation, or continuation. Leave unused fields null. If unavailable, return the action batch with a batch array of up to 12 local actions. Batch independent discovery/reads together, and group prepared writes and named checks. Review actual results in the next turn before a final decision. Set batch to null for other actions. "
@@ -344,8 +357,15 @@ class Runner:
             "one-based decimal strings. write takes path, complete UTF-8 content, and expected digest (or missing). "
             "edit takes path, one unique exact find string, replacement content, and expected digest. "
             "check takes an authorised check name. operation takes an authorised operation name. "
-            "continue records reasoning or a distinct next approach. revert discards this experiment and starts a new one. "
-            "retain ends the task and preserves the candidate. block ends this task with the concrete blocker. "
+            "The controller creates or reuses a dated exact original-source archive for eligible authorised edits. "
+            "The edit result identifies the archive. Direct archive writes are prohibited. An archive failure blocks the edit. "
+            "continue records reasoning or a distinct next approach. revert discards this experiment and starts a new one within budget. "
+            "retain preserves a validated candidate and leaves outstanding criteria for useful follow-up within budget. "
+            "Use complete for a justified read-only outcome with no unresolved changes. Use block for a concrete barrier. "
+            "On retain, complete or block, supply completion_dispositions with criterion, status and concise evidence. "
+            "Use addressed with evidence, blocked with a concrete reason, or not_applicable with justification. "
+            "Every required criterion needs a disposition, and a blocked criterion makes the task blocked. "
+            "Keep existing dispositions unless new evidence changes them. The queue handles independent objectives. "
             "Use summary, measurements, uncertainties, contract_handover and next_action to record bounded evidence. "
             "Only controller results establish checks, deployments and operational acceptance. "
             "Read repository AGENTS.md and use read with docs:system_docs/SYSTEM_OVERVIEW.md to route authoritative docs "
@@ -422,7 +442,7 @@ class Runner:
             self.log.finish(self.action_succeeded)
             if complete:
                 return
-        self.record_task(task, "failed", "Task turn budget exhausted; any partial candidate is available for review")
+        self.record_task(task, "failed", "Task turn budget exhausted. Review recorded dispositions and any partial candidate.")
 
     def await_turn(self, task, turn):
         answer, interrupted, stop_at = None, None, None
@@ -459,9 +479,10 @@ class Runner:
                         end = min(end, time.monotonic())
                         continue
                     tool_calls.add(call)
+                    args = {}
                     try:
                         self.admission()
-                        args = params.get("arguments")
+                        args = params.get("arguments") or {}
                         if (not isinstance(args, dict) or not isinstance(args.get("action"), str)
                                 or args["action"] not in LOCAL_ACTIONS or len(canonical(args)) > 192_000):
                             raise PolicyError("Unsupported workspace action")
@@ -469,12 +490,17 @@ class Runner:
                              if args["action"] == "read" else ())
                         if any(not isinstance(value, str) for value in args.values()):
                             raise PolicyError("Workspace arguments must be strings")
-                        result = self.local_action(args)
+                        result = self.checked_local_action(task, args)
                         self.store.event(self.id, "workspace_tool", f'{task["id"]} {args["action"]}')
                         self.codex.tool_result(request_id, result)
                     except (PolicyError, UnicodeError, TimeoutError, OSError) as exc:
-                        self.codex.tool_result(request_id, {"rejected": clean(exc, 1000)}, success=False)
+                        reason = self.broker_reason(exc)
+                        self.diagnostic(task, "action_rejected", args, reason)
+                        self.codex.tool_result(request_id, {"rejected": reason}, success=False)
                     except (Stopped, Suspended) as exc:
+                        if isinstance(args, dict) and args.get("action") in LOCAL_ACTIONS:
+                            self.diagnostic(task, "action_interrupted", args,
+                                            "Workspace action interrupted. Consult the experiment journal.")
                         interrupted = exc
                         stop_at = time.monotonic() + 8
                         self.interrupt(task, turn)
@@ -541,7 +567,7 @@ class Runner:
 
     @staticmethod
     def validate_action(action, *, local=False):
-        keys(action, ("action", *ACTION_FIELDS), () if local else ("batch",))
+        keys(action, ("action", *ACTION_FIELDS), () if local else ("batch", "completion_dispositions"))
         if action["action"] not in (LOCAL_ACTIONS if local else ACTIONS) or any(
                 action[name] is not None and not isinstance(action[name], str) for name in ACTION_FIELDS):
             raise PolicyError("Invalid controller action fields")
@@ -553,6 +579,17 @@ class Runner:
                 Runner.validate_action(entry, local=True)
         elif batch is not None:
             raise PolicyError("Only a batch action may carry batch entries")
+        dispositions = action.get("completion_dispositions")
+        if dispositions is not None:
+            if (action["action"] not in {"retain", "complete", "block"} or not isinstance(dispositions, list)
+                    or len(dispositions) > 12):
+                raise PolicyError("Only retain, complete and block may carry up to 12 completion dispositions")
+            for entry in dispositions:
+                keys(entry, ("criterion", "status", "evidence"))
+                slug(entry["criterion"])
+                if entry["status"] not in DISPOSITIONS:
+                    raise PolicyError("Invalid completion disposition")
+                text(entry["evidence"], "completion evidence", 1000)
 
     def set_context(self, task, data):
         task["context"] = canonical(data)
@@ -568,7 +605,8 @@ class Runner:
         work = self.workspace
         digest = fingerprint([kind, action.get("path"), action.get("expected"), action.get("content"),
                               action.get("name"), action.get("find"), action.get("start_line"), action.get("end_line"),
-                              summary if kind == "continue" else None, action.get("batch"), work.candidate_hash()])
+                              summary if kind in {"continue", "complete"} else None, action.get("batch"),
+                              action.get("completion_dispositions"), work.candidate_hash()])
         repetitions = task["repetitions"] + 1 if task["last_action"] == digest else 0
         task.update(last_action=digest, repetitions=repetitions)
         self.store.update("UPDATE tasks SET last_action=?,repetitions=? WHERE run=? AND id=?",
@@ -578,29 +616,27 @@ class Runner:
             return True
         try:
             if kind in LOCAL_ACTIONS:
-                result = self.local_action(action)
+                result = self.checked_local_action(task, action)
             elif kind == "batch":
-                results = []
-                for step in action["batch"]:
-                    self.await_admission()
-                    try:
-                        entry = self.local_action(step)
-                    except (PolicyError, UnicodeError, TimeoutError, OSError) as exc:
-                        results.append({"action": step["action"], "rejected": clean(exc, 1000)})
-                        break
-                    results.append({"action": step["action"], "result": entry})
-                    if entry.get("exit_code", 0) or len(canonical(results)) > 96_000:
-                        break
-                result = {"steps": results, "unexecuted": len(action["batch"]) - len(results)}
+                result = self.batch(task, action["batch"])
             elif kind == "operation":
                 result = self.operation(action.get("name"), summary)
-            elif kind in {"retain", "revert", "block"}:
-                return self.finish_experiment(task, kind, action, summary)
+            elif kind in {"retain", "complete", "revert", "block"}:
+                return self.finish_experiment(task, kind, action, action.get("summary") or kind)
             else:
+                findings = self.experiment_findings(action, self.experiment())
+                if findings:
+                    self.store.update("UPDATE experiments SET detail=? WHERE run=? AND task=? AND number=?",
+                                      canonical(findings), *work.identity)
                 result = {"analysis": summary}
         except (PolicyError, UnicodeError, TimeoutError, OSError) as exc:
-            result = {"rejected": clean(exc, 1000)}
-            self.store.event(self.id, "action_rejected", f'{task["id"]} {kind}: {result["rejected"]}')
+            result = {"rejected": self.broker_reason(exc)}
+            self.diagnostic(task, "action_rejected", action, result["rejected"])
+        except (Stopped, Suspended):
+            if kind != "batch":
+                self.diagnostic(task, "action_interrupted", action,
+                                "Controller action interrupted. Consult the experiment and operation journals.")
+            raise
         finally:
             self.tick()
         outcomes = [step.get("result", step) for step in result["steps"]] if kind == "batch" and "steps" in result else [result]
@@ -608,6 +644,93 @@ class Runner:
                                     and item.get("status", "confirmed") == "confirmed" for item in outcomes)
         self.set_context(task, {"action": kind, "result": result})
         return False
+
+    @staticmethod
+    def broker_reason(exc):
+        if isinstance(exc, PolicyError):
+            return bounded_finding(str(exc), 600)
+        if isinstance(exc, TimeoutError):
+            return "Broker action timed out"
+        if isinstance(exc, UnicodeError):
+            return "Broker action could not decode UTF-8"
+        return f"Broker filesystem or I/O failure (errno {exc.errno})"
+
+    def diagnostic(self, task, kind, action, reason, *, step=None, unexecuted=0):
+        action = action if isinstance(action, dict) else {}
+        verb = action.get("action")
+        verb = verb if verb in ACTIONS else "invalid"
+        identifier = None
+        if (verb == "check" and isinstance(action.get("name"), str)
+                and action["name"] in self.workspace.spec.get("checks", {})):
+            identifier = action["name"]
+        elif verb in {"read", "write", "edit", "delete"}:
+            name = action.get("path")
+            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_./ -]{1,240}", name):
+                try:
+                    path = relative(name)
+                    writing = verb != "read"
+                    safe_name(path, write=writing)
+                    if permitted(path, self.workspace.spec["write" if writing else "read"]):
+                        identifier = name
+                except PolicyError:
+                    pass
+        identifier = clean(identifier, 240) if identifier is not None else None
+        data = {"kind": kind, "task": task["id"], "experiment": self.workspace.identity[2], "turn": task["turns"],
+                "action": verb, "identifier": identifier, "step": step, "reason": reason, "unexecuted": unexecuted}
+        try:
+            ident = self.store.diagnostic(self.id, data)
+        except sqlite3.Error:
+            ident = "unrecorded"
+            self.log.log("Unable to persist broker diagnostics to SQLite")
+        self.log.log(f'{task["id"]} experiment {data["experiment"]} turn {data["turn"]} {kind} '
+                     f'{verb}{f" step {step}" if step is not None else ""} '
+                     f'{identifier or ""}: {reason} (unexecuted={unexecuted}, evidence={ident})')
+
+    def checked_local_action(self, task, action, *, step=None, unexecuted=0):
+        result = self.local_action(action)
+        if result.get("exit_code", 0):
+            self.diagnostic(task, "structural_check_failed", action, f'Structural check exited {result["exit_code"]}',
+                            step=step, unexecuted=unexecuted)
+        return result
+
+    def batch(self, task, steps):
+        results = []
+        reason = ""
+        for index, action in enumerate(steps, 1):
+            remaining = len(steps) - index
+            try:
+                self.await_admission()
+            except (Stopped, Suspended):
+                self.diagnostic(task, "batch_unexecuted", action, "Admission interrupted before the step",
+                                step=index, unexecuted=remaining + 1)
+                raise
+            try:
+                entry = self.checked_local_action(task, action, step=index, unexecuted=remaining)
+            except (Stopped, Suspended):
+                self.diagnostic(task, "action_interrupted", action, "Execution interrupted during the step. Consult the journal.",
+                                step=index, unexecuted=remaining)
+                if remaining:
+                    self.diagnostic(task, "batch_unexecuted", steps[index], "Earlier step was interrupted",
+                                    step=index + 1, unexecuted=remaining)
+                raise
+            except (PolicyError, UnicodeError, TimeoutError, OSError) as exc:
+                rejection = self.broker_reason(exc)
+                self.diagnostic(task, "action_rejected", action, rejection, step=index, unexecuted=remaining)
+                results.append({"action": action["action"], "rejected": rejection})
+                reason = "Earlier step was rejected"
+                break
+            results.append({"action": action["action"], "result": entry})
+            if entry.get("exit_code", 0):
+                reason = "Earlier structural check failed"
+                break
+            if len(canonical(results)) > 96_000:
+                reason = "Batch result reached the transfer limit"
+                break
+        unexecuted = len(steps) - len(results)
+        if unexecuted:
+            self.diagnostic(task, "batch_unexecuted", steps[len(results)], reason,
+                            step=len(results) + 1, unexecuted=unexecuted)
+        return {"steps": results, "unexecuted": unexecuted}
 
     def local_action(self, action):
         kind = action["action"]
@@ -635,6 +758,14 @@ class Runner:
             else:
                 result = work.save(action.get("path"), None if kind == "delete" else content.encode(), action.get("expected"))
             self.store.update("UPDATE experiments SET structural=NULL WHERE run=? AND task=? AND number=?", *work.identity)
+            archive = result.get("automatic_archive")
+            if archive:
+                message = f'{work.task["id"]} experiment {work.identity[2]} archive {archive["status"]}: {archive["path"]}'
+                try:
+                    self.store.event(self.id, "automatic_archive", message)
+                except sqlite3.Error:
+                    self.log.log("Unable to persist the archive event to SQLite")
+                self.log.log(message)
         elif kind == "check":
             name = action.get("name")
             if name not in work.spec.get("checks", {}):
@@ -684,44 +815,97 @@ class Runner:
             revision = self.git.state(self.task["repo"])["head"]
         return Operations(self.store, self.run, self.admission_for_remote).execute(self.workspace, name, revision)
 
+    def require_clean_checkout(self, work):
+        if (self.git.git(work.path, "rev-parse", "HEAD") != self.git.state(work.task["repo"])["head"] or
+                self.git.git(work.path, "status", "--porcelain=v1", "--untracked-files=all")):
+            raise PolicyError("Dedicated checkout has unresolved changes or a different HEAD")
+
+    @staticmethod
+    def completion_dispositions(task, action):
+        criteria = json.loads(task["spec"]).get("completion_criteria", {})
+        current = json.loads(task["dispositions"] or "{}")
+        updates = {}
+        for entry in action.get("completion_dispositions") or []:
+            name = entry["criterion"]
+            if name not in criteria or name in updates:
+                raise PolicyError("Disposition must name a distinct operator-authorised completion criterion")
+            updates[name] = {"status": entry["status"], "evidence": bounded_finding(entry["evidence"], 1000),
+                             "experiment": task["experiment"], "turn": task["turns"]}
+        dispositions = {**current, **updates}
+        return dispositions, sorted(criteria.keys() - dispositions.keys())
+
+    def verify_required_operations(self, task, requirements, experiment, *, allow_retained=False):
+        if not requirements:
+            return
+        revision = experiment["candidate"] or self.git.state(task["repo"])["head"]
+        receipts = self.store.rows(
+            "SELECT o.name,o.class,o.resource,o.status,o.evidence FROM operations o "
+            "JOIN experiments e ON e.run=o.run AND e.task=o.task AND e.number=o.experiment "
+            "WHERE o.run=? AND o.task=? AND o.candidate=? AND (o.experiment=? OR (? AND e.status='retained')) "
+            "ORDER BY o.started DESC,o.id DESC", self.id, task["id"], revision, task["experiment"], allow_retained)
+        for name, state in requirements.items():
+            receipt = next((item for item in receipts if item["name"] == name), None)
+            valid = bool(receipt and receipt["status"] == "confirmed")
+            if valid:
+                evidence = json.loads(receipt["evidence"] or "{}")
+                valid = evidence.get("revision") == revision and (state == "confirmed" or evidence.get("accepted") is True)
+                if valid and receipt["class"] in {"deploy", "validate"}:
+                    current = self.store.one("SELECT revision,last_known FROM deployed WHERE resource=?", receipt["resource"])
+                    valid = (current["last_known"] == 1 and current["revision"] == revision
+                             if current else receipt["class"] != "deploy")
+            if not valid:
+                raise PolicyError(f"Required {state} operational receipt is missing for {name}")
+
+    @staticmethod
+    def experiment_findings(action, experiment):
+        prior = json.loads(experiment["detail"] or "{}")
+        return {**prior, **{field: bounded_finding(action[field], 12_000)
+                            for field in FINDING_FIELDS if action.get(field)}}
+
     def finish_experiment(self, task, outcome, action, description):
         work = self.workspace
-        detail = {"summary": description,
-                  **{key: clean(action.get(key) or "", 1000)
-                     for key in ("measurements", "uncertainties", "contract_handover", "next_action")}}
         experiment = self.experiment()
+        detail = self.experiment_findings({**action, "summary": description}, experiment)
+        dispositions, outstanding = self.completion_dispositions(task, action)
+        has_blocker = any(item["status"] == "blocked" for item in dispositions.values())
+        task_note = detail["summary"]
         reversal = None
         obligation = None
-        if outcome == "retain":
-            self.structural()
-            requirements = json.loads(task["spec"]).get("required_operations", {})
-            if requirements:
-                revision = experiment["candidate"] or self.git.state(task["repo"])["head"]
-                receipts = self.store.rows("SELECT name,class,resource,status,evidence FROM operations WHERE run=? AND task=? AND experiment=? "
-                                           "AND candidate=? ORDER BY started DESC,id DESC", *work.identity, revision)
-                for name, state in requirements.items():
-                    receipt = next((item for item in receipts if item["name"] == name), None)
-                    valid = bool(receipt and receipt["status"] == "confirmed")
-                    if valid:
-                        evidence = json.loads(receipt["evidence"] or "{}")
-                        valid = evidence.get("revision") == revision and (
-                            state == "confirmed" or evidence.get("accepted") is True)
-                        if valid and receipt["class"] in {"deploy", "validate"}:
-                            current = self.store.one("SELECT revision,last_known FROM deployed WHERE resource=?",
-                                                     receipt["resource"])
-                            valid = (current["last_known"] == 1 and current["revision"] == revision
-                                     if current else receipt["class"] != "deploy")
-                    if not valid:
-                        raise PolicyError(f"Required {state} operational receipt is missing for {name}")
+        if outcome in {"retain", "complete"}:
+            changed = bool(work.changes() or experiment["candidate"])
+            if outcome == "retain":
+                self.structural()
+                if not changed and json.loads(task["spec"]).get("completion_criteria"):
+                    raise PolicyError("Use complete with a justified finding for a read-only outcome")
+            else:
+                if changed:
+                    raise PolicyError("Read-only completion requires a clean experiment. Retain or restore its candidate.")
+                if not (action.get("summary") or "").strip():
+                    raise PolicyError("Read-only completion requires an investigation summary and no-change justification")
+                if outstanding:
+                    raise PolicyError("Outstanding completion criteria: " + ", ".join(outstanding))
+                if self.git:
+                    self.require_clean_checkout(work)
+            self.verify_required_operations(task, json.loads(task["spec"]).get("required_operations", {}), experiment,
+                                            allow_retained=outcome == "complete")
             unresolved = self.store.one("SELECT 1 FROM operations WHERE run=? AND task=? AND status IN "
                                         "('pending','unknown','needs_rollback')", self.id, task["id"])
             if unresolved:
                 raise PolicyError("Candidate has unresolved TEST impact")
-            if self.git and (work.changes() or experiment["candidate"]):
-                revision = self.git.candidate(work, description)
+            if self.git and changed:
+                revision = self.git.candidate(work, clean(description, 1000))
                 self.structural(revision)
                 self.git.publish(work, revision)
-            status, task_status = "retained", "completed"
+            status, task_status = ("retained" if outcome == "retain" else "no_change"), "completed"
+            if outstanding:
+                if (task["experiment"] < self.run["manifest"]["experiments_per_task"] and
+                        task["turns"] < self.run["manifest"]["turns_per_task"]):
+                    task_status = None
+                else:
+                    task_status = "blocked"
+                    task_note = "Candidate retained. Task budget ended with outstanding criteria: " + ", ".join(outstanding)
+            elif has_blocker:
+                task_status = "blocked"
         elif outcome == "revert":
             if self.git and experiment["candidate"] and experiment["candidate"] != experiment["baseline"]:
                 if Operations(self.store, self.run, self.admission_for_remote).candidate_has_impact(experiment["candidate"]):
@@ -734,6 +918,10 @@ class Runner:
         else:
             status, task_status = "blocked", "blocked"
         with self.store.tx():
+            if outcome in {"retain", "complete", "block"}:
+                task["dispositions"] = canonical(dispositions)
+                self.store.update("UPDATE tasks SET dispositions=? WHERE run=? AND id=?",
+                                  task["dispositions"], self.id, task["id"])
             if reversal:
                 revision, journal, should_publish = reversal
                 work.confirm_restored()
@@ -747,17 +935,22 @@ class Runner:
             self.store.update("UPDATE experiments SET status=?,detail=?,finished=? WHERE run=? AND task=? AND number=?",
                               status, canonical(detail), time.time(), *work.identity)
             if task_status:
-                self.record_task(task, task_status, description)
+                self.record_task(task, task_status, task_note)
             elif task["experiment"] >= self.run["manifest"]["experiments_per_task"]:
                 self.record_task(task, "failed", "Experiment budget exhausted after the last reverted candidate")
+                task_status = "failed"
+            elif task["turns"] >= self.run["manifest"]["turns_per_task"]:
+                self.record_task(task, "failed", "Task turn budget exhausted after reverting the candidate")
                 task_status = "failed"
             else:
                 task["experiment"] += 1
                 self.store.update("UPDATE tasks SET experiment=? WHERE run=? AND id=?", task["experiment"], self.id, task["id"])
-                self.set_context(task, {"experiment_reverted": detail})
+                self.set_context(task, {"prior_experiment": status, "summary": bounded_finding(detail["summary"], 600),
+                                        "next_action": bounded_finding(detail.get("next_action", ""), 600),
+                                        "outstanding_criteria": outstanding})
         if task_status is None:
             self.workspace = Workspace(self.store, self.run, task, work.path, self.local_check_progress)
-            baseline = self.git.state(task["repo"])["head"] if self.git else "local workspace after restoration"
+            baseline = self.git.state(task["repo"])["head"] if self.git else "local workspace after prior experiment"
             self.store.update("INSERT OR IGNORE INTO experiments (run,task,number,started,baseline) VALUES (?,?,?,?,?)",
                               *self.workspace.identity, time.time(), baseline)
         if obligation:

@@ -73,6 +73,15 @@ def clean(value, limit=2000):
     return CONTROL.sub("", redact(str(value)))[:limit]
 
 
+def bounded_finding(value, limit):
+    """Retain redacted prose within an explicit character limit."""
+    value = CONTROL.sub("", redact(value))
+    if len(value) <= limit:
+        return value
+    marker = " … [truncated]"
+    return value[:limit - len(marker)].rstrip() + marker
+
+
 def canonical(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -408,7 +417,8 @@ def validate_manifest(manifest, config, root):
 
 
 def validate_task(task, manifest, *, submitted=False):
-    keys(task, ("id", "repo", "objective", "completion", "priority"), ("template", "baseline", "required_operations"))
+    keys(task, ("id", "repo", "objective", "completion", "priority"),
+         ("template", "baseline", "required_operations", "completion_criteria"))
     slug(task["id"])
     if task["repo"] not in manifest["repos"]:
         raise PolicyError("Task is outside authorised repositories")
@@ -417,6 +427,12 @@ def validate_task(task, manifest, *, submitted=False):
         text(task[field], field)
     if task.get("baseline"):
         text(task["baseline"], "baseline")
+    criteria = task.get("completion_criteria", {})
+    if not isinstance(criteria, dict) or len(criteria) > 12:
+        raise PolicyError("completion_criteria must map up to 12 named criteria to descriptions")
+    for name, description in criteria.items():
+        slug(name)
+        text(description, "completion criterion", 600)
     required = task.get("required_operations", {})
     if not isinstance(required, dict):
         raise PolicyError("required_operations must map authorised names to receipt states")
@@ -431,7 +447,8 @@ def validate_task(task, manifest, *, submitted=False):
                          if item["id"] == task.get("template")), None)
         if (not template or template["repo"] != task["repo"] or task["objective"] != template["objective"]
                 or task["completion"] != template["completion"] or task.get("baseline") != template.get("baseline")
-                or required != template.get("required_operations", {})):
+                or required != template.get("required_operations", {})
+                or criteria != template.get("completion_criteria", {})):
             raise PolicyError("Submission must match an operator-authorised objective template")
     return task
 
