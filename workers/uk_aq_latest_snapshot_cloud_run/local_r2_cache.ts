@@ -29,8 +29,9 @@ type RemoteFingerprint = {
 };
 
 type LocalCacheHit = {
-  body: Uint8Array;
-  etag: string;
+  parsed: unknown;
+  bytes: number;
+  sha256: string;
 };
 
 type EtagFormat = "quoted" | "unquoted" | "missing" | "malformed";
@@ -203,7 +204,6 @@ export function createLatestSnapshotLocalR2Cache({
     async readValidated(
       key: string,
       loadRemoteFingerprint: () => Promise<RemoteFingerprint>,
-      validateBody: (body: Uint8Array) => boolean,
     ): Promise<LocalCacheHit | null> {
       const currentReadSequence = ++readSequence;
       if (!enabled) {
@@ -233,14 +233,19 @@ export function createLatestSnapshotLocalR2Cache({
         stats.corrupt += 1;
         return null;
       }
-      if (!validateBody(body)) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(body));
+      } catch {
         stats.corrupt += 1;
         return null;
       }
-      if (sha256Hex(body) !== sidecar.sha256) {
+      const sha256 = sha256Hex(body);
+      if (sha256 !== sidecar.sha256) {
         stats.corrupt += 1;
         return null;
       }
+      const bytes = body.byteLength;
 
       let remote: RemoteFingerprint;
       try {
@@ -258,7 +263,7 @@ export function createLatestSnapshotLocalR2Cache({
       }
 
       stats.warm_hit += 1;
-      return { body, etag: sidecar.etag };
+      return { parsed, bytes, sha256 };
     },
 
     async store(key: string, body: Uint8Array, etag: string | null): Promise<boolean> {

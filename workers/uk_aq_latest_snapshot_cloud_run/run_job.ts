@@ -449,7 +449,9 @@ function optionalEnvAny(names: string[]): string | null {
   return null;
 }
 
-async function loadDurableR2Object(key: string) {
+async function loadDurableR2Object(
+  key: string,
+): Promise<{ parsed: unknown; bytes: number; sha256: string } | { body: Uint8Array }> {
   const readSequence = ++localCacheReadSequence;
   LOCAL_CACHE_R2_IO.read_count += 1;
   const startedMs = performance.now();
@@ -484,23 +486,11 @@ async function loadDurableR2Object(key: string) {
         headDurationMs += duration;
         LOCAL_CACHE_R2_IO.head_duration_ms += duration;
       }
-    }, (body) => {
-      try {
-        JSON.parse(new TextDecoder().decode(body));
-        return true;
-      } catch {
-        return false;
-      }
     });
     if (local) {
       result = "warm_hit";
       LOCAL_CACHE_R2_IO.warm_hits += 1;
-      return {
-        key,
-        body: local.body,
-        bytes: local.body.byteLength,
-        etag: local.etag,
-      };
+      return local;
     }
 
     getRequests += 1;
@@ -1015,11 +1005,11 @@ function decodeMessageRow(message: PubsubPullMessage): DecodedMessage {
 async function loadState(strict = false): Promise<LoadedState> {
   try {
     const existing = await loadDurableR2Object(UK_AQ_LATEST_SNAPSHOT_STATE_KEY);
-    const text = new TextDecoder().decode(existing.body);
-    const bytes = existing.body.byteLength;
     let parsed: unknown = null;
     try {
-      parsed = JSON.parse(text);
+      parsed = "body" in existing
+        ? JSON.parse(new TextDecoder().decode(existing.body))
+        : existing.parsed;
     } catch {
       if (strict) throw new Error("Durable latest-state object is not valid JSON.");
       parsed = null;
@@ -1084,8 +1074,8 @@ async function loadState(strict = false): Promise<LoadedState> {
     }
     return {
       stateMap,
-      existingHash: sha256Hex(existing.body),
-      existingBytes: bytes,
+      existingHash: "body" in existing ? sha256Hex(existing.body) : existing.sha256,
+      existingBytes: "body" in existing ? existing.body.byteLength : existing.bytes,
       validForReuse,
     };
   } catch (error) {
@@ -1455,9 +1445,12 @@ async function loadMetadataIndex(): Promise<{
   try {
     const cacheObject = await loadDurableR2Object(UK_AQ_LATEST_SNAPSHOT_CORE_METADATA_CACHE_KEY);
     objectsRead += 1;
-    bytesRead += cacheObject.body.byteLength;
-    const text = new TextDecoder().decode(cacheObject.body);
-    const parsed = normalizeCoreMetadataCacheFile(JSON.parse(text));
+    bytesRead += "body" in cacheObject ? cacheObject.body.byteLength : cacheObject.bytes;
+    const parsed = normalizeCoreMetadataCacheFile(
+      "body" in cacheObject
+        ? JSON.parse(new TextDecoder().decode(cacheObject.body))
+        : cacheObject.parsed,
+    );
     if (
       parsed &&
       isMetadataCacheFresh(parsed) &&
@@ -1465,7 +1458,7 @@ async function loadMetadataIndex(): Promise<{
     ) {
       return {
         metadata: buildMetadataIndex(parsed),
-        durableHash: sha256Hex(cacheObject.body),
+        durableHash: "body" in cacheObject ? sha256Hex(cacheObject.body) : cacheObject.sha256,
         stats: {
           refreshed: false,
           source_day_utc: parsed.source_day_utc || null,
@@ -1895,8 +1888,9 @@ async function flushPubsubRows(): Promise<{ rows: ObservationMessageRow[]; valid
 async function loadExistingManifest(): Promise<SnapshotManifest | null> {
   try {
     const existing = await loadDurableR2Object(UK_AQ_LATEST_SNAPSHOT_MANIFEST_KEY);
-    const text = new TextDecoder().decode(existing.body);
-    const parsed = JSON.parse(text);
+    const parsed: unknown = "body" in existing
+      ? JSON.parse(new TextDecoder().decode(existing.body))
+      : existing.parsed;
     if (!parsed || typeof parsed !== "object") return null;
     return parsed as SnapshotManifest;
   } catch {
