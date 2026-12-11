@@ -273,17 +273,21 @@ export async function verifyHistoricalAuthority({ state, getObject, prior, opera
 export async function main({ argv = process.argv.slice(2), env = process.env } = {}) {
   const { positionals, values } = parseArgs({ args: argv, allowPositionals: true, options: {
     "approved-sha256": { type: "string" }, "settlement-evidence": { type: "string" },
-    "activation-evidence": { type: "string" }, "history-verification-sha256": { type: "string" }, reason: { type: "string" },
+    "activation-evidence": { type: "string" }, "history-verification-sha256": { type: "string" },
+    "verify-and-activate": { type: "boolean" }, reason: { type: "string" },
     scope: { type: "string", multiple: true }, help: { type: "boolean" },
   } });
   const [command] = positionals;
   if (values.help) {
-    console.log("Usage: status|plan-baseline|accept-baseline|plan-recovery|accept-recovery|verify-history-and-invalidate|invalidate|strict|incremental [--approved-sha256 SHA] [--settlement-evidence REF] [--activation-evidence REF] [--history-verification-sha256 SHA] [--reason TEXT] [--scope YYYY-MM-DD[/CONNECTOR[/POLLUTANT]]]");
+    console.log("Usage: status|plan-baseline|accept-baseline|plan-recovery|accept-recovery|verify-history-and-invalidate|invalidate|strict|incremental [--approved-sha256 SHA] [--settlement-evidence REF] [--activation-evidence REF] [--history-verification-sha256 SHA | --verify-and-activate] [--reason TEXT] [--scope YYYY-MM-DD[/CONNECTOR[/POLLUTANT]]]");
     return;
   }
   if (positionals.length !== 1 || !["status", "plan-baseline", "accept-baseline", "plan-recovery",
     "accept-recovery", "invalidate", "strict", "incremental", historyAuditCommand].includes(command)) {
     throw new Error("Use --help for supported operations");
+  }
+  if (values["verify-and-activate"] && (command !== "incremental" || values["history-verification-sha256"] !== undefined)) {
+    throw new Error("--verify-and-activate is only valid for incremental without --history-verification-sha256");
   }
   if (resolveObservationHistoryGeneration(env).version !== "v3") throw new Error("Publication management requires selected v3 history");
   const { r2 } = resolveR2HistoryIndexConfig(env);
@@ -354,8 +358,18 @@ export async function main({ argv = process.argv.slice(2), env = process.env } =
       if (command === "incremental") {
         const activation = values["activation-evidence"]?.trim();
         const reviewedHistory = values["history-verification-sha256"];
-        if (!publicationTrackingEnabled(env) || prior?.value?.state !== "clean" || !activation || !sha.test(reviewedHistory ?? "")) {
-          throw new Error("Incremental approval requires fleet tracking, clean authority, operator approval and reviewed historical verification");
+        const singlePass = values["verify-and-activate"] === true;
+        if (!publicationTrackingEnabled(env) || prior?.value?.state !== "clean" || !activation ||
+            (!singlePass && !sha.test(reviewedHistory ?? ""))) {
+          throw new Error("Incremental approval requires fleet tracking, clean authority, operator approval and reviewed historical verification or explicit --verify-and-activate");
+        }
+        if (singlePass) {
+          const verification = await verifyHistoricalAuthority({ state, getObject, prior, operationIdentity: operatorIdentity });
+          if (verification.status !== "verified") return verification;
+          const activated = await state.setVerification(prior, command, JSON.stringify({
+            operator_approval: activation, history_verification_sha256: verification.history_verification_sha256,
+          }));
+          return { ...verification, status: "activated", publication_state: activated };
         }
         const verification = await verifyBaseline({ state, getObject, prior, audit: true });
         if (verification.digest !== reviewedHistory) throw new Error("Current historical verification differs from the approved proof");
