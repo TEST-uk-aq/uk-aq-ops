@@ -35,19 +35,133 @@ CREDENTIAL_URL = re.compile(r"(?i)https?://[^\s/:@]+:(?P<password>[^\s/@]+)@")
 BEARER_VALUE = re.compile(r"(?i)\bbearer\s+(?P<value>[a-z0-9_./+=-]{16,})(?![\w-])")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
+# Recognise only simple --set-secrets arguments to gcloud run deploy.
+SHELL_WORD = r"""(?:[^ \t\r\n"'\x60\\;&|<>()#]|"[^"\r\n\x60\\]*"|'[^'\r\n]*')+"""
+SHELL_SPACE = r"(?:[ \t]|\\\r?\n)+"
+CLOUD_RUN_DEPLOY = re.compile(
+    rf"(?m)(?<!\\\n)(?<!\\\r\n)^[ \t]*gcloud[ \t]+run[ \t]+deploy"
+    rf"(?P<args>(?:{SHELL_SPACE}{SHELL_WORD})+)[ \t]*\r?$"
+)
+ENV_NAME = r"[A-Z_][A-Z0-9_]*"
+VERSION_SELECTOR = re.compile(r":(?:latest|[0-9]+)\Z", re.IGNORECASE)
+ENV_REFERENCE = rf"\$(?:\{{{ENV_NAME}\}}|{ENV_NAME})"
+NAMED_BINDING = re.compile(
+    rf"{ENV_NAME}=(?:[A-Za-z0-9_][A-Za-z0-9_-]{{0,254}}|{ENV_REFERENCE}):(?:latest|[1-9][0-9]*)"
+)
+STEP_OUTPUT = re.compile(r"\$\{\{ steps\.([\w-]+)\.outputs\.([\w-]+) \}\}")
+DYNAMIC_BINDINGS = re.compile(rf"{ENV_REFERENCE}|\$\{{\{{ (?:env|vars|secrets)\.[\w-]+ \}}\}}")
+OUTPUT_EXPORT = re.compile(
+    rf'(?m)^[ \t]*echo "([\w-]+)=\$\{{({ENV_NAME})\}}"[ \t]+>>[ \t]+"\$(?:\{{GITHUB_OUTPUT\}}|GITHUB_OUTPUT)"[ \t]*\r?$'
+)
+LIST_ASSIGNMENT = re.compile(rf'(?m)^[ \t]*({ENV_NAME})="([^"\r\n]*)"[ \t]*\r?$')
+
 
 
 class PolicyError(ValueError):
     """A rejected configuration or scoped request."""
 
 
+def shell_context(text, indent=0):
+    # Keep source offsets, but ignore command lookalikes in common shell literals.
+    literals = re.compile(
+        rf"""(?mx)
+        (?<!<)<<(?!<)(?P<tabs>-)?[ \t]*(?P<quote>['"]?)(?P<end>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)
+            (?=[ \t\r\n]|$)[^<\\\n]*\n[\s\S]*?(?:^[ ]{{{indent}}}(?(tabs)\t*)(?P=end)\r?$|\Z)
+        | (?<!<)<<(?!<)[\s\S]*\Z
+        | (?<!\S)\#[^\n]* | \\[^\r\n]
+        | '[^']*(?:'|\Z) | "(?:[^"\\]|\\[\s\S])*(?:"|\Z)
+        | \x60(?:[^\x60\\]|\\[\s\S])*(?:\x60|\Z)
+        """
+    )
+    return literals.sub(lambda match: re.sub(r"[^\r\n]", "#", match[0]) if "\n" in match[0] else match[0], text)
+
+
+def deploy_secret_arguments(text):
+    for command in CLOUD_RUN_DEPLOY.finditer(text):
+        words = list(re.finditer(SHELL_WORD, command["args"]))
+        flags = [index for index, word in enumerate(words)
+                 if word[0] == "--set-secrets" or word[0].startswith("--set-secrets=")]
+        if len(flags) != 1:
+            continue
+        index = flags[0]
+        if any(word[0] in ("--", '"--"', "'--'") for word in words[:index]):
+            continue
+        name, equals, _ = words[index][0].partition("=")
+        if not equals and index + 1 == len(words):
+            continue
+        token = words[index] if equals else words[index + 1]
+        start = command.start("args") + token.start() + (len(name) + 1 if equals else 0)
+        end = command.start("args") + token.end()
+        if end - start >= 2 and text[start] in ('"', "'") and text[end - 1] == text[start]:
+            start, end = start + 1, end - 1
+        yield start, end
+
+
+def indented_blocks(text, heading, indent):
+    # The supported Actions form uses ordinary two-space indentation and literal run blocks.
+    return re.finditer(rf"(?m)^{heading}[ \t]*\r?\n(?P<body>(?:^(?: {{{indent}}}[^\n]*|[ \t]*\r?$)(?:\n|\Z))*)",
+                       text)
+
+
+def cloud_run_binding_lists(text):
+    if "--set-secrets" not in text:
+        return
+    jobs = list(indented_blocks(text, "jobs:", 2))
+    if not jobs:
+        context = shell_context(text)
+        for start, end in deploy_secret_arguments(context):
+            if not (DYNAMIC_BINDINGS.fullmatch(context, start, end) or STEP_OUTPUT.fullmatch(context, start, end)):
+                yield start, end
+        return
+
+    for jobs_block in jobs:
+        for job in indented_blocks(jobs_block["body"], r"  [\w-]+:", 4):
+            for steps in indented_blocks(job["body"], "    steps:", 6):
+                # Only a later deploy step in this job can establish the binding context for an output.
+                outputs = {}
+                for step in indented_blocks(steps["body"], r"      - [^\n]*", 8):
+                    # Include the step's first key, which can be written after the list dash.
+                    step_text = step[0].replace("      - ", "        ", 1)
+                    step_id = re.search(r"(?m)^        id: ([\w-]+)[ \t]*\r?$", step_text)
+                    for run in indented_blocks(step_text, r"        run: \|", 10):
+                        body = shell_context(run["body"], indent=10)
+                        offset = sum(block.start("body") for block in (jobs_block, job, steps, run)) + step.start()
+                        for start, end in deploy_secret_arguments(body):
+                            reference = STEP_OUTPUT.fullmatch(body, start, end)
+                            if reference:
+                                yield from outputs.get(reference.groups(), ())
+                            elif not DYNAMIC_BINDINGS.fullmatch(body, start, end):
+                                yield offset + start, offset + end
+                        if step_id:
+                            for export in OUTPUT_EXPORT.finditer(body):
+                                output, variable = export.groups()
+                                locations = []
+                                for assignment in LIST_ASSIGNMENT.finditer(body, 0, export.start()):
+                                    if assignment[1] != variable:
+                                        continue
+                                    start, end = assignment.span(2)
+                                    append = "${" + variable + "},"
+                                    if body.startswith(append, start, end):
+                                        start += len(append)
+                                    if not DYNAMIC_BINDINGS.fullmatch(body, start, end):
+                                        locations.append((offset + start, offset + end))
+                                outputs[(step_id[1], output)] = locations
+
+
 def redact(value):
+    # Independent detectors see the entire text, including every binding value.
     value = SECRET_SIGNATURE.sub("[redacted]", value)
     value = CREDENTIAL_URL.sub(lambda match: match[0] if PLACEHOLDER.fullmatch(match["password"])
                                 else "[redacted]", value)
+    value = BEARER_VALUE.sub(lambda match: match[0] if PLACEHOLDER.fullmatch(match["value"])
+                             else "[redacted]", value)
 
     def literal(match):
-        captured = match["quoted"] or match["bare"]
+        field = "quoted" if match["quoted"] else "bare"
+        captured = match[field]
+        prefix = match[0][:match.start(field) - match.start()]
+        if VERSION_SELECTOR.search(captured) and (match["quoted"] or "=" in prefix):
+            return "[redacted]"
         if PLACEHOLDER.fullmatch(captured):
             return match[0]
         if match["bare"]:
@@ -60,9 +174,18 @@ def redact(value):
                 return match[0]
         return "[redacted]"
 
-    value = SECRET_LITERAL.sub(literal, value)
-    return BEARER_VALUE.sub(lambda match: match[0] if PLACEHOLDER.fullmatch(match["value"])
-                            else "[redacted]", value)
+    parts = []
+    position = 0
+    for start, end in sorted(set(cloud_run_binding_lists(value))):
+        parts.append(SECRET_LITERAL.sub(literal, value[position:start]))
+        expands_variables = value[start - 1] != "'"
+        parts.append(",".join(
+            item if NAMED_BINDING.fullmatch(item) and (expands_variables or "$" not in item) else "[redacted]"
+            for item in value[start:end].split(",")
+        ))
+        position = end
+    parts.append(SECRET_LITERAL.sub(literal, value[position:]))
+    return "".join(parts)
 
 
 def contains_secret(value):

@@ -13,6 +13,7 @@ from overnight_state import write_atomic
 
 MAX_FILE = 1_000_000
 MAX_TRANSFER = 48_000
+MAX_READ_LINES = 601
 PROTECTED = {".git", ".github", ".codex", ".agents", "archive", "system_docs",
              "node_modules", "auth.json"}
 REPO_METADATA = {"package-lock.json", ".gitignore", ".gitattributes"}
@@ -78,20 +79,30 @@ class Workspace:
         if body is None:
             return {"path": name, "sha256": "missing", "text": None}
         content = body.decode("utf-8")
+        if contains_secret(content):
+            raise PolicyError("File contains a probable literal credential and cannot be shared")
         if start is not None or end is not None:
+            lines = content.splitlines(keepends=True)
             try:
                 first, last = int(start), int(end)
             except (TypeError, ValueError):
-                raise PolicyError("Provide both start_line and end_line as decimal strings") from None
-            lines = content.splitlines(keepends=True)
-            if not 1 <= first <= last <= len(lines) or last - first > 600:
-                raise PolicyError("Read range must be valid one-based lines, at most 601 at a time")
+                first = last = 0
+            if not 1 <= first <= last <= len(lines) or last - first + 1 > MAX_READ_LINES:
+                example = next((n for n, line in enumerate(lines, 1) if len(line.encode()) <= MAX_TRANSFER), None)
+                if example is not None:
+                    hint = f'Example: start_line="{example}", end_line="{example}".'
+                elif lines:
+                    hint = 'Example within line bounds: start_line="1", end_line="1". No line fits the byte limit.'
+                else:
+                    hint = "The file is empty, so omit the range."
+                raise PolicyError(
+                    f"Read range must use one-based decimal strings within the file's {len(lines)} lines, "
+                    f"at most {MAX_READ_LINES} at a time. {hint}"
+                )
             content = "".join(lines[first - 1:last])
         if len(content.encode()) > MAX_TRANSFER:
             return {"path": name, "sha256": content_digest(body), "lines": len(content.splitlines()),
                     "hint": "Select a smaller line range"}
-        if contains_secret(body.decode("utf-8")):
-            raise PolicyError("File contains a probable literal credential and cannot be shared")
         return {"path": name, "sha256": content_digest(body), "text": content}
 
     def edit(self, name, find, replacement, expected):
@@ -100,8 +111,6 @@ class Workspace:
         original = self.file(self.scoped(name, write=True))
         if original is None or content_digest(original) != expected:
             raise PolicyError("Read the current file digest before editing")
-        if contains_secret(replacement):
-            raise PolicyError("The proposed edit appears to contain credentials")
         before = original.decode("utf-8")
         if before.count(find) != 1:
             raise PolicyError("The proposed edit must match exactly once")
@@ -188,7 +197,7 @@ class Workspace:
         if content == before:
             raise PolicyError("Proposed edit does not change the file")
         limit = MAX_FILE if internal or narrow_edit else MAX_TRANSFER
-        if content is not None and (len(content) > limit or not internal and not narrow_edit
+        if content is not None and (len(content) > limit or not internal
                                     and contains_secret(content.decode("utf-8"))):
             raise PolicyError("Proposed content exceeds file limits or appears to contain credentials")
         mode = stat.S_IMODE(target.stat().st_mode) if before is not None else file_mode
