@@ -44,6 +44,7 @@ LOCAL_ACTIONS = {
     "edit": ("path", "expected", "find", "content"),
     "delete": ("path", "expected"),
     "check": ("name",),
+    "shared_findings": ("query",),
 }
 BROKER_ACTIONS = {**LOCAL_ACTIONS, "evidence": ("name", "query")}
 DISPOSITIONS = ("addressed", "blocked", "not_applicable")
@@ -55,7 +56,8 @@ TOOL_SPEC = {
                    " Give both as one-based decimal strings, and keep end_line within the actual file length."
                    " Pass the current SHA-256 (or missing) as expected for write, edit and delete."
                    " Edit replaces one exact occurrence. Check runs the named operator-authorised structural check."
-                   " Evidence takes a named, operator-authorised evidence capability and a JSON query string.",
+                   " Evidence takes a named, operator-authorised evidence capability and a JSON query string."
+                   " Shared_findings takes a JSON query string with task and optional experiment and page integers.",
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"],
                     "properties": {"action": {"type": "string", "enum": list(BROKER_ACTIONS)},
                                    **{key: {"type": "string"} for key in

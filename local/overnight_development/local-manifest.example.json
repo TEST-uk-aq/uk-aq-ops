@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "shared_findings": "same_run_v1",
   "mode": "local",
   "deadline": "2026-12-09T06:00:00+00:00",
   "usage": {

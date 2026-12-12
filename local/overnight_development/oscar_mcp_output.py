@@ -4,7 +4,7 @@ import math
 import re
 import unicodedata
 
-from overnight_policy import CONTROL, redact, slug
+from overnight_policy import CONTROL, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, redact, slug
 
 
 OMITTED = "[omitted by MCP projection]"
@@ -299,12 +299,17 @@ EVIDENCE = {
 
 def proposal(value):
     policy = lambda item: record(item, {"mode": ident, "five_hour": allowance, "weekly": allowance})
+    sharing = lambda item: record(item, {
+        "policy": nullable(literal(re.escape(SHARED_FINDINGS))),
+        "scope": literal(re.escape(SHARED_FINDINGS_SCOPE) + "|" + re.escape("Disabled for this legacy proposal.")),
+    }, required=("policy", "scope"))
     repo = lambda item: record(item, {"branch": branch, "git": lambda entries: rows(entries, ident, 10),
                                       "checks": lambda entries: named(entries, lambda _: True)})
     return record(value, {"proposal": literal(PROPOSAL), "sha256": literal(rf"{HEX}{{64}}"),
                           "capabilities_sha256": literal(rf"{HEX}{{64}}"), "created_at": timestamp,
                           "authorised_run": nullable(literal(RUN)), "deadline": timestamp,
                           "mode": literal(r"local|overnight"), "usage": policy, "docs_revision": nullable(revision),
+                          "shared_findings": sharing,
                           "objectives": lambda items: rows(items, objective, 12),
                           "budgets": lambda item: record(item, {
                               "turns_per_task": integer, "experiments_per_task": integer, "max_tasks": integer}),

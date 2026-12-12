@@ -8,8 +8,9 @@ import time
 from uuid import uuid4
 
 from overnight_isolation import capture, minimal_env
-from overnight_policy import (LONDON, PolicyError, REVISION, canonical, deadline, file_hash, fingerprint, keys,
-                              load_json, private_file, relative, slug, utc, validate_config, validate_manifest)
+from overnight_policy import (LONDON, PolicyError, REVISION, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, canonical, deadline,
+                              file_hash, fingerprint, keys, load_json, private_file, relative, slug, utc,
+                              validate_config, validate_manifest)
 from overnight_state import lock, write_atomic
 
 
@@ -65,7 +66,7 @@ def propose(store, config, catalogue, request):
     defaults = catalogue["defaults"]
     keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
          ("docs_revision", "deadline", "deadline_local"))
-    manifest = {"version": 1, **deepcopy(defaults), "tasks": request["tasks"]}
+    manifest = {"version": 1, **deepcopy(defaults), "tasks": request["tasks"], "shared_findings": SHARED_FINDINGS}
     local_default = manifest.pop("deadline_local", None)
     manifest["deadline"] = request.get("deadline") or defaults.get("deadline")
     if not manifest["deadline"] and local_default:
@@ -126,6 +127,10 @@ def summary(store, ident):
     return {"proposal": ident, "sha256": row["sha256"], "capabilities_sha256": row["capabilities"],
             "created_at": utc(row["created"]), "authorised_run": row["run"],
             "deadline": manifest["deadline"], "mode": manifest["mode"],
+            "shared_findings": {
+                "policy": manifest.get("shared_findings"),
+                "scope": SHARED_FINDINGS_SCOPE if manifest.get("shared_findings") else "Disabled for this legacy proposal."
+            },
             "usage": manifest["usage"], "docs_revision": manifest.get("docs_revision"), "objectives": manifest["tasks"], "exclusions": manifest["exclusions"],
             "budgets": {key: manifest[key] for key in ("turns_per_task", "experiments_per_task", "max_tasks")},
             "repositories": {name: {key: spec[key] for key in ("branch", "git", "read", "write", "checks", "agents_sha256", "agents_files")

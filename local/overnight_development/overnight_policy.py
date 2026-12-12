@@ -16,6 +16,9 @@ GIT_ACTIONS = {"branch", "commit", "push", "pr", "revert"}
 REMOTE_CLASSES = {"deploy", "validate", "write", "migration", "reconcile", "backfill", "rollback", "inspect", "evidence"}
 SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
+SHARED_FINDINGS = "same_run_v1"
+SHARED_FINDINGS_SCOPE = ("Other objectives in this run receive screened findings and receipt provenance. "
+                         "Repository and provider permissions remain task-scoped.")
 SECRET_SIGNATURE = re.compile(
     r"(?i)\b(?:github_pat_|gh[pousr]_|sk-(?:proj-)?)[\w-]{16,}|"
     r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}|"
@@ -449,9 +452,12 @@ def evidence_profile(spec):
 
 def validate_manifest(manifest, config, root):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
-                    "max_tasks", "repos", "operations", "tasks", "exclusions"), ("docs_revision", "templates"))
+                    "max_tasks", "repos", "operations", "tasks", "exclusions"),
+         ("docs_revision", "templates", "shared_findings"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
+    if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:
+        raise PolicyError("Unsupported shared findings policy")
     if manifest["mode"] == "overnight" and (not config.get("docs_checkout") or not REVISION.fullmatch(manifest.get("docs_revision", ""))):
         raise PolicyError("Pin an authoritative TEST System Docs revision and configure its checkout")
     if deadline(manifest["deadline"]) <= time.time():
