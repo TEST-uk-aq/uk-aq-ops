@@ -5,6 +5,43 @@ maintained in TEST Ops and its database schema in TEST Schema. Copy only
 these active files into the matching LIVE repositories, retaining their
 relative paths.
 
+## Read-only diagnosis and operator recovery, 12 December 2026
+
+The 13:00 LIVE LaunchAgent is installed but disabled and unloaded. The last successful Standard and
+Detailed runs were on 26 October. Both watermarks are 26 October 10:33:35 UTC and the local facts end
+on 26 October. BigQuery raw table metadata showed updates to both exports on 11 December. The plist's
+Python interpreter is absent. The LIVE repository billing dotenv was mode `0644` and the collector
+requires `0600`. The stop reason for the operator-disabled job was not recorded in the inspected evidence.
+
+For separately authorised LIVE recovery, run from the reviewed LIVE Ops checkout on the Pro.
+The existing private credential files and collector/MySQL state supply the resume points.
+
+```bash
+live_runtime="$HOME/.local/share/uk-aq-gcp-billing/LIVE"
+live_job="co.uk.ukaq.gcp-billing.live"
+live_domain="gui/$(id -u)"
+chmod 600 "$PWD/.env.gcp_billing"
+python3 -m venv "$PWD/.venv-gcp-billing"
+live_python="$PWD/.venv-gcp-billing/bin/python"
+"$live_python" -m pip install -r local/gcp_billing/requirements.txt
+live_command=("$live_python" local/gcp_billing/collector.py --environment LIVE
+              --env-file "$PWD/.env.gcp_billing" --runtime-root "$live_runtime")
+"${live_command[@]}" validate
+"${live_command[@]}" --source standard incremental
+"${live_command[@]}" --source detailed incremental
+plutil -lint "$HOME/Library/LaunchAgents/$live_job.plist"
+launchctl enable "$live_domain/$live_job"
+launchctl bootstrap "$live_domain" "$HOME/Library/LaunchAgents/$live_job.plist"
+```
+
+Run each stage only after the prior command succeeds. Check both source watermarks, renewed report
+publication, absence of a pending journal, and BigQuery/MySQL day/currency totals before relying on
+the restored local copy. Recompute discrepant dates using bounded `refresh` windows and let the
+collector advance its own watermarks. Backlog scans must fit the approved per-source byte budgets.
+If needed, review the budget before retrying a failed source. To take the schedule out of service
+again, run `launchctl bootout "$live_domain/$live_job"` then `launchctl disable "$live_domain/$live_job"`
+after any in-progress publication finishes.
+
 ## Exact source file list
 
 **TEST Ops `TEST-uk-aq/uk-aq-ops` → LIVE Ops `UK-AQ/uk-aq-ops`**

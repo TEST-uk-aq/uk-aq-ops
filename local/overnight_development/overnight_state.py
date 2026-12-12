@@ -356,8 +356,12 @@ class Store:
         ops = self.rows("SELECT * FROM operations WHERE run=? ORDER BY started", run_id)
         for op in ops:
             op["evidence"] = json.loads(op["evidence"]) if op["evidence"] else None
+            if op["class"] == "evidence":
+                op["candidate"] = None
+                if op["evidence"]:
+                    op["evidence"].pop("continuation", None)
         deployed = self.rows("SELECT resource,target,revision,operation,last_known,recorded FROM deployed "
-                             "WHERE resource IN (SELECT resource FROM operations WHERE run=?)", run_id)
+                             "WHERE resource IN (SELECT resource FROM operations WHERE run=? AND class!='evidence')", run_id)
         deployed_by_resource = {row["resource"]: row for row in deployed}
         task_repos = {task["id"]: task["repo"] for task in tasks}
         validation_cache = {}
@@ -590,7 +594,9 @@ def render_report(report):
         if row["state"] != "confirmed":
             lines.append(f'- {row["state"]} Git journal `{row["id"]}` · {row["action"]} for {row["repo"]} at `{row["revision"]}`')
     for op in report["operations"]:
-        lines.append(f'- {op["class"]} {op["target"]} · {op["status"]} · candidate `{op["candidate"]}`'
+        lines.append(f'- {op["class"]} {op["target"]} · {op["status"]} · receipt `{op["id"]}`'
+                     if op["class"] == "evidence" else
+                     f'- {op["class"]} {op["target"]} · {op["status"]} · candidate `{op["candidate"]}`'
                      f' · previous `{op["previous"] or "unknown"}` · rollback {op["rollback"]}')
         evidence = op["evidence"] or {}
         if evidence:
@@ -632,6 +638,7 @@ def render_report(report):
     for task in report["tasks"]:
         if task["status"] not in {"completed"}:
             lines.append(f'- {task["id"]} · {task["note"] or "Review the recorded phase and experiment before continuing."}')
-    if any(op["status"] in {"pending", "unknown", "needs_rollback"} for op in report["operations"]):
+    if any(op["class"] != "evidence" and op["status"] in {"pending", "unknown", "needs_rollback"}
+           for op in report["operations"]):
         lines.append("- Establish actual TEST state from domain evidence before any retry or rollback.")
     return "\n".join(lines) + "\n"

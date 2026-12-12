@@ -45,17 +45,19 @@ LOCAL_ACTIONS = {
     "delete": ("path", "expected"),
     "check": ("name",),
 }
+BROKER_ACTIONS = {**LOCAL_ACTIONS, "evidence": ("name", "query")}
 DISPOSITIONS = ("addressed", "blocked", "not_applicable")
-ACTIONS = (*LOCAL_ACTIONS, "batch", "operation", "retain", "complete", "revert", "continue", "block")
+ACTIONS = (*BROKER_ACTIONS, "batch", "operation", "retain", "complete", "revert", "continue", "block")
 TOOL_SPEC = {
     "type": "function", "name": "workspace",
     "description": "Use the controller's scoped workspace broker. Call repeatedly to investigate and change the candidate."
                    " Search uses a literal query. Read a file or docs:path, with optional start_line and end_line."
                    " Give both as one-based decimal strings, and keep end_line within the actual file length."
                    " Pass the current SHA-256 (or missing) as expected for write, edit and delete."
-                   " Edit replaces one exact occurrence. Check runs the named operator-authorised structural check.",
+                   " Edit replaces one exact occurrence. Check runs the named operator-authorised structural check."
+                   " Evidence takes a named, operator-authorised evidence capability and a JSON query string.",
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"],
-                    "properties": {"action": {"type": "string", "enum": list(LOCAL_ACTIONS)},
+                    "properties": {"action": {"type": "string", "enum": list(BROKER_ACTIONS)},
                                    **{key: {"type": "string"} for key in
                                       ("path", "query", "expected", "content", "find", "start_line", "end_line", "name")}}},
 }

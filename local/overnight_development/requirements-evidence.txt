@@ -1,0 +1,5 @@
+# Trusted adapter environment. Keep it outside candidate and Codex paths.
+google-auth==2.63.5
+pglast==7.25
+psycopg[binary]==3.3.10
+PyMySQL==1.2.4

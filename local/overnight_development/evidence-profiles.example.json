@@ -1,0 +1,65 @@
+{
+  "supabase": {
+    "provider": "supabase",
+    "credential": "/PRIVATE/PROFILE/postgresql-password",
+    "host": "REVIEWED-TEST-POSTGRES-HOST",
+    "port": 5432,
+    "database": "REVIEWED_DATABASE",
+    "user": "REVIEWED_LOGIN",
+    "role": "REVIEWED_SESSION_ROLE",
+    "relations": ["reviewed_schema.reviewed_relation"],
+    "root_cert": "/PRIVATE/PROFILE/supabase-ca.pem",
+    "root_cert_sha256": "REVIEWED_CERTIFICATE_SHA256"
+  },
+  "google_run": {
+    "provider": "google",
+    "credential": "/PRIVATE/PROFILE/google-service-account.json",
+    "identity": "REVIEWED_SERVICE_ACCOUNT_EMAIL",
+    "project": "REVIEWED-TEST-PROJECT",
+    "project_number": "REVIEWED_PROJECT_NUMBER",
+    "region": "REVIEWED_REGION",
+    "service": "REVIEWED_SERVICE",
+    "log_view": "projects/REVIEWED-TEST-PROJECT/locations/REVIEWED_LOCATION/buckets/REVIEWED_BUCKET/views/REVIEWED_VIEW",
+    "diagnostic_fields": ["reviewed_numeric_field"]
+  },
+  "google_pubsub": {
+    "provider": "google",
+    "credential": "/PRIVATE/PROFILE/google-service-account.json",
+    "identity": "REVIEWED_SERVICE_ACCOUNT_EMAIL",
+    "project": "REVIEWED-TEST-PROJECT",
+    "subscription": "REVIEWED_SUBSCRIPTION"
+  },
+  "google_billing": {
+    "provider": "google",
+    "credential": "/PRIVATE/PROFILE/google-service-account.json",
+    "identity": "REVIEWED_SERVICE_ACCOUNT_EMAIL",
+    "project": "REVIEWED-TEST-USAGE-PROJECT",
+    "billing_account": "REVIEWED-TEST-BILLING-ACCOUNT",
+    "billing_view": "REVIEWED-EXPORT-PROJECT.REVIEWED_DATASET.REVIEWED_VIEW",
+    "billing_source": "standard",
+    "billing_job_project": "REVIEWED-TEST-JOB-PROJECT",
+    "billing_location": "REVIEWED_LOCATION"
+  },
+  "cloudflare_worker": {
+    "provider": "cloudflare",
+    "credential": "/PRIVATE/PROFILE/cloudflare-api-token",
+    "account": "REVIEWED-TEST-ACCOUNT",
+    "worker": "REVIEWED-TEST-WORKER"
+  },
+  "cloudflare_r2": {
+    "provider": "cloudflare",
+    "credential": "/PRIVATE/PROFILE/cloudflare-api-token",
+    "account": "REVIEWED-TEST-ACCOUNT",
+    "bucket": "REVIEWED-TEST-BUCKET",
+    "jurisdiction": "default"
+  },
+  "local_billing": {
+    "provider": "local_mysql",
+    "credential": "/PRIVATE/PROFILE/mysql-reader-password",
+    "database": "REVIEWED_TEST_DATABASE",
+    "user": "REVIEWED_TEST_READER",
+    "socket": "/REVIEWED/mysql.sock",
+    "account": "REVIEWED-TEST-BILLING-ACCOUNT",
+    "freshness_hours": 48
+  }
+}

@@ -11,6 +11,27 @@ each Ops checkout uses its own Dropbox-synchronised root
 exact selective file-copy list, runtime configuration and promotion boundaries.
 No LIVE repository, database, collector or GCP service was changed by this work.
 
+## 12 December 2026 TEST recovery
+
+Both billing LaunchAgents were disabled and unloaded after their last successful scheduled publication on
+26 October. BigQuery continued receiving both exports. Using the existing TEST collector, independent
+incremental invocations recovered 48 Standard and 49 Detailed usage dates, including corrections. They
+committed 848 Standard and 4,061 Detailed grouped rows. Both export-time watermarks advanced to
+11 December 20:26:05 UTC. The installed TEST plist was enabled and bootstrapped at its existing daily
+13:00 London schedule. An operator-triggered launchd invocation completed with exit 0.
+
+For the completed usage-date window from 1 May through 11 December, the TEST comparison returned 201
+day/currency groups from each source in BigQuery and MySQL. Standard matched directly. Detailed had
+one discrepancy on 13 October. A one-day Detailed refresh recomputed 77 grouped rows, restored agreement
+for that date and preserved the export-time watermark. The summaries were republished in the local Dropbox
+tree and the publication journal was clear. Comparison used the normalising views at the relevant collector
+cutoffs. It did not verify Dropbox sync to another computer or predict future corrections.
+
+The [overnight evidence adapter](../overnight_development/HOSTED_EVIDENCE.md) uses the existing socket-only
+TEST billing reader and reports freshness alongside all historical results. Bounded direct BigQuery queries
+remain available for evidence outside the local copy. See [LIVE operator recovery](README.live.md) for
+the separate read-only diagnosis and manual instructions.
+
 ## Source and destination ownership
 
 The supplied TEST source dataset is

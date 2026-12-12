@@ -1,0 +1,164 @@
+"""Compile Oscar's bounded requests into drafts for explicit operator authorisation."""
+from copy import deepcopy
+from datetime import datetime, time as wall_time, timedelta
+import hashlib
+import json
+from pathlib import Path
+import time
+from uuid import uuid4
+
+from overnight_isolation import capture, minimal_env
+from overnight_policy import (LONDON, PolicyError, REVISION, canonical, deadline, file_hash, fingerprint, keys,
+                              load_json, private_file, relative, slug, utc, validate_config, validate_manifest)
+from overnight_state import lock, write_atomic
+
+
+def catalogue_review(config, catalogue, root):
+    """Resolve fingerprints from already selected local executable files and reviewed commits."""
+    keys(catalogue, ("defaults", "repositories", "operations"))
+    if not isinstance(catalogue["repositories"], dict) or not isinstance(catalogue["operations"], dict):
+        raise PolicyError("Catalogue repositories and operations must be named objects")
+    for name, entry in catalogue["repositories"].items():
+        slug(name)
+        keys(entry, ("policy",), ("review",))
+        if "review" not in entry:
+            continue
+        review = entry["review"]
+        keys(review, ("checkout", "revision"), ("paths",))
+        repo = Path(review["checkout"]).expanduser().resolve(strict=True)
+        if not REVISION.fullmatch(review["revision"]):
+            raise PolicyError("Provide the exact commit whose repository instructions the operator reviewed")
+        env = minimal_env(root)
+        code, remote = capture(["/usr/bin/git", "config", "--local", "--no-includes", "--get", "remote.origin.url"],
+                               repo, env, 10)
+        if code or remote.decode().strip() != f'https://github.com/{config["test_owner"]}/{name}.git':
+            raise PolicyError(f"Unexpected TEST origin for instruction review of {name}")
+        policy = entry["policy"]
+        hashes = {}
+        for item in ["AGENTS.md", *review.get("paths", [])]:
+            path = relative(item)
+            if path.name not in {"AGENTS.md", "AGENTS.override.md"}:
+                raise PolicyError("Review may pin only repository instruction files")
+            code, body = capture(["/usr/bin/git", "cat-file", "blob", f'{review["revision"]}:{path}'],
+                                 repo, env, 10, limit=65_536, structured=True)
+            if code or len(body) > 65_536:
+                raise PolicyError(f"Could not read pinned instructions for {name}: {path}")
+            hashes[str(path)] = hashlib.sha256(body).hexdigest()
+        review["checkout"] = str(repo)
+        policy["agents_sha256"] = hashes.pop("AGENTS.md")
+        if hashes:
+            policy["agents_files"] = hashes
+    for name, op in catalogue["operations"].items():
+        slug(name)
+        path = Path(op["adapter"]).expanduser().resolve(strict=True)
+        digest = file_hash(path)
+        if op.get("sha256", digest) != digest:
+            raise PolicyError(f"Pinned operation adapter changed: {name}")
+        op.update(adapter=str(path), sha256=digest)
+    return catalogue
+
+
+def propose(store, config, catalogue, request):
+    config = validate_config(deepcopy(config), store.root, fill_tool_hashes=True)
+    catalogue = catalogue_review(config, deepcopy(catalogue), store.root)
+    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves"))
+    defaults = catalogue["defaults"]
+    keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
+         ("docs_revision", "deadline", "deadline_local"))
+    manifest = {"version": 1, **deepcopy(defaults), "tasks": request["tasks"]}
+    local_default = manifest.pop("deadline_local", None)
+    manifest["deadline"] = request.get("deadline") or defaults.get("deadline")
+    if not manifest["deadline"] and local_default:
+        now = datetime.now(LONDON)
+        clock = wall_time.fromisoformat(local_default)
+        if clock.tzinfo is not None:
+            raise PolicyError("Catalogue deadline_local must be a London wall time, such as 06:00")
+        future = datetime.combine(now.date(), clock)
+        if future <= now.replace(tzinfo=None):
+            future += timedelta(days=1)
+        manifest["deadline"] = future.isoformat()
+    if not manifest["deadline"]:
+        raise PolicyError("Enter a London deadline or set a catalogue deadline")
+    if "reserves" in request:
+        keys(request["reserves"], (), ("five_hour", "weekly"))
+        if manifest["usage"]["mode"] != "required":
+            raise PolicyError("Reserves require monitored allowance")
+        for window, value in request["reserves"].items():
+            if type(value) not in {int, float} or value < manifest["usage"][window]["reserve"]:
+                raise PolicyError("Requested reserve is below the approved minimum")
+            manifest["usage"][window]["reserve"] = value
+    manifest["repos"] = {}
+    if not isinstance(request["repositories"], dict):
+        raise PolicyError("Select named repository profiles")
+    for name, selection in request["repositories"].items():
+        keys(selection, (), ("branch", "git", "checks"))
+        entry = catalogue["repositories"].get(name)
+        if not entry:
+            raise PolicyError(f"Repository profile is unavailable: {name}")
+        base = deepcopy(entry["policy"])
+        git = selection.get("git", [])
+        checks = selection.get("checks", list(base.get("checks", {})))
+        if (not isinstance(git, list) or not set(git) <= set(base["git"])
+                or not isinstance(checks, list) or set(checks) != base.get("checks", {}).keys()):
+            raise PolicyError("Select a supported Git subset and keep the profile's required structural checks")
+        base["git"] = git
+        if "branch" in selection:
+            base["branch"] = selection["branch"]
+        manifest["repos"][name] = base
+    requested_ops = request.get("operations", [])
+    if not isinstance(requested_ops, list) or any(name not in catalogue["operations"] for name in requested_ops):
+        raise PolicyError("Select approved operation names")
+    manifest["operations"] = {name: catalogue["operations"][name] for name in requested_ops}
+    manifest = validate_manifest(manifest, config, store.root)
+    capabilities = fingerprint([config, catalogue])
+    digest = fingerprint([config, manifest, capabilities])
+    ident = uuid4().hex
+    store.update("INSERT INTO proposals (id,created,config,manifest,capabilities,sha256) VALUES (?,?,?,?,?,?)",
+                 ident, time.time(), canonical(config), canonical(manifest), capabilities, digest)
+    return summary(store, ident)
+
+
+def summary(store, ident):
+    row = store.one("SELECT * FROM proposals WHERE id=?", ident)
+    if not row:
+        raise PolicyError("Unknown run proposal")
+    manifest = json.loads(row["manifest"])
+    return {"proposal": ident, "sha256": row["sha256"], "capabilities_sha256": row["capabilities"],
+            "created_at": utc(row["created"]), "authorised_run": row["run"],
+            "deadline": manifest["deadline"], "mode": manifest["mode"],
+            "usage": manifest["usage"], "docs_revision": manifest.get("docs_revision"), "objectives": manifest["tasks"], "exclusions": manifest["exclusions"],
+            "budgets": {key: manifest[key] for key in ("turns_per_task", "experiments_per_task", "max_tasks")},
+            "repositories": {name: {key: spec[key] for key in ("branch", "git", "read", "write", "checks", "agents_sha256", "agents_files")
+                                     if key in spec} for name, spec in manifest["repos"].items()},
+            "operations": {name: {key: spec[key] for key in ("class", "repo", "target", "resource", "adapter", "sha256", "scope", "max_calls", "timeout", "rollback")}
+                           for name, spec in manifest["operations"].items()}}
+
+
+def authorise(store, ident, digest, evidence_path=None):
+    from overnight_remote import require_authority
+    with lock(store.root / "proposals.lock"):
+        row = store.one("SELECT * FROM proposals WHERE id=?", ident)
+        if not row or row["run"] or row["sha256"] != digest:
+            raise PolicyError("Review the exact current, unauthorised proposal fingerprint")
+        config = json.loads(row["config"])
+        manifest = json.loads(row["manifest"])
+        if fingerprint([config, manifest, row["capabilities"]]) != digest:
+            raise PolicyError("Stored proposal no longer matches its fingerprint")
+        validate_config(config, store.root)
+        validate_manifest(manifest, config, store.root)
+        if manifest["mode"] == "overnight":
+            if not evidence_path:
+                raise PolicyError("Supply the operator-verified catalogue capability record")
+            verified = load_json(private_file(evidence_path.expanduser()))
+            if verified.get("capabilities_sha256") != row["capabilities"]:
+                raise PolicyError("Capability evidence is for a different catalogue")
+            directory = store.root / "proposal-authorities"
+            directory.mkdir(mode=0o700, exist_ok=True)
+            authority = directory / (ident + ".json")
+            config["authority"] = str(authority)
+            scope = fingerprint([config, manifest])
+            write_atomic(authority, canonical({**verified, "scope_sha256": scope}).encode())
+            require_authority({"config": config, "manifest": manifest, "scope_hash": scope,
+                               "deadline": deadline(manifest["deadline"])})
+        run = store.prepare(config, manifest, proposal=ident)
+        return {"run": run, "scope_sha256": store.run(run)["scope_hash"], "proposal": ident}

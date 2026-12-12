@@ -1,4 +1,4 @@
-# UK AQ Overnight Development System v1.2
+# UK AQ Overnight Development System v1.3
 
 The controller runs on macOS with Python 3.11+ and a compatible Codex CLI. It stores immutable run authority and work state in SQLite, drives Codex over private stdio, and brokers file changes, checks, GitHub operations and TEST operations. The isolated Codex working directory has no project checkout. Codex uses a scoped workspace broker for source discovery, literal search, ranged reads, compare-and-swap edits and named checks. Where direct app-server tool calls are available, it can make multiple calls per admitted turn. The fallback groups up to 12 local actions into one structured batch. The controller reviews admission before each action and returns actual results before any separate retain, revert or remote-operation decision. A run continues independently of Oscar.
 
@@ -187,6 +187,13 @@ The controller reads `$authority_record` as JSON with this shape. Enter a UNIX e
 ```
 
 The code checks the scope, fingerprints, asserted evidence and reported main protection. Operator review is required for effective permissions, protected deployment tags, managed macOS preferences, credential scope and hosted enforcement. A local synthetic probe cannot demonstrate all macOS or provider boundaries. This bootstrap verified only the available local boundary and ChatGPT-backed turn path.
+
+## Read-only TEST evidence
+
+Use [Hosted Evidence](HOSTED_EVIDENCE.md) to install reviewed provider profiles, select capabilities in an exact
+proposal and check the evidence boundary. Evidence is available to a local-mode investigation with empty write and
+Git permissions. It can also accompany a separately authorised overnight candidate workflow. The operation journal
+records provider evidence independently of the serving-revision ledger and candidate acceptance.
 
 ## Candidate deployment and real TEST operations
 

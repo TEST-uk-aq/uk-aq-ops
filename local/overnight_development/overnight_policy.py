@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 LONDON = ZoneInfo("Europe/London")
 WINDOWS = {"five_hour": 300, "weekly": 10080}
 GIT_ACTIONS = {"branch", "commit", "push", "pr", "revert"}
-REMOTE_CLASSES = {"deploy", "validate", "write", "migration", "reconcile", "backfill", "rollback", "inspect"}
+REMOTE_CLASSES = {"deploy", "validate", "write", "migration", "reconcile", "backfill", "rollback", "inspect", "evidence"}
 SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
 SECRET_SIGNATURE = re.compile(
@@ -411,6 +411,42 @@ def validate_config(config, root, *, fill_tool_hashes=False):
     return config
 
 
+def evidence_profile(spec):
+    """Verify only the selected operator-managed installation and private binding."""
+    from overnight_evidence import EvidenceError, load_binding, validate_scope
+
+    scope = spec["scope"]
+    try:
+        validate_scope(scope)
+        private_root = (Path.home() / ".config" / "uk-aq-overnight").resolve(strict=True)
+        if private_root != outside_sync(private_root) or private_root.stat().st_uid != os.getuid() or (
+                private_root.stat().st_mode & 0o077):
+            raise PolicyError("Evidence requires the private overnight configuration directory")
+        for item in (scope["profile"], scope["python"], spec["adapter"]):
+            path = Path(item)
+            if not is_within(path, private_root) or not is_within(path.parent.resolve(strict=True), private_root):
+                raise PolicyError("Install evidence profiles, adapters and runtime inside the private overnight directory")
+        private_file(Path(spec["adapter"]))
+        runtime = Path(scope["python"])
+        if not runtime.is_file() or not os.access(runtime, os.X_OK) or file_hash(runtime) != scope["python_sha256"]:
+            raise PolicyError("Evidence interpreter differs from the exact reviewed runtime")
+        profile, _ = load_binding(scope)
+        credential = Path(profile["credential"])
+        billing_credentials = private_root.parent.parent / ".local/share/uk-aq-gcp-billing/TEST/credentials"
+        approved_existing = (scope["provider"] == "local_mysql" and
+                             credential == billing_credentials / "mysql-reader-password") or (
+                                 scope["provider"] == "google" and scope["kinds"] == ["billing"] and
+                                 credential == billing_credentials / "google-application-credentials.json")
+        if credential.parent != Path(scope["profile"]).parent and not approved_existing:
+            raise PolicyError("Use a colocated evidence credential or the approved private TEST billing credential")
+    except EvidenceError as exc:
+        raise PolicyError(str(exc)) from None
+    except (OSError, ValueError, TypeError) as exc:
+        if isinstance(exc, PolicyError):
+            raise
+        raise PolicyError("Evidence installation or private binding is unavailable") from None
+
+
 def validate_manifest(manifest, config, root):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
                     "max_tasks", "repos", "operations", "tasks", "exclusions"), ("docs_revision", "templates"))
@@ -502,8 +538,8 @@ def validate_manifest(manifest, config, root):
                         text(argument, "structural check argument", 4000)
                 integer(rule["timeout"], 1, 180, "structural check timeout")
     ops = manifest["operations"]
-    if not isinstance(ops, dict) or len(ops) > 20 or (manifest["mode"] == "local" and ops):
-        raise PolicyError("Remote operations require overnight mode")
+    if not isinstance(ops, dict) or len(ops) > 20:
+        raise PolicyError("Authorise at most 20 named operations")
     for op, spec in ops.items():
         slug(op)
         keys(spec, ("class", "repo", "target", "resource", "adapter", "sha256", "timeout", "max_calls",
@@ -522,6 +558,17 @@ def validate_manifest(manifest, config, root):
         if not path.is_file() or not os.access(path, os.X_OK) or file_hash(path) != spec["sha256"]:
             raise PolicyError("Operation adapter does not match its pinned executable hash")
         spec["adapter"] = str(path)
+        if spec["class"] == "evidence":
+            integer(spec["timeout"], 8, 90, "evidence timeout")
+            if usage["mode"] != "required":
+                raise PolicyError("Hosted evidence requires current included-allowance monitoring")
+            evidence_profile(spec)
+            for managed in (root, Path(config["repositories_root"]), Path(config["codex_home"])):
+                if any(is_within(Path(entry), managed) for entry in
+                       (path, spec["scope"]["profile"], spec["scope"]["python"])):
+                    raise PolicyError("Evidence assets must be outside run and Codex paths")
+        elif manifest["mode"] == "local":
+            raise PolicyError("Candidate and operational capabilities require overnight mode")
     if not isinstance(manifest["exclusions"], list):
         raise PolicyError("exclusions must be a list")
     for exclusion in manifest["exclusions"]:
@@ -562,7 +609,7 @@ def validate_task(task, manifest, *, submitted=False):
     for name, state in required.items():
         operation = manifest["operations"].get(name)
         if (not operation or operation["repo"] != task["repo"] or state not in {"confirmed", "accepted"}
-                or operation["class"] in {"inspect", "rollback"}
+                or operation["class"] in {"inspect", "rollback", "evidence"}
                 or state == "accepted" and operation["class"] != "validate"):
             raise PolicyError("Task requires a receipt outside its authorised operation scope")
     if submitted:

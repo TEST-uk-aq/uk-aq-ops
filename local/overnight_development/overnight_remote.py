@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import math
 from tempfile import TemporaryDirectory
 from pathlib import Path
 import re
@@ -9,9 +10,10 @@ import time
 from urllib import parse, request, error
 from uuid import uuid4
 
+from overnight_evidence import EvidenceError, WIRE_LIMIT, validate_query
 from overnight_isolation import capture, minimal_env
 from overnight_policy import (PolicyError, REVISION, canonical, clean, redact, file_hash, keys,
-                              load_json, private_file, relative)
+                              load_json, private_file, relative, contains_secret, evidence_profile, fingerprint, utc)
 
 
 AUTHORITY_MARKER = "<!-- uk-aq-overnight-authority: system_docs/overnight_development/contract.md -->"
@@ -33,7 +35,7 @@ def require_authority(run):
         raise PolicyError("Overnight mode requires operator authority evidence and a scoped TEST credential file") from None
     checks = {"codex_boundary", "test_repository_access", "main_and_merge_protection",
               "system_docs_read_only", "branch_workflow_permissions", "included_only_account"}
-    if run["manifest"]["operations"]:
+    if any(spec["class"] != "evidence" for spec in run["manifest"]["operations"].values()):
         checks.update({"adapter_credentials", "shared_test_coordination", "candidate_execution_boundary"})
     if (attestation.get("scope_sha256") != run["scope_hash"] or
             attestation.get("codex_sha256") != file_hash(Path(config["codex_binary"])) or
@@ -48,6 +50,32 @@ def require_authority(run):
     if not re.fullmatch(r"(github_pat_[A-Za-z0-9_]{25,250}|ghs_[A-Za-z0-9_]{25,250})", token):
         raise PolicyError("Use a restricted GitHub App installation token or fine-grained GitHub credential")
     return token
+
+
+def evidence_authority(run):
+    names = {name for name, op in run["manifest"]["operations"].items() if op["class"] == "evidence"}
+    if not names:
+        return
+    config = run["config"]
+    try:
+        review = load_json(private_file(Path(config["authority"])), 32_000)
+        checks = review["evidence"]
+        records = checks["hosted_evidence"]
+        expiry = review["expires_at_epoch"]
+        if (review["scope_sha256"] != run["scope_hash"] or
+                review["codex_sha256"] != file_hash(Path(config["codex_binary"])) or
+                type(expiry) not in (int, float) or not math.isfinite(expiry) or
+                not run["deadline"] <= expiry <= time.time() + 7 * 86400 or
+                not isinstance(checks["codex_boundary"], str) or not checks["codex_boundary"].strip() or
+                not isinstance(checks["included_only_account"], str) or
+                not checks["included_only_account"].strip() or
+                not isinstance(records, dict) or any(not isinstance(records.get(name), str) or
+                                                      not records[name].strip() for name in names)):
+            raise PolicyError("Missing or expired evidence capability review")
+    except (KeyError, OSError, ValueError, TypeError) as exc:
+        if isinstance(exc, PolicyError):
+            raise
+        raise PolicyError("Invalid evidence capability review") from None
 
 
 class WorkspaceFetchTimeout(TimeoutError):
@@ -548,12 +576,16 @@ def verify_receipt_revision(op_class, candidate, restores, previous, receipt):
         raise PolicyError("Deployment receipt lacks matching previous revision evidence")
 
 
+def bounded_problem(value):
+    return clean(value, 280) if isinstance(value, str) and value else "Provider rejected the evidence read"
+
+
 class Operations:
     def __init__(self, store, run, tick):
         self.store, self.run, self.tick = store, run, tick
 
     def candidate_has_impact(self, revision):
-        if self.store.one("SELECT 1 FROM operations WHERE candidate=? AND class!='inspect' "
+        if self.store.one("SELECT 1 FROM operations WHERE candidate=? AND class NOT IN ('inspect','evidence') "
                           "AND status IN ('pending','unknown','needs_rollback')", revision):
             return True
         if self.store.one("SELECT 1 FROM deployed WHERE revision=?", revision):
@@ -566,14 +598,15 @@ class Operations:
 
     def execute(self, workspace, name, revision):
         spec = self.run["manifest"]["operations"].get(name)
-        if not spec or spec["repo"] != workspace.task["repo"] or not REVISION.fullmatch(revision):
+        if (not spec or spec["repo"] != workspace.task["repo"] or spec["class"] == "evidence"
+                or not REVISION.fullmatch(revision)):
             raise PolicyError("Operation or candidate is outside run authority")
         adapter = Path(spec["adapter"])
         if adapter.is_symlink() or file_hash(adapter) != spec["sha256"]:
             raise PolicyError("Operation adapter differs from the operator-authorised executable")
         op_class = spec["class"]
         resource = spec["resource"]
-        if self.store.one("SELECT 1 FROM operations WHERE target=? AND resource<>? LIMIT 1", spec["target"], resource):
+        if self.store.one("SELECT 1 FROM operations WHERE target=? AND resource<>? AND class!='evidence' LIMIT 1", spec["target"], resource):
             raise PolicyError("This target already has a different recorded resource identity")
         current = self.store.one("SELECT * FROM deployed WHERE resource=?", resource)
         prior = current["revision"] if current and current["last_known"] else None
@@ -581,7 +614,7 @@ class Operations:
             raise PolicyError("Shared resource identity has a different target")
         if op_class == "deploy" and prior == revision:
             raise PolicyError("This exact revision is already deployed; use its validation capability")
-        pending = self.store.one("SELECT id,candidate,previous,status FROM operations WHERE resource=? AND class!='inspect' "
+        pending = self.store.one("SELECT id,candidate,previous,status FROM operations WHERE resource=? AND class NOT IN ('inspect','evidence') "
                                  "AND status IN ('pending','unknown','needs_rollback') ORDER BY started DESC", resource)
         if pending and op_class not in {"inspect", "rollback"}:
             raise PolicyError("An earlier operation has an unresolved outcome for this resource")
@@ -594,7 +627,7 @@ class Operations:
                                          "ORDER BY started DESC", resource, *workspace.identity)
             if (not pending or not pending["previous"] or pending["previous"] == pending["candidate"]
                     or prior != pending["candidate"] or revision != pending["candidate"] or
-                    self.store.one("SELECT 1 FROM operations WHERE resource=? AND class!='inspect' AND status IN ('pending','unknown')", resource)):
+                    self.store.one("SELECT 1 FROM operations WHERE resource=? AND class NOT IN ('inspect','evidence') AND status IN ('pending','unknown')", resource)):
                 raise PolicyError("Rollback requires a journalled incident or authorised experiment restoration, "
                                   "the known serving candidate and no unknown outcome")
         ident = uuid4().hex
@@ -675,6 +708,108 @@ class Operations:
                 if op_class in {"deploy", "rollback"}:
                     self.set_deployed(spec, prior, ident, 0)
             raise PolicyError(f"Remote operation {ident} outcome is uncertain; establish domain state before retrying") from None
+
+    def evidence(self, workspace, name, raw_query):
+        spec = self.run["manifest"]["operations"].get(name)
+        if not spec or spec["repo"] != workspace.task["repo"] or spec["class"] != "evidence":
+            raise PolicyError("Evidence operation is outside this objective's repository authority")
+        if not isinstance(raw_query, str) or len(raw_query) > 8500 or contains_secret(raw_query):
+            raise PolicyError("Evidence query must be bounded JSON without sensitive data")
+        try:
+            query = json.loads(raw_query)
+            validate_query(query, spec["scope"])
+        except EvidenceError as exc:
+            raise PolicyError(str(exc)) from None
+        except (ValueError, RecursionError, TypeError):
+            raise PolicyError("Evidence query must be a supported typed JSON object") from None
+
+        evidence_profile(spec)
+        adapter = Path(spec["adapter"])
+        if adapter.is_symlink() or file_hash(adapter) != spec["sha256"]:
+            raise PolicyError("Evidence adapter differs from the operator-authorised executable")
+        cursor = query.pop("cursor", None)
+        query_hash = fingerprint(query)
+        if cursor:
+            old = self.store.one("SELECT evidence FROM operations WHERE id=? AND run=? AND task=? "
+                                 "AND name=? AND class='evidence' AND status='confirmed'",
+                                 cursor, workspace.identity[0], workspace.identity[1], name)
+            prior = json.loads(old["evidence"]) if old else {}
+            if prior.get("query_sha256") != query_hash or not prior.get("continuation"):
+                raise PolicyError("Use the previous receipt's cursor with the same authorised evidence query")
+            query["cursor"] = prior["continuation"]
+
+        ident, deadline = uuid4().hex, self.run["deadline"]
+        self.tick()
+        budget = min(spec["timeout"], math.floor(deadline - time.time()))
+        if budget < 8:
+            raise PolicyError("Insufficient time before the run deadline for an evidence read")
+        with self.store.tx():
+            self.store.assert_open(self.run["id"])
+            count = self.store.one("SELECT count(*) AS total FROM operations WHERE run=? AND name=?",
+                                   self.run["id"], name)["total"]
+            if count >= spec["max_calls"]:
+                raise PolicyError("Evidence call budget is exhausted")
+            self.store.update("INSERT INTO operations "
+                              "(id,run,task,experiment,name,class,target,resource,candidate,started,status,rollback) "
+                              "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                              ident, *workspace.identity, name, "evidence", spec["target"], spec["resource"],
+                              "", time.time(), "pending", spec["rollback"])
+        kind = query["kind"]
+        provider = spec["scope"]["provider"]
+        category = ("actual_billing" if kind in {"billing", "local_billing"} else "measured_performance"
+                    if kind in {"run_metrics", "pubsub_metrics", "worker_metrics", "r2_operations", "r2_storage"}
+                    else "planner_estimate" if kind == "database_plan" else "provider_observation")
+        provenance = {"category": category, "provider": provider, "kind": kind, "environment": "test",
+                      "resource": spec["resource"], "query_sha256": query_hash,
+                      **{key: query[key] for key in ("start", "end", "revision", "metric", "source") if key in query}}
+        try:
+            body = {"operation_id": ident, "target": spec["target"], "scope": spec["scope"],
+                    "query": query, "budget_seconds": budget - 1}
+            home = self.store.root / self.run["id"]
+            code, output = capture([spec["scope"]["python"], "-I", str(adapter)], home, minimal_env(home), budget,
+                                   payload=canonical(body).encode(), tick=self.tick, limit=WIRE_LIMIT, structured=True)
+            if code or len(output) > WIRE_LIMIT:
+                raise PolicyError("Evidence adapter failed or exceeded its response budget")
+            receipt = json.loads(output)
+            keys(receipt, ("operation_id", "target", "status"), ("data", "limitations", "problem"))
+            if receipt["operation_id"] != ident or receipt["target"] != spec["target"]:
+                raise PolicyError("Evidence receipt does not match the admitted operation")
+            if receipt["status"] == "rejected":
+                raise PolicyError(bounded_problem(receipt.get("problem")))
+            if (receipt["status"] != "confirmed" or not isinstance(receipt.get("data"), dict) or
+                    not isinstance(receipt["data"].get("rows"), list) or
+                    not isinstance(receipt.get("limitations"), list) or
+                    any(not isinstance(item, str) for item in receipt["limitations"])):
+                raise PolicyError("Invalid evidence response structure")
+            rows = receipt["data"]
+            continuation = rows.pop("next_cursor", None)
+            if continuation and (not isinstance(continuation, str)
+                                 or not re.fullmatch(r"[A-Za-z0-9_./+=:-]{1,4096}", continuation)):
+                continuation = None
+                receipt["limitations"].append("Provider page cursor was unavailable. Narrow the query.")
+            if len(rows["rows"]) > spec["scope"].get("max_rows", 100) or contains_secret(canonical(rows)):
+                raise PolicyError("Evidence page exceeded its row boundary or contained probable credentials")
+            provenance.update({"retrieved_at": utc(), "rows_returned": len(rows["rows"]),
+                               "more": bool(rows.get("more")), "limitations": [clean(v, 280) for v in receipt["limitations"]]})
+            if isinstance(rows.get("observed_revision"), str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", rows["observed_revision"]):
+                provenance["revision"] = rows["observed_revision"]
+            if kind == "local_billing" and isinstance(rows.get("coverage"), dict):
+                provenance["billing_coverage"] = {key: rows["coverage"].get(key) for key in
+                    ("source_current", "history_comparison_ready", "watermark_at",
+                     "last_success_at", "observed_usage_dates", "requested_usage_dates")}
+            if continuation:
+                rows["next_cursor"] = ident
+            self.store.update("UPDATE operations SET status='confirmed',finished=?,evidence=? WHERE id=?",
+                              time.time(), canonical({**provenance, "continuation": continuation}), ident)
+            return {"id": ident, "status": "confirmed", "provenance": provenance, "untrusted_data": rows}
+        except (TimeoutError, PolicyError, ValueError, OSError, RuntimeError, TypeError) as exc:
+            reason = bounded_problem(str(exc)) if isinstance(exc, PolicyError) else "Evidence read failed or timed out"
+            self.store.update("UPDATE operations SET status='rejected',finished=?,evidence=? WHERE id=?",
+                              time.time(), canonical({**provenance, "problem": reason}), ident)
+            raise PolicyError(f"Evidence {ident}: {reason}") from None
+        finally:
+            self.store.update("UPDATE operations SET status='rejected',finished=?,evidence=? WHERE id=? AND status='pending'",
+                              time.time(), canonical({**provenance, "problem": "Evidence read interrupted"}), ident)
 
     def set_deployed(self, spec, revision, ident, confirmed):
         self.store.update("INSERT INTO deployed (resource,target,revision,recorded,operation,last_known) VALUES (?,?,?,?,?,?) "

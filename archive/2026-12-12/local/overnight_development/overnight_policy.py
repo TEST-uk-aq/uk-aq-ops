@@ -1,0 +1,637 @@
+"""Immutable operator scope, deadline and allowance policy."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import time
+from zoneinfo import ZoneInfo
+
+LONDON = ZoneInfo("Europe/London")
+WINDOWS = {"five_hour": 300, "weekly": 10080}
+GIT_ACTIONS = {"branch", "commit", "push", "pr", "revert"}
+REMOTE_CLASSES = {"deploy", "validate", "write", "migration", "reconcile", "backfill", "rollback", "inspect"}
+SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
+REVISION = re.compile(r"[0-9a-f]{40}\Z")
+SECRET_SIGNATURE = re.compile(
+    r"(?i)\b(?:github_pat_|gh[pousr]_|sk-(?:proj-)?)[\w-]{16,}|"
+    r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}|"
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)"
+)
+SECRET_LITERAL = re.compile(
+    r"""(?ix)\b[\w-]*(?:token|secret|password|api[_-]?key|credentials?)['"]?\s*[:=]\s*
+         (?: (?P<quote>['"])(?P<quoted>[^'"\r\n]+)(?P=quote)(?!['"])
+             | (?P<bare>[^\s'",;]+))"""
+)
+PLACEHOLDER = re.compile(
+    r"(?i)^(?:<[^>]+>|\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|"
+    r"(?:your|example|sample|dummy|placeholder|replace[-_]?me|change[-_]?me|redacted|test|fake)(?:[-_].*)?|"
+    r"null|none|undefined|true|false|str|string|x{3,}|\*{3,})$"
+)
+CREDENTIAL_URL = re.compile(r"(?i)https?://[^\s/:@]+:(?P<password>[^\s/@]+)@")
+BEARER_VALUE = re.compile(r"(?i)\bbearer\s+(?P<value>[a-z0-9_./+=-]{16,})(?![\w-])")
+CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+# Recognise only simple --set-secrets arguments to gcloud run deploy.
+SHELL_WORD = r"""(?:[^ \t\r\n"'\x60\\;&|<>()#]|"[^"\r\n\x60\\]*"|'[^'\r\n]*')+"""
+SHELL_SPACE = r"(?:[ \t]|\\\r?\n)+"
+CLOUD_RUN_DEPLOY = re.compile(
+    rf"(?m)(?<!\\\n)(?<!\\\r\n)^[ \t]*gcloud[ \t]+run[ \t]+deploy"
+    rf"(?P<args>(?:{SHELL_SPACE}{SHELL_WORD})+)[ \t]*\r?$"
+)
+ENV_NAME = r"[A-Z_][A-Z0-9_]*"
+VERSION_SELECTOR = re.compile(r":(?:latest|[0-9]+)\Z", re.IGNORECASE)
+ENV_REFERENCE = rf"\$(?:\{{{ENV_NAME}\}}|{ENV_NAME})"
+NAMED_BINDING = re.compile(
+    rf"{ENV_NAME}=(?:[A-Za-z0-9_][A-Za-z0-9_-]{{0,254}}|{ENV_REFERENCE}):(?:latest|[1-9][0-9]*)"
+)
+STEP_OUTPUT = re.compile(r"\$\{\{ steps\.([\w-]+)\.outputs\.([\w-]+) \}\}")
+DYNAMIC_BINDINGS = re.compile(rf"{ENV_REFERENCE}|\$\{{\{{ (?:env|vars|secrets)\.[\w-]+ \}}\}}")
+OUTPUT_EXPORT = re.compile(
+    rf'(?m)^[ \t]*echo "([\w-]+)=\$\{{({ENV_NAME})\}}"[ \t]+>>[ \t]+"\$(?:\{{GITHUB_OUTPUT\}}|GITHUB_OUTPUT)"[ \t]*\r?$'
+)
+LIST_ASSIGNMENT = re.compile(rf'(?m)^[ \t]*({ENV_NAME})="([^"\r\n]*)"[ \t]*\r?$')
+
+
+
+class PolicyError(ValueError):
+    """A rejected configuration or scoped request."""
+
+
+def shell_context(text, indent=0):
+    # Keep source offsets, but ignore command lookalikes in common shell literals.
+    literals = re.compile(
+        rf"""(?mx)
+        (?<!<)<<(?!<)(?P<tabs>-)?[ \t]*(?P<quote>['"]?)(?P<end>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)
+            (?=[ \t\r\n]|$)[^<\\\n]*\n[\s\S]*?(?:^[ ]{{{indent}}}(?(tabs)\t*)(?P=end)\r?$|\Z)
+        | (?<!<)<<(?!<)[\s\S]*\Z
+        | (?<!\S)\#[^\n]* | \\[^\r\n]
+        | '[^']*(?:'|\Z) | "(?:[^"\\]|\\[\s\S])*(?:"|\Z)
+        | \x60(?:[^\x60\\]|\\[\s\S])*(?:\x60|\Z)
+        """
+    )
+    return literals.sub(lambda match: re.sub(r"[^\r\n]", "#", match[0]) if "\n" in match[0] else match[0], text)
+
+
+def deploy_secret_arguments(text):
+    for command in CLOUD_RUN_DEPLOY.finditer(text):
+        words = list(re.finditer(SHELL_WORD, command["args"]))
+        flags = [index for index, word in enumerate(words)
+                 if word[0] == "--set-secrets" or word[0].startswith("--set-secrets=")]
+        if len(flags) != 1:
+            continue
+        index = flags[0]
+        if any(word[0] in ("--", '"--"', "'--'") for word in words[:index]):
+            continue
+        name, equals, _ = words[index][0].partition("=")
+        if not equals and index + 1 == len(words):
+            continue
+        token = words[index] if equals else words[index + 1]
+        start = command.start("args") + token.start() + (len(name) + 1 if equals else 0)
+        end = command.start("args") + token.end()
+        if end - start >= 2 and text[start] in ('"', "'") and text[end - 1] == text[start]:
+            start, end = start + 1, end - 1
+        yield start, end
+
+
+def indented_blocks(text, heading, indent):
+    # The supported Actions form uses ordinary two-space indentation and literal run blocks.
+    return re.finditer(rf"(?m)^{heading}[ \t]*\r?\n(?P<body>(?:^(?: {{{indent}}}[^\n]*|[ \t]*\r?$)(?:\n|\Z))*)",
+                       text)
+
+
+def cloud_run_binding_lists(text):
+    if "--set-secrets" not in text:
+        return
+    jobs = list(indented_blocks(text, "jobs:", 2))
+    if not jobs:
+        context = shell_context(text)
+        for start, end in deploy_secret_arguments(context):
+            if not (DYNAMIC_BINDINGS.fullmatch(context, start, end) or STEP_OUTPUT.fullmatch(context, start, end)):
+                yield start, end
+        return
+
+    for jobs_block in jobs:
+        for job in indented_blocks(jobs_block["body"], r"  [\w-]+:", 4):
+            for steps in indented_blocks(job["body"], "    steps:", 6):
+                # Only a later deploy step in this job can establish the binding context for an output.
+                outputs = {}
+                for step in indented_blocks(steps["body"], r"      - [^\n]*", 8):
+                    # Include the step's first key, which can be written after the list dash.
+                    step_text = step[0].replace("      - ", "        ", 1)
+                    step_id = re.search(r"(?m)^        id: ([\w-]+)[ \t]*\r?$", step_text)
+                    for run in indented_blocks(step_text, r"        run: \|", 10):
+                        body = shell_context(run["body"], indent=10)
+                        offset = sum(block.start("body") for block in (jobs_block, job, steps, run)) + step.start()
+                        for start, end in deploy_secret_arguments(body):
+                            reference = STEP_OUTPUT.fullmatch(body, start, end)
+                            if reference:
+                                yield from outputs.get(reference.groups(), ())
+                            elif not DYNAMIC_BINDINGS.fullmatch(body, start, end):
+                                yield offset + start, offset + end
+                        if step_id:
+                            for export in OUTPUT_EXPORT.finditer(body):
+                                output, variable = export.groups()
+                                locations = []
+                                for assignment in LIST_ASSIGNMENT.finditer(body, 0, export.start()):
+                                    if assignment[1] != variable:
+                                        continue
+                                    start, end = assignment.span(2)
+                                    append = "${" + variable + "},"
+                                    if body.startswith(append, start, end):
+                                        start += len(append)
+                                    if not DYNAMIC_BINDINGS.fullmatch(body, start, end):
+                                        locations.append((offset + start, offset + end))
+                                outputs[(step_id[1], output)] = locations
+
+
+def redact(value):
+    # Independent detectors see the entire text, including every binding value.
+    value = SECRET_SIGNATURE.sub("[redacted]", value)
+    value = CREDENTIAL_URL.sub(lambda match: match[0] if PLACEHOLDER.fullmatch(match["password"])
+                                else "[redacted]", value)
+    value = BEARER_VALUE.sub(lambda match: match[0] if PLACEHOLDER.fullmatch(match["value"])
+                             else "[redacted]", value)
+
+    def literal(match):
+        field = "quoted" if match["quoted"] else "bare"
+        captured = match[field]
+        prefix = match[0][:match.start(field) - match.start()]
+        if VERSION_SELECTOR.search(captured) and (match["quoted"] or "=" in prefix):
+            return "[redacted]"
+        if PLACEHOLDER.fullmatch(captured):
+            return match[0]
+        if match["bare"]:
+            # Plain identifiers and expressions are common in source. Only recognise
+            # unquoted assignments in explicit, shell-style uppercase key syntax.
+            key, delimiter, bare_value = match[0].partition("=")
+            if (not delimiter or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", key)
+                    or bare_value != captured or re.search(r"[(){}$\[\]\\]", captured)
+                    or re.fullmatch(r"[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+", captured)):
+                return match[0]
+        return "[redacted]"
+
+    parts = []
+    position = 0
+    for start, end in sorted(set(cloud_run_binding_lists(value))):
+        parts.append(SECRET_LITERAL.sub(literal, value[position:start]))
+        expands_variables = value[start - 1] != "'"
+        parts.append(",".join(
+            item if NAMED_BINDING.fullmatch(item) and (expands_variables or "$" not in item) else "[redacted]"
+            for item in value[start:end].split(",")
+        ))
+        position = end
+    parts.append(SECRET_LITERAL.sub(literal, value[position:]))
+    return "".join(parts)
+
+
+def contains_secret(value):
+    return redact(value) != value
+
+
+def clean(value, limit=2000):
+    return CONTROL.sub("", redact(str(value)))[:limit]
+
+
+def bounded_finding(value, limit):
+    """Retain redacted prose within an explicit character limit."""
+    value = CONTROL.sub("", redact(value))
+    if len(value) <= limit:
+        return value
+    marker = " … [truncated]"
+    return value[:limit - len(marker)].rstrip() + marker
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def fingerprint(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def content_digest(data):
+    return hashlib.sha256(data).hexdigest() if data is not None else "missing"
+
+
+def candidate_digest(snapshots):
+    combined = hashlib.sha256()
+    for row in sorted(snapshots, key=lambda item: item["path"]):
+        if row["expected"] != content_digest(row["original"]):
+            combined.update(f'{row["path"]}\0{row["expected"]}\n'.encode())
+    return combined.hexdigest()
+
+
+def file_hash(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def utc(epoch=None):
+    return datetime.fromtimestamp(time.time() if epoch is None else epoch, timezone.utc).isoformat(timespec="seconds")
+
+
+def deadline(value):
+    requested = datetime.fromisoformat(value)
+    wall = requested.replace(tzinfo=None)
+    valid = {option.timestamp(): option for fold in (0, 1)
+             if (option := wall.replace(tzinfo=LONDON, fold=fold))
+             and datetime.fromtimestamp(option.timestamp(), LONDON).replace(tzinfo=None) == wall}
+    matches = [stamp for stamp, option in valid.items()
+               if requested.tzinfo is None or option.utcoffset() == requested.utcoffset()]
+    if len(matches) != 1:
+        raise PolicyError("Use an unambiguous Europe/London deadline, with an explicit offset during the autumn overlap")
+    return matches[0]
+
+
+def keys(value, required, optional=()):
+    if not isinstance(value, dict) or not set(required) <= value.keys() or value.keys() - set(required) - set(optional):
+        raise PolicyError("Expected fields " + ", ".join(required) + " (optional " + ", ".join(optional) + ")")
+
+
+def text(value, field, limit=4000):
+    if not isinstance(value, str) or not value.strip() or len(value) > limit or "\x00" in value:
+        raise PolicyError(f"Invalid {field}")
+    return value
+
+
+def slug(value):
+    if not isinstance(value, str) or not SLUG.fullmatch(value) or value.endswith((".", ".lock")) or ".." in value:
+        raise PolicyError("Invalid identifier")
+    return value
+
+
+def integer(value, low, high, field):
+    if type(value) is not int or not low <= value <= high:
+        raise PolicyError(f"{field} must be an integer from {low} to {high}")
+    return value
+
+
+def relative(value):
+    raw = text(value, "path", 500)
+    path = PurePosixPath(raw)
+    if path.is_absolute() or not path.parts or str(path) != raw or any(part in {".", ".."} for part in path.parts):
+        raise PolicyError("Use a canonical repository-relative path")
+    return path
+
+
+def private_file(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise PolicyError(f"Expected a private, user-owned regular file named {path.name}")
+    return path
+
+
+def outside_sync(path):
+    resolved = path.expanduser().resolve()
+    parts = {part.casefold() for part in resolved.parts}
+    if "users" == resolved.name.casefold() or resolved in {Path("/"), Path.home().resolve()}:
+        raise PolicyError("Choose a dedicated local directory")
+    if any(part.startswith("dropbox") for part in parts) or parts & {"cloudstorage", "mobile documents"}:
+        raise PolicyError("Choose a dedicated directory outside synced storage")
+    return resolved
+
+
+def private_dir(path):
+    path = outside_sync(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PolicyError(f"Directory {path.name} must be owned by this user and mode 0700")
+    return path
+
+
+def is_within(path, directory):
+    return path == directory or directory in path.parents
+
+
+def load_json(path, max_bytes=1_000_000):
+    with Path(path).open("rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise PolicyError("JSON file exceeds its size limit")
+    return json.loads(data)
+
+
+def bounded_json(value, max_bytes=32_768):
+    encoded = canonical(value)
+    if len(encoded) > max_bytes:
+        raise PolicyError("JSON payload exceeds its size limit")
+    return value
+
+
+SYSTEM_TOOL_ROOTS = tuple(Path(path) for path in (
+    "/bin", "/usr/bin", "/usr/lib", "/opt/local", "/opt/homebrew", "/usr/local",
+    "/Library/Developer/CommandLineTools",
+))
+
+
+def validate_tool_profiles(config, root, *, fill=False):
+    profiles = config.get("tool_profiles", {})
+    if not isinstance(profiles, dict) or len(profiles) > 20:
+        raise PolicyError("Provide up to 20 named tooling profiles")
+    managed = [root, Path(config["codex_home"]), Path(config["repositories_root"]),
+               *(Path(config[field]) for field in ("git_credentials", "authority", "docs_checkout") if config.get(field))]
+    tool_root = outside_sync(Path(config["tools_root"])) if config.get("tools_root") else None
+    if tool_root and any(is_within(tool_root, tree) or is_within(tree, tool_root) for tree in managed):
+        raise PolicyError("The optional operator tools directory must be separate from managed state")
+    allowed_roots = SYSTEM_TOOL_ROOTS + ((tool_root,) if tool_root else ())
+    for name, profile in profiles.items():
+        slug(name)
+        keys(profile, ("executables", "assets"))
+        commands, assets = profile["executables"], profile["assets"]
+        if not isinstance(commands, dict) or not 1 <= len(commands) <= 12 or not isinstance(assets, list) or len(assets) > 500:
+            raise PolicyError("Invalid tool profile executable or asset list")
+        for alias in commands:
+            slug(alias)
+        size = 0
+        for descriptor in [*commands.values(), *assets]:
+            keys(descriptor, ("path",), ("sha256", "resolved"))
+            requested = Path(text(descriptor["path"], "trusted tool path")).expanduser()
+            if not requested.is_absolute() or ".." in requested.parts:
+                raise PolicyError("Use an absolute installed tool or asset path")
+            path = outside_sync(requested).resolve(strict=True)
+            if (not path.is_file() or not all(any(item != tree and is_within(item, tree) for tree in allowed_roots)
+                                             for item in (requested, path))
+                    or any(is_within(item, tree) for tree in managed for item in (requested, path))):
+                raise PolicyError("Allowlist individual installed tool or asset files outside managed state")
+            size += path.stat().st_size
+            if size > 512_000_000:
+                raise PolicyError("Tool profile assets exceed the byte budget")
+            digest = file_hash(path)
+            if ((not fill or "sha256" in descriptor) and descriptor.get("sha256") != digest
+                    or descriptor.get("resolved", str(path)) != str(path)):
+                raise PolicyError(f"Pinned tool or asset changed: {path.name}")
+            descriptor.update(path=str(requested), resolved=str(path), sha256=digest)
+        for desc in commands.values():
+            if not os.access(desc["path"], os.X_OK):
+                raise PolicyError("Tool profile executable must be executable")
+    return profiles
+
+
+def validate_config(config, root, *, fill_tool_hashes=False):
+    keys(config, ("version", "codex_binary", "codex_home", "repositories_root", "test_owner", "docs_repo"),
+         ("git_credentials", "git_author", "authority", "docs_checkout", "tool_profiles", "tools_root"))
+    if type(config["version"]) is not int or config["version"] != 1:
+        raise PolicyError("Unsupported controller configuration version")
+    for field in ("codex_home", "repositories_root"):
+        config[field] = str(outside_sync(Path(text(config[field], field))))
+    runtime = Path(config["codex_home"])
+    repos = Path(config["repositories_root"])
+    if (runtime == repos or is_within(runtime, repos) or is_within(repos, runtime)
+            or is_within(root, repos) or is_within(repos, root) or is_within(root, runtime)
+            or runtime == root or runtime == (Path.home() / ".codex").resolve()):
+        raise PolicyError("Use separate dedicated runtime, Codex and repository directories")
+    binary = Path(text(config["codex_binary"], "codex_binary")).expanduser().resolve(strict=True)
+    if not binary.is_file() or not os.access(binary, os.X_OK) or is_within(binary, runtime) or is_within(binary, repos):
+        raise PolicyError("Use a trusted installed Codex binary outside the managed trees")
+    config["codex_binary"] = str(binary)
+    slug(config["test_owner"])
+    if not config["test_owner"].casefold().startswith("test-"):
+        raise PolicyError("Configure the separately named TEST GitHub owner")
+    slug(config["docs_repo"])
+    for field in ("git_credentials", "authority"):
+        if config.get(field):
+            path = outside_sync(Path(text(config[field], field)))
+            if is_within(path, repos) or is_within(path, runtime):
+                raise PolicyError(f"{field} must be outside the candidate and Codex directories")
+            config[field] = str(path)
+    if config.get("docs_checkout"):
+        config["docs_checkout"] = str(Path(config["docs_checkout"]).expanduser().resolve(strict=True))
+    validate_tool_profiles(config, root, fill=fill_tool_hashes)
+    if config.get("git_author"):
+        keys(config["git_author"], ("name", "email"))
+        for field, value in config["git_author"].items():
+            text(value, field, 180)
+            if any(char in value for char in "\r\n<>"):
+                raise PolicyError("Invalid Git author")
+    return config
+
+
+def validate_manifest(manifest, config, root):
+    keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
+                    "max_tasks", "repos", "operations", "tasks", "exclusions"), ("docs_revision", "templates"))
+    if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
+        raise PolicyError("Unsupported run manifest version or mode")
+    if manifest["mode"] == "overnight" and (not config.get("docs_checkout") or not REVISION.fullmatch(manifest.get("docs_revision", ""))):
+        raise PolicyError("Pin an authoritative TEST System Docs revision and configure its checkout")
+    if deadline(manifest["deadline"]) <= time.time():
+        raise PolicyError("Deadline has already passed")
+    integer(manifest["turns_per_task"], 1, 100, "turns_per_task")
+    integer(manifest["experiments_per_task"], 1, 20, "experiments_per_task")
+    integer(manifest["max_tasks"], 1, 100, "max_tasks")
+    usage = manifest["usage"]
+    if isinstance(usage, dict) and usage.get("mode") == "disabled":
+        keys(usage, ("mode", "operator_reason"))
+        text(usage["operator_reason"], "usage disable reason", 500)
+    else:
+        keys(usage, ("mode", "bucket", "poll_seconds", "max_age_seconds", *WINDOWS))
+        if usage["mode"] != "required":
+            raise PolicyError("Explicitly select required or disabled usage monitoring")
+        slug(usage["bucket"])
+        integer(usage["poll_seconds"], 5, 300, "usage poll_seconds")
+        integer(usage["max_age_seconds"], usage["poll_seconds"] + 5, 900, "usage max_age_seconds")
+        for window in WINDOWS:
+            rule = usage[window]
+            keys(rule, ("reserve", "buffer"))
+            if any(type(v) not in {float, int} or not math.isfinite(v) or not 0 <= v <= 100 for v in rule.values()) or sum(rule.values()) > 100:
+                raise PolicyError("Each reserve and buffer must be a percentage and sum to at most 100")
+    repos = manifest["repos"]
+    if not isinstance(repos, dict) or not 1 <= len(repos) <= 15:
+        raise PolicyError("Authorise between one and 15 repositories or local workspaces")
+    seen = set()
+    for name, spec in repos.items():
+        slug(name)
+        if name.casefold() in seen:
+            raise PolicyError("Repository names must be unique on case-insensitive filesystems")
+        seen.add(name.casefold())
+        keys(spec, ("read", "write", "git"), ("branch", "checks", "agents_sha256", "agents_files"))
+        for field in ("read", "write", "git"):
+            if not isinstance(spec[field], list):
+                raise PolicyError(f"{field} must be a list")
+        for item in spec["read"] + spec["write"]:
+            relative(item)
+        if any(action not in GIT_ACTIONS for action in spec["git"]):
+            raise PolicyError("Unsupported Git permission")
+        if manifest["mode"] == "local" and (spec["git"] or "branch" in spec):
+            raise PolicyError("Local mode uses a new run-owned workspace with no Git operations")
+        if manifest["mode"] == "overnight":
+            branch = spec.get("branch", "")
+            if name.casefold() == config["docs_repo"].casefold():
+                raise PolicyError("System Docs cannot be used as a writable overnight project")
+            if not branch.startswith("overnight/"):
+                raise PolicyError("Overnight branches require the overnight/ namespace")
+            slug(branch.removeprefix("overnight/"))
+            if not {"branch", "commit"} <= set(spec["git"]):
+                raise PolicyError("Overnight repositories require explicit local branch and commit authority")
+            if not re.fullmatch(r"[0-9a-f]{64}", spec.get("agents_sha256", "")):
+                raise PolicyError("Pin the reviewed AGENTS.md with agents_sha256")
+            agents_files = spec.get("agents_files", {})
+            if not isinstance(agents_files, dict) or len(agents_files) > 60:
+                raise PolicyError("Invalid pinned directory agent instruction files")
+            for name, digest in agents_files.items():
+                path = relative(name)
+                if (str(path) == "AGENTS.md" or path.name not in {"AGENTS.md", "AGENTS.override.md"}
+                        or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                    raise PolicyError("Pin exact relative AGENTS.md or AGENTS.override.md paths and SHA-256 digests")
+            if "pr" in spec["git"] and "push" not in spec["git"]:
+                raise PolicyError("Pull request permission requires explicit push authority")
+        if "checks" in spec:
+            if not isinstance(spec["checks"], dict) or len(spec["checks"]) > 20:
+                raise PolicyError("Invalid structural checks")
+            for check, rule in spec["checks"].items():
+                slug(check)
+                if "profile" in rule:
+                    keys(rule, ("profile", "steps", "timeout"))
+                    profile = config.get("tool_profiles", {}).get(rule["profile"])
+                    steps = rule["steps"]
+                    if not profile or not isinstance(steps, list) or not 1 <= len(steps) <= 12:
+                        raise PolicyError("Select an approved tool profile and up to 12 steps")
+                    allowed = profile["executables"]
+                else:
+                    keys(rule, ("argv", "timeout"))
+                    steps = [rule["argv"]]
+                    allowed = {"/usr/bin/python3", "/bin/sh", "/bin/bash", "/usr/bin/true", "/usr/bin/false"}
+                for argv in steps:
+                    if not isinstance(argv, list) or not argv or argv[0] not in allowed:
+                        raise PolicyError("Structural check executable is outside the approved profile")
+                    for argument in argv:
+                        text(argument, "structural check argument", 4000)
+                integer(rule["timeout"], 1, 180, "structural check timeout")
+    ops = manifest["operations"]
+    if not isinstance(ops, dict) or len(ops) > 20 or (manifest["mode"] == "local" and ops):
+        raise PolicyError("Remote operations require overnight mode")
+    for op, spec in ops.items():
+        slug(op)
+        keys(spec, ("class", "repo", "target", "resource", "adapter", "sha256", "timeout", "max_calls",
+                    "scope", "rollback"))
+        if spec["class"] not in REMOTE_CLASSES or spec["repo"] not in repos:
+            raise PolicyError("Unsupported remote operation class or repository")
+        slug(spec["resource"])
+        text(spec["target"], "target", 200)
+        text(spec["rollback"], "rollback requirements")
+        bounded_json(spec["scope"], 8000)
+        integer(spec["timeout"], 1, 3600, "operation timeout")
+        integer(spec["max_calls"], 1, 20, "operation call limit")
+        path = outside_sync(Path(text(spec["adapter"], "adapter"))).resolve(strict=True)
+        if any(is_within(path, Path(config[field])) for field in ("repositories_root", "codex_home")):
+            raise PolicyError("Operation adapters must be installed outside managed trees")
+        if not path.is_file() or not os.access(path, os.X_OK) or file_hash(path) != spec["sha256"]:
+            raise PolicyError("Operation adapter does not match its pinned executable hash")
+        spec["adapter"] = str(path)
+    if not isinstance(manifest["exclusions"], list):
+        raise PolicyError("exclusions must be a list")
+    for exclusion in manifest["exclusions"]:
+        text(exclusion, "exclusion", 500)
+    if not isinstance(manifest["tasks"], list) or len(manifest["tasks"]) > manifest["max_tasks"]:
+        raise PolicyError("Invalid initial task list")
+    templates = manifest.get("templates", [])
+    if not isinstance(templates, list) or len(templates) > 100:
+        raise PolicyError("Invalid authorised objective templates")
+    objectives = manifest["tasks"] + templates
+    for task in objectives:
+        validate_task(task, manifest)
+    if len({task["id"].casefold() for task in objectives}) != len(objectives):
+        raise PolicyError("Duplicate task or template id")
+    return manifest
+
+
+def validate_task(task, manifest, *, submitted=False):
+    keys(task, ("id", "repo", "objective", "completion", "priority"),
+         ("template", "baseline", "required_operations", "completion_criteria"))
+    slug(task["id"])
+    if task["repo"] not in manifest["repos"]:
+        raise PolicyError("Task is outside authorised repositories")
+    integer(task["priority"], -100, 100, "priority")
+    for field in ("objective", "completion"):
+        text(task[field], field)
+    if task.get("baseline"):
+        text(task["baseline"], "baseline")
+    criteria = task.get("completion_criteria", {})
+    if not isinstance(criteria, dict) or len(criteria) > 12:
+        raise PolicyError("completion_criteria must map up to 12 named criteria to descriptions")
+    for name, description in criteria.items():
+        slug(name)
+        text(description, "completion criterion", 600)
+    required = task.get("required_operations", {})
+    if not isinstance(required, dict):
+        raise PolicyError("required_operations must map authorised names to receipt states")
+    for name, state in required.items():
+        operation = manifest["operations"].get(name)
+        if (not operation or operation["repo"] != task["repo"] or state not in {"confirmed", "accepted"}
+                or operation["class"] in {"inspect", "rollback"}
+                or state == "accepted" and operation["class"] != "validate"):
+            raise PolicyError("Task requires a receipt outside its authorised operation scope")
+    if submitted:
+        template = next((item for item in manifest["tasks"] + manifest.get("templates", [])
+                         if item["id"] == task.get("template")), None)
+        if (not template or template["repo"] != task["repo"] or task["objective"] != template["objective"]
+                or task["completion"] != template["completion"] or task.get("baseline") != template.get("baseline")
+                or required != template.get("required_operations", {})
+                or criteria != template.get("completion_criteria", {})):
+            raise PolicyError("Submission must match an operator-authorised objective template")
+    return task
+
+
+def paid_capacity(payload):
+    if not isinstance(payload, dict):
+        return False
+    buckets = payload.get("rateLimitsByLimitId")
+    snapshots = [payload.get("rateLimits"), *(buckets.values() if isinstance(buckets, dict) else ())]
+    return any(isinstance(credits, dict) and (credits.get("hasCredits") is True or credits.get("unlimited") is True)
+               for item in snapshots if isinstance(item, dict) for credits in [item.get("credits")])
+
+
+def rate_observation(payload, bucket, observed):
+    if not isinstance(payload, dict):
+        return None
+    buckets = payload.get("rateLimitsByLimitId") or {}
+    if not isinstance(buckets, dict):
+        return None
+    snapshot = buckets.get(bucket) if buckets else payload.get("rateLimits")
+    if not isinstance(snapshot, dict) or snapshot.get("limitId") not in {bucket, None}:
+        return None
+    if not buckets and snapshot.get("limitId") != bucket:
+        return None
+    result = {"paid_capacity": paid_capacity(payload), "bucket": bucket, "observed_at": utc(observed), "observed_epoch": observed,
+              "ordinary_usage_allowed": payload.get("ordinaryUsageAllowed"),
+              "limit_reached": bool(snapshot.get("rateLimitReachedType") or snapshot.get("spendControlReached"))}
+    names = {duration: name for name, duration in WINDOWS.items()}
+    for slot in ("primary", "secondary"):
+        item = snapshot.get(slot)
+        if not isinstance(item, dict):
+            continue
+        name = names.get(item.get("windowDurationMins"))
+        if not name:
+            continue
+        used = item.get("usedPercent")
+        reset = item.get("resetsAt")
+        if (name in result or type(used) not in {float, int} or not 0 <= used <= 100
+                or type(reset) not in {float, int} or not math.isfinite(reset)
+                or not observed < reset <= observed + 8 * 86400):
+            return None
+        result[name] = {"remaining": 100 - used, "reset_at": utc(reset), "reset_epoch": reset}
+    return result
+
+
+def usage_stop(observation, policy, now):
+    if not observation or now - observation["observed_epoch"] > policy["max_age_seconds"]:
+        return None
+    if observation.get("paid_capacity"):
+        return "Codex reported available paid usage credits; included-only operation required"
+    if observation["ordinary_usage_allowed"] is False or observation["limit_reached"]:
+        return "Codex reported that included allowance or spend control was reached"
+    for name in WINDOWS:
+        window = observation.get(name)
+        if window and now < window["reset_epoch"] and window["remaining"] <= sum(policy[name].values()):
+            return f'{name} allowance reached its stop trigger ({window["remaining"]:.2f}% remaining)'
+    return None
+
+
+def usage_available(observation, policy, now):
+    return (observation is not None and observation["ordinary_usage_allowed"] is True
+            and not observation.get("paid_capacity") and now - observation["observed_epoch"] <= policy["max_age_seconds"]
+            and all(name in observation and now < observation[name]["reset_epoch"] for name in WINDOWS))

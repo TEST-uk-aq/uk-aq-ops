@@ -246,7 +246,21 @@ def git(value):
 
 
 def operation(value):
-    receipt = lambda item: record(item, {"accepted": boolean, "revision": nullable(revision)})
+    if isinstance(value, dict) and value.get("class") == "evidence":
+        receipt = lambda item: record(item, {
+            "category": literal(r"actual_billing|measured_performance|provider_observation|planner_estimate"),
+            "provider": ident, "kind": ident, "environment": literal("test"), "resource": ident,
+            "start": timestamp, "end": timestamp, "retrieved_at": timestamp,
+            "rows_returned": integer, "more": boolean, "revision": ident,
+            "limitations": lambda items: rows(items, prose, 8),
+            "billing_coverage": lambda item: record(item, {
+                "source_current": boolean, "history_comparison_ready": boolean,
+                "watermark_at": nullable(timestamp), "last_success_at": nullable(timestamp),
+                "observed_usage_dates": integer, "requested_usage_dates": integer,
+            }),
+        })
+    else:
+        receipt = lambda item: record(item, {"accepted": boolean, "revision": nullable(revision)})
     return record(value, {"id": receipt_id, "task": ident, "experiment": integer, "name": ident, "class": ident,
                           "candidate": nullable(revision), "previous": nullable(revision), "started": number,
                           "finished": nullable(number), "status": ident, "evidence": nullable(receipt),

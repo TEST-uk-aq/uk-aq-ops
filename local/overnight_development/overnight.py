@@ -169,7 +169,7 @@ def reconcile(store, arguments):
     from overnight_policy import REVISION
     run = store.run(arguments.run)
     with lock(store.root / "controller.lock"), store.tx():
-        op = store.one("SELECT * FROM operations WHERE run=? AND id=? AND status IN ('pending','unknown','needs_rollback')",
+        op = store.one("SELECT * FROM operations WHERE run=? AND id=? AND class!='evidence' AND status IN ('pending','unknown','needs_rollback')",
                        arguments.run, arguments.operation)
         if op is None:
             raise PolicyError("No unresolved operation matches this run")
@@ -253,6 +253,8 @@ def main():
         if args.command == "prepare":
             config = validate_config(load_json(args.config), root)
             manifest = validate_manifest(load_json(args.manifest), config, root)
+            if any(op["class"] == "evidence" for op in manifest["operations"].values()):
+                raise PolicyError("Evidence capabilities require exact proposal authorisation")
             run_id = store.prepare(config, manifest)
             json_output({"run": run_id, "scope_sha256": store.run(run_id)["scope_hash"],
                          "directory": str(root / run_id)})

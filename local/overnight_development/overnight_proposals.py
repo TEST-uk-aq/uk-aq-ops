@@ -135,7 +135,7 @@ def summary(store, ident):
 
 
 def authorise(store, ident, digest, evidence_path=None):
-    from overnight_remote import require_authority
+    from overnight_remote import evidence_authority, require_authority
     with lock(store.root / "proposals.lock"):
         row = store.one("SELECT * FROM proposals WHERE id=?", ident)
         if not row or row["run"] or row["sha256"] != digest:
@@ -146,7 +146,8 @@ def authorise(store, ident, digest, evidence_path=None):
             raise PolicyError("Stored proposal no longer matches its fingerprint")
         validate_config(config, store.root)
         validate_manifest(manifest, config, store.root)
-        if manifest["mode"] == "overnight":
+        has_evidence = any(op["class"] == "evidence" for op in manifest["operations"].values())
+        if manifest["mode"] == "overnight" or has_evidence:
             if not evidence_path:
                 raise PolicyError("Supply the operator-verified catalogue capability record")
             verified = load_json(private_file(evidence_path.expanduser()))
@@ -158,7 +159,11 @@ def authorise(store, ident, digest, evidence_path=None):
             config["authority"] = str(authority)
             scope = fingerprint([config, manifest])
             write_atomic(authority, canonical({**verified, "scope_sha256": scope}).encode())
-            require_authority({"config": config, "manifest": manifest, "scope_hash": scope,
-                               "deadline": deadline(manifest["deadline"])})
+            run_authority = {"config": config, "manifest": manifest, "scope_hash": scope,
+                             "deadline": deadline(manifest["deadline"])}
+            if manifest["mode"] == "overnight":
+                require_authority(run_authority)
+            if has_evidence:
+                evidence_authority(run_authority)
         run = store.prepare(config, manifest, proposal=ident)
         return {"run": run, "scope_sha256": store.run(run)["scope_hash"], "proposal": ident}

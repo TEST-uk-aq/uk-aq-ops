@@ -1,0 +1,25 @@
+{
+  "local-gcp-billing": {
+    "class": "evidence",
+    "repo": "REVIEWED_OBJECTIVE_WORKSPACE",
+    "target": "Local TEST billing",
+    "resource": "test-billing",
+    "adapter": "/PRIVATE/INSTALL/overnight_evidence.py",
+    "sha256": "REVIEWED_ADAPTER_SHA256",
+    "timeout": 20,
+    "max_calls": 12,
+    "rollback": "Read-only evidence",
+    "scope": {
+      "environment": "test",
+      "provider": "local_mysql",
+      "kinds": ["local_billing"],
+      "profile": "/PRIVATE/PROFILE/profile.json",
+      "profile_sha256": "REVIEWED_PROFILE_SHA256",
+      "credential_sha256": "REVIEWED_CREDENTIAL_SHA256",
+      "python": "/PRIVATE/VENV/bin/python",
+      "python_sha256": "REVIEWED_PYTHON_SHA256",
+      "max_rows": 100,
+      "max_window_days": 93
+    }
+  }
+}
