@@ -256,6 +256,19 @@ def deadline(value):
     return matches[0]
 
 
+SCHEDULE_WAIT_REASONS = (
+    "waiting_for_start_time", "waiting_for_controller", "waiting_for_included_allowance", "allowance_unavailable",
+)
+
+
+def start_epoch(value):
+    value = text(value, "start_at timestamp", 40)
+    if not re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", value):
+        raise PolicyError("Use an ISO 8601 start_at timestamp with a date and time")
+    instant = datetime.fromisoformat(value)
+    return instant.timestamp() if instant.tzinfo is not None else deadline(value)
+
+
 def keys(value, required, optional=()):
     if not isinstance(value, dict) or not set(required) <= value.keys() or value.keys() - set(required) - set(optional):
         raise PolicyError("Expected fields " + ", ".join(required) + " (optional " + ", ".join(optional) + ")")
@@ -482,10 +495,23 @@ def evidence_profile(spec):
         raise PolicyError("Evidence installation or private binding is unavailable") from None
 
 
+LOCAL_PINNED_BASELINE = "local_only_pinned"
+
+
+def eligible_local_baselines(manifest):
+    return (manifest["mode"] == "overnight"
+            and all(set(repo["git"]) <= {"branch", "commit"} for repo in manifest["repos"].values())
+            and all(op["class"] == "evidence" for op in manifest["operations"].values()))
+
+
+def allows_baseline_advance(manifest):
+    return manifest.get("baseline_policy") == LOCAL_PINNED_BASELINE and eligible_local_baselines(manifest)
+
+
 def validate_manifest(manifest, config, root, *, provisional=False):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
                     "max_tasks", "repos", "operations", "tasks", "exclusions"),
-         ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256"))
+         ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256", "start_at", "baseline_policy"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
     if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:
@@ -498,8 +524,11 @@ def validate_manifest(manifest, config, root, *, provisional=False):
         (not provisional and not config.get("docs_checkout")) or not REVISION.fullmatch(manifest.get("docs_revision", ""))
     ):
         raise PolicyError("Pin an authoritative TEST System Docs revision and configure its checkout")
-    if deadline(manifest["deadline"]) <= time.time():
+    until = deadline(manifest["deadline"])
+    if until <= time.time():
         raise PolicyError("Deadline has already passed")
+    if "start_at" in manifest and start_epoch(manifest["start_at"]) >= until:
+        raise PolicyError("Scheduled start must be before the deadline")
     integer(manifest["turns_per_task"], 1, 100, "turns_per_task")
     integer(manifest["experiments_per_task"], 1, 20, "experiments_per_task")
     integer(manifest["max_tasks"], 1, 100, "max_tasks")
@@ -519,6 +548,8 @@ def validate_manifest(manifest, config, root, *, provisional=False):
             keys(rule, ("reserve", "buffer"))
             if any(type(v) not in {float, int} or not math.isfinite(v) or not 0 <= v <= 100 for v in rule.values()) or sum(rule.values()) > 100:
                 raise PolicyError("Each reserve and buffer must be a percentage and sum to at most 100")
+    if "start_at" in manifest and usage["mode"] != "required":
+        raise PolicyError("Scheduled startup requires monitored included allowance")
     if "codex_account_sha256" in config and usage["mode"] != "required":
         raise PolicyError("Persistent overnight authentication requires included-only allowance monitoring")
     repos = manifest["repos"]
@@ -619,6 +650,10 @@ def validate_manifest(manifest, config, root, *, provisional=False):
                     raise PolicyError("Evidence assets must be outside run and Codex paths")
         elif manifest["mode"] == "local":
             raise PolicyError("Candidate and operational capabilities require overnight mode")
+    if "baseline_policy" in manifest and (
+        not allows_baseline_advance(manifest) or any("baseline_revision" not in spec for spec in repos.values())
+    ):
+        raise PolicyError("Advancing TEST main requires exact pins, local-only Git and read-only evidence")
     if not isinstance(manifest["exclusions"], list):
         raise PolicyError("exclusions must be a list")
     for exclusion in manifest["exclusions"]:

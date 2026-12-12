@@ -3,9 +3,17 @@ run-name: ${{ inputs.caller_run_id != '' && format('UK AQ R2 History Dropbox Bac
 
 on:
   # Intended external schedule:
-  #   04:35 UTC daily via Cloudflare Worker
+  #   04:35 and 09:30 UTC daily via Cloudflare Worker
   workflow_dispatch:
     inputs:
+      backup_slot:
+        description: "Daily Task Health occurrence (early = 04:35 UTC, morning = 09:30 UTC)"
+        required: false
+        default: early
+        type: choice
+        options:
+          - early
+          - morning
       caller_run_id:
         description: "Optional orchestration correlation identifier (metadata only)"
         required: false
@@ -97,6 +105,21 @@ jobs:
       INPUT_TIMESERIES_BINDING_BACKUP_MODE: ${{ github.event.inputs.timeseries_binding_backup_mode || 'pack' }}
 
     steps:
+      - name: Select backup task health key
+        id: backup_task_health
+        env:
+          BACKUP_SLOT: ${{ inputs.backup_slot }}
+        run: |
+          case "${BACKUP_SLOT:-early}" in
+            early) task_key=ops.r2_history_dropbox_backup ;;
+            morning) task_key=ops.r2_history_dropbox_backup_morning ;;
+            *)
+              echo "backup_slot must be exactly early or morning" >&2
+              exit 1
+              ;;
+          esac
+          echo "task_key=${task_key}" >> "$GITHUB_OUTPUT"
+
       - name: Checkout
         uses: actions/checkout@v5
 
@@ -113,7 +136,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ vars.OBS_AQIDB_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.OBS_AQIDB_SECRET_KEY }}
-          DAILY_TASK_KEY: ops.r2_history_dropbox_backup
+          DAILY_TASK_KEY: ${{ steps.backup_task_health.outputs.task_key }}
           DAILY_TASK_HEALTH_REPORT_STAGE: started
           DAILY_TASK_HEALTH_STRICT: "true"
         run: node scripts/report_daily_task_health.mjs
@@ -385,7 +408,7 @@ jobs:
         env:
           SUPABASE_URL: ${{ vars.OBS_AQIDB_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.OBS_AQIDB_SECRET_KEY }}
-          DAILY_TASK_KEY: ops.r2_history_dropbox_backup
+          DAILY_TASK_KEY: ${{ steps.backup_task_health.outputs.task_key }}
           DAILY_TASK_HEALTH_REPORT_STAGE: final
           DAILY_TASK_HEALTH_RUN_ID: ${{ steps.daily_task_health_started.outputs.health_run_id }}
           DAILY_TASK_HEALTH_SUPPLEMENTAL_SUMMARY_FILE: tmp/r2_history_dropbox_backup_task_summary.json

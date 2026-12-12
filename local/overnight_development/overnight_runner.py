@@ -1,5 +1,6 @@
 """Resumable development loop. Only the controller can admit actions and spend authority."""
 from contextlib import ExitStack
+from copy import deepcopy
 import json
 from pathlib import Path
 import re
@@ -11,11 +12,15 @@ from uuid import uuid4
 from overnight_codex import (ACTIONS, ACTION_FIELDS, BROKER_ACTIONS, DISPOSITIONS, LOCAL_ACTIONS,
                              Codex, ProtocolError, protocol_label, turn_error, wire_text)
 from overnight_isolation import verify_isolation
-from overnight_policy import (SHARED_FINDINGS, PolicyError, bounded_finding, canonical, clean, contains_secret,
+from overnight_policy import (SHARED_FINDINGS, WINDOWS, PolicyError, bounded_finding, canonical, clean, contains_secret,
                               controller_fingerprint, fingerprint, keys, private_dir, paid_capacity, rate_observation,
-                              relative, slug, text, usage_available, usage_stop)
-from overnight_remote import Git, Operations, WorkspaceFetchTimeout, evidence_authority, require_authority
-from overnight_state import FINDING_FIELDS, Invocation, lock, validate_aggregates
+                              relative, slug, start_epoch, text, usage_available, usage_stop, validate_config,
+                              validate_manifest)
+from overnight_preparation import record_invocation, recheck_sources
+from overnight_remote import (
+    Git, Operations, PinnedBaselineConflict, WorkspaceFetchTimeout, evidence_authority, require_authority,
+)
+from overnight_state import FINDING_FIELDS, Invocation, LockBusy, lock, validate_aggregates
 from overnight_workspace import Workspace, permitted, safe_name
 
 
@@ -86,6 +91,7 @@ class Runner:
         self.usage = self.run["manifest"]["usage"]
         self.mirror = mirror
         self.shutdown = False
+        self.log = None
         self.next_usage = 0
         self.observation = None
         self.codex = None
@@ -101,7 +107,8 @@ class Runner:
 
     def tick(self, safe_finish=False):
         retry = self.turn_timing.retry_started if self.turn_timing else None
-        self.log.tick(retry_wait_ms=elapsed_ms(retry) if retry is not None else None)
+        if self.log is not None:
+            self.log.tick(retry_wait_ms=elapsed_ms(retry) if retry is not None else None)
         current = self.store.one("SELECT deadline,stop_reason,paused,status FROM runs WHERE id=?", self.id)
         if time.time() >= current["deadline"] and not current["stop_reason"]:
             self.store.latch(self.id, "Europe/London deadline reached")
@@ -171,56 +178,171 @@ class Runner:
         self.shutdown = True
 
     def execute(self):
-        config = self.run["config"]
         old_signals = {sig: signal.signal(sig, self.handle_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
         try:
-            with ExitStack() as stack:
-                stack.enter_context(lock(self.store.root / "controller.lock"))
-                state_dir = private_dir(self.store.root / self.id)
-                self.log = Invocation(self.store, self.id, "local" if self.mode == "local" else "overnight", self.mirror)
-                code = 1
-                try:
-                    self.tick()
-                    stack.enter_context(lock(private_dir(Path(config["codex_home"])) / "overnight.lock"))
-                    if self.mode == "overnight":
-                        stack.enter_context(lock(private_dir(Path(config["repositories_root"])) / "overnight.lock"))
-                    code = self.cycle()
-                except Stopped as exc:
-                    self.log.log(f"Stopped: {exc}")
-                    code = 3
-                except Suspended as exc:
-                    self.log.log(f"Suspended: {exc}")
-                    self.store.event(self.id, "suspended", str(exc))
-                    code = 75
-                except (PolicyError, ProtocolError, TimeoutError, OSError) as exc:
-                    self.log.log(clean(exc, 1000))
-                    self.store.event(self.id, "unavailable", clean(exc, 1000))
-                    self.store.update("UPDATE runs SET status='interrupted' WHERE id=? AND stop_reason IS NULL", self.id)
-                    code = 75
-                finally:
-                    self.log.finish(code == 0)
-                    current = self.store.run(self.id)
-                    if current["status"] == "running":
-                        self.store.update("UPDATE runs SET status='interrupted' WHERE id=?", self.id)
-                    self.store.update("UPDATE tasks SET status=? WHERE run=? AND status='running'",
-                                      "paused" if current["paused"] else "interrupted", self.id)
-                    self.store.update("UPDATE runs SET updated=? WHERE id=?", time.time(), self.id)
-                    self.log.finalise(code)
-                return code
+            run_dir = private_dir(self.store.root / self.id)
+            if planned := self.run["manifest"].get("start_at"):
+                with lock(run_dir / "initial-start.lock"):
+                    if self.store.run(self.id)["invocation"] is None:
+                        return self.execute_scheduled(start_epoch(planned))
+                    return self.execute_immediate()
+            return self.execute_immediate()
         finally:
             for sig, handler in old_signals.items():
                 signal.signal(sig, handler)
 
-    def cycle(self):
-        self.log.begin("verifying the local execution boundary")
+    def execute_immediate(self):
+        with lock(self.store.root / "controller.lock"):
+            return self.execute_locked()
+
+    def lock_resources(self, stack):
+        config = self.run["config"]
+        stack.enter_context(lock(private_dir(Path(config["codex_home"])) / "overnight.lock"))
+        if self.mode == "overnight":
+            stack.enter_context(lock(private_dir(Path(config["repositories_root"])) / "overnight.lock"))
+
+    def scheduled_sample(self, codex):
+        try:
+            reply = codex.call("account/rateLimits/read", timeout=8)
+        except ProtocolError:
+            return None, "allowance_unavailable"
+        if paid_capacity(reply):
+            self.store.latch(self.id, "Codex reported available paid usage credits; included-only operation required")
+            self.tick()
+        reply = reply if isinstance(reply, dict) else {}
+        buckets = reply.get("rateLimitsByLimitId")
+        snapshots = [reply, reply.get("rateLimits"), *(buckets.values() if isinstance(buckets, dict) else ())]
+        if any(isinstance(item, dict) and item.get("spendControlReached") is True for item in snapshots):
+            self.store.latch(self.id, "Codex reported that included allowance or spend control was reached")
+            self.tick()
+        now = time.time()
+        observed = rate_observation(reply, self.usage["bucket"], now)
+        if not observed or not all(window in observed for window in WINDOWS):
+            return observed, "allowance_unavailable"
+        if usage_stop(observed, self.usage, now) or not usage_available(observed, self.usage, now):
+            return observed, "waiting_for_included_allowance"
+        return observed, None
+
+    def wait_for_schedule(self, resources, start, progress):
+        reason = None
+
+        def waiting(value):
+            nonlocal reason
+            if reason != value:
+                self.store.set_scheduled_wait(self.id, value)
+                progress(value.replace("_", " "))
+                reason = value
+
+        def wait_until(epoch):
+            while (remaining := epoch - time.time()) > 0:
+                self.tick()
+                time.sleep(min(1, remaining))
+
+        manifest, config = self.run["manifest"], self.run["config"]
+        while True:
+            self.tick()
+            if time.time() < start:
+                waiting("waiting_for_start_time")
+                wait_until(start)
+            self.tick()
+            try:
+                with ExitStack() as attempt:
+                    attempt.enter_context(lock(self.store.root / "controller.lock"))
+                    self.lock_resources(attempt)
+                    self.tick()
+                    # Validate the immutable settings, private capabilities and local isolation
+                    # before opening the app server. This probe creates no Codex thread.
+                    validate_config(deepcopy(config), self.store.root)
+                    validate_manifest(deepcopy(manifest), config, self.store.root)
+                    diagnostic = self.verify_runtime()
+                    codex = attempt.enter_context(Codex(config, self.store.root, self.tick))
+                    observed, blocker = self.scheduled_sample(codex)
+                    if not blocker:
+                        if self.mode == "overnight":
+                            observed_main = recheck_sources(self.store, config, manifest, self.run["deadline"],
+                                                            progress=progress, check=self.tick)
+                            self.store.event(self.id, "git_baseline_observed", canonical(observed_main))
+                        observed, blocker = self.scheduled_sample(codex)
+                    if not blocker:
+                        self.tick()
+                        if time.time() < start:
+                            continue
+                        resources.enter_context(attempt.pop_all())
+                        return codex, observed, diagnostic
+            except LockBusy:
+                blocker = "waiting_for_controller"
+            waiting(blocker)
+            wait_until(min(self.run["deadline"], time.time() + max(15, self.usage["poll_seconds"])))
+
+    def execute_scheduled(self, start):
+        try:
+            with ExitStack() as resources:
+                with record_invocation(
+                    self.store.root, "scheduled-start", failure_code=lambda exc: 3 if isinstance(exc, Stopped) else 75
+                ) as (report, _, progress):
+                    report.update(run=self.id, start_at=self.run["manifest"]["start_at"])
+                    admitted = self.wait_for_schedule(resources, start, progress)
+                    report["startup_checks_passed"] = True
+                self.tick()
+                return self.execute_locked(admitted=admitted)
+        except Stopped:
+            return 3
+        except (Suspended, PolicyError, ProtocolError, TimeoutError, OSError) as exc:
+            if time.time() >= self.run["deadline"]:
+                self.store.latch(self.id, "Europe/London deadline reached")
+            if self.store.run(self.id)["stop_reason"]:
+                return 3
+            self.store.event(self.id, "scheduled_start_unavailable", clean(exc, 500))
+            self.store.update("UPDATE runs SET status='interrupted',phase=NULL WHERE id=? AND stop_reason IS NULL "
+                              "AND paused=0 AND invocation IS NULL", self.id)
+            return 75
+
+    def execute_locked(self, *, admitted=None):
+        self.log = Invocation(self.store, self.id, self.mode, self.mirror, scheduled=admitted is not None)
+        code = 1
+        try:
+            self.tick()
+            with ExitStack() as stack:
+                if admitted is None:
+                    self.lock_resources(stack)
+                code = self.cycle(admitted=admitted)
+        except Stopped as exc:
+            self.log.log(f"Stopped: {exc}")
+            code = 3
+        except Suspended as exc:
+            self.log.log(f"Suspended: {exc}")
+            self.store.event(self.id, "suspended", str(exc))
+            code = 75
+        except (PolicyError, ProtocolError, TimeoutError, OSError) as exc:
+            self.log.log(clean(exc, 1000))
+            self.store.event(self.id, "unavailable", clean(exc, 1000))
+            self.store.update("UPDATE runs SET status='interrupted' WHERE id=? AND stop_reason IS NULL", self.id)
+            code = 75
+        finally:
+            self.log.finish(code == 0)
+            current = self.store.run(self.id)
+            if current["status"] == "running":
+                self.store.update("UPDATE runs SET status='interrupted' WHERE id=?", self.id)
+            self.store.update("UPDATE tasks SET status=? WHERE run=? AND status='running'",
+                              "paused" if current["paused"] else "interrupted", self.id)
+            self.store.update("UPDATE runs SET updated=? WHERE id=?", time.time(), self.id)
+            self.log.finalise(code)
+        return code
+
+    def verify_runtime(self):
         pin = self.run["manifest"].get("controller_sha256")
         if pin and pin != controller_fingerprint():
             raise PolicyError("The authorised controller source pin changed")
         diagnostic = verify_isolation(self.store.root, self.tick)
-        self.store.event(self.id, "isolation", canonical(diagnostic))
         if self.mode == "overnight":
             require_authority(self.run)
         evidence_authority(self.run)
+        return diagnostic
+
+    def cycle(self, *, admitted=None):
+        self.log.begin("verifying the local execution boundary")
+        diagnostic = admitted[2] if admitted else self.verify_runtime()
+        self.store.event(self.id, "isolation", canonical(diagnostic))
         self.log.finish()
         self.recover()
         rows = self.store.one("SELECT count(*) AS total FROM tasks WHERE run=?", self.id)
@@ -230,7 +352,15 @@ class Runner:
         self.log.begin("starting isolated Codex stdio")
         with ExitStack() as connections:
             self.connections = connections
-            codex = self.connect_codex()
+            if admitted:
+                self.codex, self.observation, _ = admitted
+                observed_at = self.observation["observed_epoch"]
+                self.next_usage = observed_at + self.usage["poll_seconds"]
+                self.store.update("INSERT INTO usage (run,observed,snapshot) VALUES (?,?,?)",
+                                  self.id, observed_at, canonical(self.observation))
+            else:
+                self.connect_codex()
+            codex = self.codex
             self.store.event(self.id, "protocol", f"{codex.version}, private stdio, ChatGPT authentication, no MCP")
             self.log.log(f"{codex.version} reported ChatGPT authentication and no connected MCP servers")
             self.log.finish()
@@ -370,6 +500,10 @@ class Runner:
         self.log.log(f'{task["id"]} {status}: {detail}')
 
     def prepare_task(self, task):
+        if self.mode == "overnight" and self.store.one(
+                "SELECT 1 FROM experiments e JOIN tasks t ON e.run=t.run AND e.task=t.id "
+                "WHERE e.run=? AND t.repo=? AND e.status='held'", self.id, task["repo"]):
+            raise PolicyError("A held candidate in this repository requires operator review")
         previous = self.store.one("SELECT id,status FROM tasks WHERE run=? AND repo=? AND id<>? "
                                   "AND status IN ('blocked','failed') AND EXISTS "
                                   "(SELECT 1 FROM snapshots s JOIN experiments e ON e.run=s.run AND e.task=s.task AND e.number=s.experiment "
@@ -1093,6 +1227,8 @@ class Runner:
             self.structural(revision)
             if spec["class"] == "deploy":
                 self.git.publish(self.workspace, revision)
+            else:
+                self.git.require_strict_baseline(self.workspace)
         elif not revision:
             revision = self.git.state(self.task["repo"])["head"]
         return Operations(self.store, self.run, self.admission_for_remote).execute(self.workspace, name, revision)
@@ -1166,6 +1302,7 @@ class Runner:
         task_note = detail["summary"]
         reversal = None
         obligation = None
+        hold = None
         if outcome in {"retain", "complete"}:
             changed = bool(work.changes() or experiment["candidate"])
             if outcome == "retain":
@@ -1190,9 +1327,19 @@ class Runner:
             if self.git and changed:
                 revision = self.git.candidate(work, clean(description, 1000))
                 self.structural(revision)
-                self.git.publish(work, revision)
+                try:
+                    if "push" in work.spec["git"]:
+                        self.git.publish(work, revision)
+                    else:
+                        self.git.assess_pinned_baseline(work)
+                except PinnedBaselineConflict as exc:
+                    hold = clean(exc, 700)
             status, task_status = ("retained" if outcome == "retain" else "no_change"), "completed"
-            if outstanding:
+            if hold:
+                status, task_status = "held", "blocked"
+                detail["retention_hold"] = hold
+                task_note = f"Candidate {revision} held for operator review. {hold}"
+            elif outstanding:
                 if (task["experiment"] < self.run["manifest"]["experiments_per_task"] and
                         task["turns"] < self.run["manifest"]["turns_per_task"]):
                     task_status = None

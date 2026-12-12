@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from overnight_evidence import EvidenceError, WIRE_LIMIT, validate_query
 from overnight_isolation import capture, minimal_env
-from overnight_policy import (PolicyError, REVISION, canonical, clean, controller_fingerprint, redact, file_hash, keys,
+from overnight_policy import (PolicyError, REVISION, allows_baseline_advance, canonical, clean, controller_fingerprint, redact, file_hash, keys,
                               load_json, private_file, relative, contains_secret, evidence_profile, fingerprint, slug, utc)
 from overnight_state import evidence_category, lock
 
@@ -106,6 +106,10 @@ def evidence_authority(run):
 
 class WorkspaceFetchTimeout(TimeoutError):
     """A read-only workspace fetch exhausted its bounded retries."""
+
+
+class PinnedBaselineConflict(PolicyError):
+    """A structurally checked local candidate needs operator review."""
 
 
 class GitTransport:
@@ -245,6 +249,9 @@ class GitTransport:
             raise PolicyError("Expected an exact TEST Git revision")
         return self.git(directory, "cat-file", "-t", revision, success=(0, 128), timeout=10) == "commit"
 
+    def is_ancestor(self, directory, pinned, observed):
+        return self.git(directory, "merge-base", pinned, observed, success=(0, 1)) == pinned
+
     @staticmethod
     def cached_ref(revision):
         if not REVISION.fullmatch(revision or ""):
@@ -351,6 +358,7 @@ class Git(GitTransport):
     def __init__(self, store, run, tick, log=lambda _: None):
         super().__init__(store.root / run["id"], run["config"], require_authority(run), tick, store=store)
         self.run, self.log = run, log
+        self.allow_advance = allows_baseline_advance(run["manifest"])
         self.run_id = run["id"]
         self.clone_root = self.root / "clones"
 
@@ -422,11 +430,18 @@ class Git(GitTransport):
             main = refs.get("refs/heads/main", "")
             if not REVISION.fullmatch(main):
                 raise PolicyError("Could not establish a TEST main baseline")
-            if pinned and (main != pinned or current != pinned or branch_ref in refs):
+            if pinned and (current != main or branch_ref in refs or (not self.allow_advance and main != pinned)):
                 raise PolicyError("The reviewed TEST main or unused candidate branch changed before checkout")
             remote_head = refs.get(branch_ref)
-            checked_refs = [(self.cache_main(cache, repo, main, attempts=2, log=self.log), remote_main, main)]
-            self.verify_agents(cache, repo, main, spec)
+            cache_ref = self.cache_main(cache, repo, main, attempts=2, log=self.log)
+            baseline = pinned or main
+            if baseline != main:
+                self.cache_reviewed_commit(cache, repo, baseline, log=self.log)
+                if not self.is_ancestor(cache, baseline, main):
+                    raise PolicyError("The reviewed development baseline is outside TEST main ancestry")
+                cache_ref = self.cached_ref(baseline)
+            checked_refs = [(cache_ref, remote_main, baseline)]
+            self.verify_agents(cache, repo, baseline, spec)
             if remote_head is not None:
                 cache_ref = self.cache_origin_ref(cache, repo, branch_ref, remote_head, attempts=2, log=self.log)
                 self.verify_agents(cache, repo, remote_head, spec)
@@ -439,9 +454,10 @@ class Git(GitTransport):
                                        attempts=2, log=self.log)
                 if self.git(directory, "rev-parse", "--verify", destination) != revision:
                     raise PolicyError("Workspace copy differs from the authorised TEST revision")
-        main_revision = main
+        main_revision = baseline
         head = remote_head or main_revision
-        self.store.event(self.run_id, "git_cache", f"{repo}: prepared workspace from cached TEST baseline {main_revision}")
+        self.store.event(self.run_id, "git_cache",
+                         f"{repo}: workspace baseline {main_revision}; observed TEST main {main}")
         self.verify_agents(directory, repo, main_revision, spec)
         self.verify_agents(directory, repo, head, spec)
         base = self.git(directory, "merge-base", main_revision, head) if branch_ref in refs else main_revision
@@ -648,6 +664,42 @@ class Git(GitTransport):
             raise PolicyError("Candidate reversal could not be verified against its parent and original tree")
         return actual, ident, state["pushed"] == candidate
 
+    def require_strict_baseline(self, workspace):
+        pinned = workspace.spec.get("baseline_revision")
+        if not pinned or self.allow_advance:
+            return
+        repo = workspace.task["repo"]
+        main = self.repository_main(repo, require_push="push" in workspace.spec["git"])
+        if main != pinned:
+            self.store.event(self.run_id, "git_divergence", f"{repo}: pinned {pinned}; observed TEST main {main}")
+            raise PinnedBaselineConflict("TEST main moved outside the strict proposal baseline")
+
+    def assess_pinned_baseline(self, workspace):
+        if not self.allow_advance:
+            self.require_strict_baseline(workspace)
+            return
+        repo = workspace.task["repo"]
+        spec = self.run["manifest"]["repos"][repo]
+        pinned = spec["baseline_revision"]
+        with self.repository_cache(repo) as cache:
+            main = self.repository_main(repo)
+            self.cache_main(cache, repo, main, attempts=2, log=self.log)
+            self.store.event(self.run_id, "git_divergence", f"{repo}: pinned {pinned}; observed TEST main {main}")
+            if main == pinned:
+                return
+            if not self.is_ancestor(cache, pinned, main):
+                raise PinnedBaselineConflict("The pinned revision is outside current TEST main ancestry")
+            try:
+                self.verify_agents(cache, repo, main, spec)
+            except PolicyError:
+                raise PinnedBaselineConflict("Current TEST main has unreviewed repository instructions") from None
+            paths = sorted(set(spec["read"] + spec["write"]))
+            conflicts = self.git(cache, "--literal-pathspecs", "diff", "--no-renames", "--name-only", "-z",
+                                 pinned, main, "--", *paths, limit=1_000_000)
+            if conflicts:
+                detail = clean(", ".join(path for path in conflicts.split("\0") if path), 400)
+                raise PinnedBaselineConflict(f"TEST main changed within reviewed source scope ({detail})")
+
     def candidate(self, workspace, summary):
         experiment = self.store.one("SELECT * FROM experiments WHERE run=? AND task=? AND number=?", *workspace.identity)
         if experiment["candidate"]:
@@ -677,6 +729,8 @@ class Git(GitTransport):
             return
         self.tick()
         self.verify_config(workspace.path, repo)
+        if update_pr:
+            self.require_strict_baseline(workspace)
         remote_head = self.git(workspace.path, "ls-remote", "--refs", self.url(repo), ref, remote=True)
         current = remote_head.split("\t", 1)[0] if remote_head else None
         self.store.update("UPDATE git_journal SET state='confirmed',resolved=?,evidence=? "

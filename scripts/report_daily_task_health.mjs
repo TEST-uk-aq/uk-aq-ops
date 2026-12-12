@@ -10,7 +10,10 @@ import {
 } from "../workers/shared/uk_aq_observation_history_generation.mjs";
 
 const RPC_SCHEMA = "uk_aq_public";
-const R2_HISTORY_DROPBOX_TASK_KEY = "ops.r2_history_dropbox_backup";
+const R2_HISTORY_DROPBOX_TASK_KEYS = new Set([
+  "ops.r2_history_dropbox_backup",
+  "ops.r2_history_dropbox_backup_morning",
+]);
 const RPC_ATTEMPT_TIMEOUT_MS = 15_000;
 const RPC_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 const ALWAYS_RETRYABLE_RPCS = new Set([
@@ -412,7 +415,7 @@ export async function main(options = {}) {
     const terminalAt = options.terminalAt ?? now;
     let healthRunId = optionalEnv("DAILY_TASK_HEALTH_RUN_ID", env);
 
-    if (!healthRunId && taskKey === R2_HISTORY_DROPBOX_TASK_KEY) {
+    if (!healthRunId && R2_HISTORY_DROPBOX_TASK_KEYS.has(taskKey)) {
       const recoveryBody = { p: buildStartedPayload() };
       if (!hasCompleteStartedIdentity(recoveryBody)) {
         throw new Error(

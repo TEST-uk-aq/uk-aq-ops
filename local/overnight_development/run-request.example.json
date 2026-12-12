@@ -6,6 +6,7 @@
       "instructions": "Record the syntax check result."
     }
   ],
+  "start_at": "2030-01-01T00:30:00+00:00",
   "deadline": "2030-01-01T06:00:00+00:00",
   "reserves": {"five_hour": 25, "weekly": 35}
 }

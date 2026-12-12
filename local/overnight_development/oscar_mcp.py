@@ -24,7 +24,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 
 from oscar_mcp_output import PROPOSAL, RUN, ResponseError, project, without_prose
 from overnight_isolation import capture
-from overnight_policy import deadline, keys, outside_sync, private_file, reasoning_effort, slug, text
+from overnight_policy import deadline, keys, outside_sync, private_file, reasoning_effort, slug, start_epoch, text
 from overnight_preparation import Operator
 from overnight_state import lock, write_atomic
 
@@ -59,6 +59,11 @@ Steering = Annotated[str, StringConstraints(min_length=1, max_length=2000), boun
 
 def london_deadline(value):
     deadline(value)
+    return value
+
+
+def scheduled_timestamp(value):
+    start_epoch(value)
     return value
 
 
@@ -160,6 +165,8 @@ class RunRequest(Arguments):
     instructions: Steering | None = None
     objectives: Annotated[list[TemplateSelection | FreeFormSelection], Field(min_length=1, max_length=100)]
     deadline: Annotated[str, StringConstraints(min_length=10, max_length=40), AfterValidator(london_deadline)]
+    start_at: Annotated[str, StringConstraints(min_length=16, max_length=40),
+                        AfterValidator(scheduled_timestamp)] | None = None
     reserves: RunReserves
     reasoning_effort: Effort | None = None
 
@@ -202,7 +209,7 @@ class Tool:
 
 
 TOOLS = {
-    "status": Tool(Arguments, "Read the operator-bound TEST run status, deadline, elapsed time and allowance."),
+    "status": Tool(Arguments, "Read the bound TEST run status, planned start, waiting reason, deadline and allowance."),
     "tasks": Tool(Arguments, "Read task progress, authorised objectives and completion dispositions for the bound run."),
     "experiments": Tool(Arguments, "Read recent experiment outcomes, timings, checks, revisions and screened findings."),
     "evidence": Tool(Arguments, "Read bounded diagnostic metadata, receipt outcomes and Git revisions for the bound run."),
@@ -255,6 +262,7 @@ SAFE_REJECTIONS = {
     "Requested reserve is below the approved minimum",
     "Select approved operation names",
     "Deadline has already passed",
+    "Scheduled start must be before the deadline",
     "Select a supported Git subset and keep the profile's required structural checks",
 }
 

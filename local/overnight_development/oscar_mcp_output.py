@@ -4,7 +4,7 @@ import math
 import re
 import unicodedata
 
-from overnight_policy import CONTROL, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, redact, slug
+from overnight_policy import CONTROL, SCHEDULE_WAIT_REASONS, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, redact, slug
 
 
 OMITTED = "[omitted by MCP projection]"
@@ -162,7 +162,7 @@ def prose(value):
 
 def phase(value):
     value = string(value)
-    if value in {"verifying the local execution boundary", "starting isolated Codex stdio",
+    if value in SCHEDULE_WAIT_REASONS or value in {"verifying the local execution boundary", "starting isolated Codex stdio",
                  "checking included allowance", "restarting the Codex app-server after a protocol failure"}:
         return value
     match = re.fullmatch(r"([^ ]+) (workspace and session|experiment \d{1,3} turn \d{1,3}|"
@@ -192,7 +192,8 @@ def usage(value):
 
 STATUS = {
     "id": literal(RUN), "mode": literal(r"local|overnight"), "status": ident, "phase": nullable(phase),
-    "deadline": timestamp, "stop_reason": nullable(stop_reason),
+    "deadline": timestamp, "stop_reason": nullable(stop_reason), "start_at": nullable(timestamp),
+    "waiting_reason": nullable(literal("|".join(SCHEDULE_WAIT_REASONS))),
     "invocation_started_at": nullable(timestamp), "invocation_finished_at": nullable(timestamp),
     "invocation_duration_seconds": nullable(number), "invocation_timing": ident,
     "usage_mode": ident, "usage_observed_at": nullable(timestamp), "usage": nullable(usage),
@@ -237,7 +238,7 @@ def experiment(value):
     return record(value, {"task": ident, "number": integer, "started": number, "finished": nullable(number),
                           "status": ident, "baseline": nullable(revision), "candidate": nullable(revision),
                           "detail": nullable(lambda item: record(item, {
-                              **{field: prose for field in FINDINGS}, "revert_revision": revision})),
+                              **{field: prose for field in FINDINGS}, "retention_hold": prose, "revert_revision": revision})),
                           "verified_stages": stages, "structural": lambda item: named(item, check),
                           "findings_evidence": lambda item: record(item, {"task": ident, "experiment": integer})},
                   required=("task", "number", "started", "status"))
@@ -363,9 +364,10 @@ def proposal(value):
                                       "checks": lambda entries: named(entries, lambda _: True)})
     return record(value, {"proposal": literal(PROPOSAL), "sha256": literal(rf"{HEX}{{64}}"),
                           "capabilities_sha256": literal(rf"{HEX}{{64}}"), "created_at": timestamp,
-                          "authorised_run": nullable(literal(RUN)), "deadline": timestamp,
+                          "authorised_run": nullable(literal(RUN)), "deadline": timestamp, "start_at": nullable(timestamp),
                           "mode": literal(r"local|overnight"), "usage": policy, "docs_revision": nullable(revision),
                           "action_delivery": literal(r"direct|structured_only"),
+                          "baseline_policy": literal(r"strict|local_only_pinned"),
                           "codex_model": nullable(ident), "reasoning_effort": nullable(ident),
                           "shared_findings": sharing,
                           "objectives": lambda items: rows(items, objective, 12),
@@ -437,9 +439,10 @@ def project(method, value, run, proposal_id=None):
         output = record(value, {
             "proposal": literal(PROPOSAL), "checked_at": timestamp, "status": literal("prepared"),
             "isolation": literal("passed"), "dedicated_auth": literal("present"),
-            "allowance": literal("checked_at_launch"),
+            "allowance": literal("checked_at_launch|checked_at_start"), "start_at": nullable(timestamp),
             "capability_review": literal("current|operator_review_required|not_applicable"),
             "docs_revision": nullable(revision), "baselines": lambda item: named(item, revision, 15),
+            "observed_main": lambda item: named(item, revision, 15),
         }, required=("proposal", "status", "checked_at"))
         if output["proposal"] != proposal_id:
             raise ResponseError()

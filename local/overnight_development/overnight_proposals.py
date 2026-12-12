@@ -1,6 +1,6 @@
 """Compile Oscar's bounded requests into drafts for explicit operator authorisation."""
 from copy import deepcopy
-from datetime import datetime, time as wall_time, timedelta
+from datetime import datetime, time as wall_time, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from overnight_isolation import capture, minimal_env
 from overnight_policy import (LONDON, PolicyError, REVISION, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, canonical, deadline,
-                              file_hash, fingerprint, keys, load_json, private_file, relative, slug, utc,
+                              file_hash, fingerprint, keys, load_json, private_file, relative, slug, start_epoch, utc,
                               validate_config, validate_manifest)
 from overnight_state import lock, write_atomic
 
@@ -82,17 +82,21 @@ def resolve_catalogue(store, config, catalogue, *, cache=False):
 
 
 def propose(store, config, catalogue, request):
+    if "start_at" in request:
+        raise PolicyError("Use prepare-run for scheduled initial startup")
     config, catalogue = resolve_catalogue(store, config, catalogue)
     manifest = compile_manifest(config, catalogue, request, store.root)
     return save_proposal(store, config, catalogue, manifest)
 
 
 def compile_manifest(config, catalogue, request, root, *, provisional=False):
-    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort"))
+    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort", "start_at"))
     defaults = catalogue["defaults"]
     keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
          ("docs_revision", "deadline", "deadline_local", "reasoning_effort"))
     manifest = {"version": 1, **deepcopy(defaults), "tasks": request["tasks"], "shared_findings": SHARED_FINDINGS}
+    if "start_at" in request:
+        manifest["start_at"] = datetime.fromtimestamp(start_epoch(request["start_at"]), timezone.utc).isoformat()
     if "reasoning_effort" in request:
         manifest["reasoning_effort"] = request["reasoning_effort"]
     elif manifest["mode"] == "overnight":
@@ -163,7 +167,8 @@ def summary(store, ident):
     config = json.loads(row["config"])
     return {"proposal": ident, "sha256": row["sha256"], "capabilities_sha256": row["capabilities"],
             "created_at": utc(row["created"]), "authorised_run": row["run"],
-            "deadline": manifest["deadline"], "mode": manifest["mode"],
+            "deadline": manifest["deadline"], "start_at": manifest.get("start_at"), "mode": manifest["mode"],
+            "baseline_policy": manifest.get("baseline_policy", "strict"),
             "action_delivery": config.get("action_delivery", "direct"),
             "codex_model": config.get("codex_model"), "reasoning_effort": manifest.get("reasoning_effort"),
             "shared_findings": {

@@ -1,5 +1,5 @@
 """Operator-owned configuration and deterministic preparation of exact TEST proposals."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import json
 import math
@@ -15,8 +15,8 @@ from uuid import uuid4
 from overnight_codex import Codex
 from overnight_isolation import verify_isolation
 from overnight_policy import (
-    PolicyError, REVISION, WINDOWS, canonical, clean, contains_secret, controller_fingerprint,
-    deadline, file_hash, fingerprint, integer, keys, overnight_auth_home, outside_sync,
+    LOCAL_PINNED_BASELINE, PolicyError, REVISION, WINDOWS, allows_baseline_advance, canonical, clean, contains_secret, controller_fingerprint,
+    deadline, eligible_local_baselines, file_hash, fingerprint, integer, keys, overnight_auth_home, outside_sync,
     private_dir, private_file, rate_observation, reasoning_effort, slug, text, usage_available, usage_stop,
     utc, validate_manifest,
 )
@@ -149,7 +149,7 @@ def names(values, maximum, field):
 
 
 def compile_request(catalogue, request, ident):
-    keys(request, ("objectives", "deadline", "reserves"), ("instructions", "reasoning_effort"))
+    keys(request, ("objectives", "deadline", "reserves"), ("instructions", "reasoning_effort", "start_at"))
     text(request["deadline"], "London deadline", 40)
     keys(request["reserves"], tuple(WINDOWS))
     selections = request["objectives"]
@@ -203,12 +203,13 @@ def compile_request(catalogue, request, ident):
             operations.add(operation)
         tasks.append(task)
     return {"repositories": repos, "tasks": tasks, "operations": sorted(operations),
+            **({"start_at": request["start_at"]} if "start_at" in request else {}),
             "deadline": request["deadline"], "reserves": request["reserves"],
             "reasoning_effort": request.get("reasoning_effort", catalogue["defaults"].get("reasoning_effort", "medium"))}
 
 
 @contextmanager
-def record_invocation(root, action):
+def record_invocation(root, action, *, failure_code=lambda _: 1):
     directory = root / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{action}_{uuid4().hex[:8]}"
     directory.mkdir(mode=0o700)
     started, monotonic = time.time(), time.monotonic()
@@ -236,6 +237,7 @@ def record_invocation(root, action):
             yield report, directory, log
             code = 0
         except Exception as exc:
+            code = failure_code(exc)
             reason = clean(exc, 500)
             report["error"] = reason
             log(reason)
@@ -254,15 +256,16 @@ def record_invocation(root, action):
             log(f"Finished {action} exit={code} elapsed={elapsed}s report={directory / 'report.json'}")
 
 
-def transport(store, config, until):
+def transport(store, config, until, *, check=lambda: None):
     def tick(**_):
+        check()
         if time.time() >= until:
             raise PolicyError("Deadline has already passed")
 
     return GitTransport(store.root, config, scoped_git_token(config), tick, store=store)
 
 
-def repository_baseline(git, name, spec):
+def repository_baseline(git, name, spec, *, allow_advance=False):
     branch_ref = "refs/heads/" + spec["branch"]
     main = git.repository_main(name, require_push="push" in spec["git"])
     refs = git.remote_refs(git.home, name, branch_ref, timeout=10)
@@ -271,9 +274,17 @@ def repository_baseline(git, name, spec):
     clone = git.root / "clones" / name / spec["branch"].split("/")[1]
     if clone.exists() or clone.is_symlink():
         raise PolicyError(f"A dedicated checkout already exists for {name}")
-    if spec.get("baseline_revision", main) != main:
+    if not allow_advance and spec.get("baseline_revision", main) != main:
         raise PolicyError(f"TEST main changed for {name}. Prepare a fresh proposal")
     return main
+
+
+def synchronise_baseline(git, cache, name, main, pinned, *, progress):
+    git.cache_main(cache, name, main, log=progress)
+    if pinned != main:
+        git.cache_reviewed_commit(cache, name, pinned, log=progress)
+        if not git.is_ancestor(cache, pinned, main):
+            raise PolicyError(f"The reviewed baseline for {name} is outside current TEST main ancestry")
 
 
 def verify_docs(git, manifest, *, synchronise=False, progress=lambda _: None):
@@ -338,7 +349,10 @@ def prepare_run(store, operator, request):
         except FileNotFoundError:
             raise PolicyError("Dedicated overnight sign-in is missing. Run the local login preflight") from None
         verify_isolation(store.root)
-        baselines = {}
+        baselines, observed_main = {}, {}
+        allow_advance = eligible_local_baselines(manifest)
+        if allow_advance:
+            manifest["baseline_policy"] = LOCAL_PINNED_BASELINE
         if needs_git:
             log["stage"] = "synchronising_test_sources"
             git = transport(store, config, until)
@@ -348,16 +362,18 @@ def prepare_run(store, operator, request):
                     raise PolicyError(f"Pin the operator-reviewed instruction revision for {name}")
                 progress(f"Synchronising reviewed TEST repository {name}")
                 with git.repository_cache(name) as cache:
-                    main = repository_baseline(git, name, spec)
-                    progress(f"{name}: observed TEST main {main}")
-                    git.cache_main(cache, name, main, log=progress)
+                    main = repository_baseline(git, name, spec, allow_advance=allow_advance)
+                    pinned = spec.get("baseline_revision", main)
+                    progress(f"{name}: reviewed baseline {pinned}; observed TEST main {main}")
+                    synchronise_baseline(git, cache, name, main, pinned, progress=progress)
                     git.cache_reviewed_commit(cache, name, review["revision"], log=progress)
                     pins = reviewed_instruction_pins(cache, review, store.root)
                     if any(spec.get(key, value) != value for key, value in pins.items()):
                         raise PolicyError(f"Catalogue instruction fingerprints disagree with the reviewed commit for {name}")
                     spec.update(pins)
-                    git.verify_agents(cache, name, main, spec)
-                spec["baseline_revision"] = baselines[name] = main
+                    git.verify_agents(cache, name, pinned, spec)
+                spec["baseline_revision"] = baselines[name] = pinned
+                observed_main[name] = main
             config["docs_checkout"] = verify_docs(git, manifest, synchronise=True, progress=progress)
         validate_manifest(manifest, config, store.root)
         capability = fingerprint([config, catalogue])
@@ -370,9 +386,11 @@ def prepare_run(store, operator, request):
             write_atomic(template, (json.dumps(review_template(expected, manifest), indent=2) + "\n").encode())
             log["capability_review_template"] = template.name
         preflight = {"proposal": ident, "checked_at": utc(), "status": "prepared", "isolation": "passed",
-                     "dedicated_auth": "present", "allowance": "checked_at_launch", "capability_review": state,
+                     "dedicated_auth": "present",
+                     "allowance": "checked_at_start" if "start_at" in manifest else "checked_at_launch",
+                     "start_at": manifest.get("start_at"), "capability_review": state,
                      "controller_sha256": source, "docs_revision": manifest.get("docs_revision"),
-                     "baselines": baselines}
+                     "baselines": baselines, "observed_main": observed_main}
         proposal = save_proposal(store, config, catalogue, manifest, ident=ident, preflight=preflight)
         log.update(stage="saved", proposal=ident, preflight=preflight)
         return proposal
@@ -480,16 +498,22 @@ def bind_oscar(store, operator, run_id, *, activate=True):
     return "staged"
 
 
-def recheck_sources(store, config, manifest, until, *, progress=lambda _: None):
-    git = transport(store, config, until)
+def recheck_sources(store, config, manifest, until, *, progress=lambda _: None, check=None):
+    git = transport(store, config, until, **({"check": check} if check is not None else {}))
+    allow_advance = allows_baseline_advance(manifest)
+    observed = {}
     for name, spec in manifest["repos"].items():
         progress(f"Rechecking pinned TEST repository {name}")
         with git.repository_cache(name) as cache:
-            main = repository_baseline(git, name, spec)
-            git.cache_main(cache, name, main, log=progress)
-            git.verify_agents(cache, name, main, spec)
+            main = repository_baseline(git, name, spec, allow_advance=allow_advance)
+            pinned = spec["baseline_revision"]
+            observed[name] = main
+            progress(f"{name}: authorised baseline {pinned}; observed TEST main {main}")
+            synchronise_baseline(git, cache, name, main, pinned, progress=progress)
+            git.verify_agents(cache, name, pinned, spec)
     if config["docs_checkout"] == str(git.cache_path(config["docs_repo"])):
         verify_docs(git, manifest, progress=progress)
+    return observed
 
 
 def approve_proposal(store, ident, digest, evidence):
@@ -500,7 +524,8 @@ def approve_proposal(store, ident, digest, evidence):
         if manifest["mode"] == "overnight":
             with record_invocation(store.root, "authorise-proposal") as (log, _, progress):
                 log["proposal"] = ident
-                recheck_sources(store, config, manifest, deadline(manifest["deadline"]), progress=progress)
+                log["observed_main"] = recheck_sources(store, config, manifest, deadline(manifest["deadline"]),
+                                                       progress=progress)
                 result = authorise(store, ident, digest, evidence)
                 log.update(result)
                 return result
@@ -521,15 +546,17 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
                 store.assert_open(run_id)
             if store.one("SELECT 1 FROM invocations WHERE run=?", run_id):
                 raise PolicyError("This run already started. Use the controller's ordinary recovery commands")
-        with lock(store.root / "controller.lock"):
+        scheduled = "start_at" in manifest
+        with (nullcontext() if scheduled else lock(store.root / "controller.lock")):
             if manifest["mode"] == "overnight":
-                recheck_sources(store, config, manifest, until, progress=progress)
+                log["observed_main"] = recheck_sources(store, config, manifest, until, progress=progress)
             fields = review_fields(config, row["capabilities"], manifest["controller_sha256"],
                                    needs_git=manifest["mode"] == "overnight")
             review_path = operator.review_path if requires_evidence(manifest) else None
             if review_path and not review_current(operator, fields, manifest):
                 raise PolicyError("Complete or refresh the matching operator capability review")
-            log["allowance"] = verify_included_allowance(store, config, manifest["usage"])
+            if not scheduled:
+                log["allowance"] = verify_included_allowance(store, config, manifest["usage"])
             if not row["run"]:
                 run_id = authorise(store, ident, digest, review_path)["run"]
             approved = store.run(run_id)
@@ -540,15 +567,21 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
             minutes = operator.oscar.get("management_minutes", 0) if operator.oscar else 0
             with store.tx():
                 store.assert_open(run_id)
+                if scheduled:
+                    store.set_scheduled_wait(run_id, "waiting_for_start_time")
                 store.event(run_id, "proposal_initial_launch",
                             canonical({"proposal": ident, "manage_until": min(until, time.time() + minutes * 60)}))
         # The runner acquires controller.lock itself and repeats its normal admission checks.
         try:
             result = spawn(store, run_id, caffeinate=caffeinate)
         except OSError:
-            store.update("DELETE FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id)
+            with store.tx():
+                store.update("DELETE FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id)
+                store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=? AND status='scheduled'", run_id)
             raise
         store.event(run_id, "proposal_launched", str(result["launcher_pid"]))
+        if scheduled:
+            result.update(start_at=manifest["start_at"], status=store.run(run_id)["status"])
         log.update(result)
         try:
             result["oscar_binding"] = bind_oscar(store, operator, run_id)

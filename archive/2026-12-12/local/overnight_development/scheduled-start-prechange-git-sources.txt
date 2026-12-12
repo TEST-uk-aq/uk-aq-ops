@@ -1,0 +1,13 @@
+Exact pre-scheduling sources at TEST Ops 8c2f85876917abfbb5684c4be251a9928cccff6e
+
+Same-day archive copies are retained. These Git blobs identify the exact later pre-change source.
+
+27201d375102eb84d4660030763e6366871fa0a6  local/overnight_development/overnight.py
+b57904cfd3bddb13ad5acd27a7aaa640b1345cb7  local/overnight_development/overnight_policy.py
+a06a7bc54210acb43632d5bf35f5c7777afc4799  local/overnight_development/overnight_preparation.py
+31d369d5d5d1541fc252cbb33ced4a5c7c0703f5  local/overnight_development/overnight_proposals.py
+a5d5d9a2b69fe085c4e204e5bdc38ec1b9ce0e7c  local/overnight_development/overnight_state.py
+9619b0c9908af762c464e2df384d992ba047b70a  local/overnight_development/overnight_runner.py
+563c7948bf8798617b41ffe8a9505e0af9ef58c4  local/overnight_development/oscar_mcp.py
+38a571ef9e37dda0d77f9b43b6a3d7cce8a5a7be  local/overnight_development/oscar_mcp_output.py
+8a65d89e475827c2e114ce81763c56199cebc443  local/overnight_development/overnight_remote.py

@@ -13,8 +13,9 @@ import time
 from uuid import uuid4
 
 from overnight_evidence import KINDS
-from overnight_policy import (CONTROL, REVISION, SHARED_FINDINGS, SLUG, PolicyError, bounded_finding, bounded_json,
-                              candidate_digest, canonical, clean, contains_secret, deadline, fingerprint,
+from overnight_policy import (CONTROL, REVISION, SCHEDULE_WAIT_REASONS, SHARED_FINDINGS, SLUG, PolicyError,
+                              bounded_finding, bounded_json, candidate_digest, canonical, clean, contains_secret,
+                              deadline, fingerprint,
                               integer, keys, slug, text, utc, validate_task)
 
 
@@ -493,6 +494,9 @@ class Store:
         return run
 
     def prepare(self, config, manifest, *, proposal=None):
+        if "start_at" in manifest and (proposal is None or not self.one(
+                "SELECT 1 FROM proposal_preflights WHERE proposal=?", proposal)):
+            raise PolicyError("Use exact proposal authorisation for scheduled initial startup")
         created = time.time()
         run_id = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(created))}_overnight_{uuid4().hex[:8]}'
         (self.root / run_id).mkdir(mode=0o700)
@@ -748,12 +752,14 @@ class Store:
         return result
 
     def invocation_timing(self, run):
+        invocations = self.rows("SELECT directory,started,finished,duration,exit_code FROM invocations WHERE run=?",
+                                run["id"])
+        measured_starts = {row["directory"]: row["started"] for row in invocations}
         records = {row["directory"]: {"directory": row["directory"], "started_at": utc(row["started"]),
                                       "finished_at": utc(row["finished"]) if row["finished"] is not None else None,
                                       "duration_seconds": row["duration"], "exit_code": row["exit_code"],
                                       "timing": "measured" if row["duration"] is not None else "unfinished"}
-                   for row in self.rows("SELECT directory,started,finished,duration,exit_code FROM invocations WHERE run=?",
-                                        run["id"])}
+                   for row in invocations}
         directory = self.root / run["id"]
         if directory.is_dir():
             for path in directory.iterdir():
@@ -771,8 +777,13 @@ class Store:
         missing = len(ordered) - len(known)
         if run["invocation"] and not latest:
             missing += 1
-        first_start = ordered[0]["started_at"] if ordered else None
-        wait = max(0, round(datetime.fromisoformat(first_start).timestamp() - run["created"])) if first_start else None
+        first_start = None
+        if ordered and ordered[0]["started_at"]:
+            first = ordered[0]
+            first_start = measured_starts.get(first["directory"])
+            if first_start is None:
+                first_start = datetime.fromisoformat(first["started_at"]).timestamp()
+        wait = max(0, round(first_start - run["created"])) if first_start is not None else None
         return {"invocation_started_at": latest.get("started_at"), "invocation_finished_at": latest.get("finished_at"),
                 "invocation_duration_seconds": latest.get("duration_seconds"), "elapsed_seconds": latest.get("duration_seconds"),
                 "pre_invocation_wait_seconds": wait,
@@ -784,9 +795,17 @@ class Store:
                                       else "measured"),
                 "invocations_with_unknown_duration": missing, "invocations": ordered}
 
+    def set_scheduled_wait(self, run_id, reason):
+        if reason not in SCHEDULE_WAIT_REASONS:
+            raise PolicyError("Unknown scheduled waiting reason")
+        self.update("UPDATE runs SET status='scheduled',phase=?,updated=? WHERE id=? "
+                    "AND stop_reason IS NULL AND paused=0 AND invocation IS NULL "
+                    "AND (status!='scheduled' OR phase IS NOT ?)", reason, time.time(), run_id, reason)
+
     def latch(self, run_id, reason):
         with self.tx():
-            if self.update("UPDATE runs SET stop_reason=COALESCE(stop_reason,?),status='stopped',updated=? "
+            if self.update("UPDATE runs SET stop_reason=COALESCE(stop_reason,?),"
+                           "phase=CASE WHEN status='scheduled' THEN NULL ELSE phase END,status='stopped',updated=? "
                            "WHERE id=? AND stop_reason IS NULL", clean(reason, 500), time.time(), run_id):
                 self.event(run_id, "stop", reason)
 
@@ -815,7 +834,8 @@ class Store:
             if run["stop_reason"] or time.time() >= run["deadline"]:
                 raise PolicyError("Run is permanently stopped or past deadline")
             if command == "pause":
-                self.update("UPDATE runs SET paused=1,status='paused' WHERE id=?", run_id)
+                self.update("UPDATE runs SET paused=1,phase=CASE WHEN status='scheduled' THEN NULL ELSE phase END,"
+                            "status='paused' WHERE id=?", run_id)
                 self.event(run_id, "pause", "Operator or Oscar requested pause")
             elif command == "resume":
                 self.update("UPDATE runs SET paused=0,status='ready' WHERE id=? AND paused=1", run_id)
@@ -964,6 +984,8 @@ class Store:
                 "codex_turns": {"entries": [json.loads(row["message"]) for row in timings[:DIAGNOSTIC_LIMIT]],
                                 "more_in_journal": len(timings) > DIAGNOSTIC_LIMIT},
                 "created_at": utc(run["created"]), "deadline": run["manifest"]["deadline"],
+                "start_at": run["manifest"].get("start_at"),
+                "waiting_reason": run["phase"] if run["status"] == "scheduled" else None,
                 "authorised_at": utc(run["created"]), "proposal_created_at": utc(proposal["created"]) if proposal else None,
                 "proposal": proposal["id"] if proposal else None, **self.invocation_timing(run),
                 "stop_reason": run["stop_reason"], "invocation": run["invocation"],
@@ -983,13 +1005,17 @@ class Store:
                                       "ORDER BY id DESC LIMIT 100", run_id)}
 
 
+class LockBusy(PolicyError):
+    """Another controller currently holds a local execution lock."""
+
+
 @contextmanager
 def lock(path):
     with path.open("a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise PolicyError(f"Another controller owns {path.name}") from None
+            raise LockBusy(f"Another controller owns {path.name}") from None
         yield
 
 
@@ -1007,7 +1033,7 @@ def write_atomic(path, data):
 
 class Invocation:
     """One work directory per launch/resume. Phase logging belongs to the controller."""
-    def __init__(self, store, run, mode, mirror=True):
+    def __init__(self, store, run, mode, mirror=True, *, scheduled=False):
         started = time.time()
         self.invoked = time.monotonic()
         self.store = store
@@ -1020,10 +1046,17 @@ class Invocation:
         self.phase = None
         self.started = time.monotonic()
         self.last = self.started
-        with self.store.tx():
-            self.store.update("INSERT INTO invocations (directory,run,started) VALUES (?,?,?)",
-                              str(self.directory), run, started)
-            self.store.update("UPDATE runs SET invocation=? WHERE id=?", str(self.directory), run)
+        try:
+            with self.store.tx():
+                if scheduled:
+                    self.store.assert_open(run)
+                    self.store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=?", run)
+                self.store.update("INSERT INTO invocations (directory,run,started) VALUES (?,?,?)",
+                                  str(self.directory), run, started)
+                self.store.update("UPDATE runs SET invocation=? WHERE id=?", str(self.directory), run)
+        except BaseException:
+            self.handle.close()
+            raise
         self.log(f"Run {run} environment=TEST mode={mode} pid={os.getpid()} work={self.directory}")
 
     def log(self, message):
@@ -1082,6 +1115,10 @@ def render_report(report):
              "", "## Execution timing", "",
              f'- Proposal created — {report["proposal_created_at"] or "No proposal recorded"}',
              f'- Run authorised — {report["authorised_at"]}']
+    if report.get("start_at"):
+        lines.append(f'- Planned start — {report["start_at"]}')
+        if report.get("waiting_reason"):
+            lines.append(f'- Waiting — {report["waiting_reason"].replace("_", " ")}')
     if report["pre_invocation_wait_seconds"] is not None:
         lines.append(f'- Time from authorisation to first invocation — {report["pre_invocation_wait_seconds"]} seconds')
     for item in report["invocations"]:

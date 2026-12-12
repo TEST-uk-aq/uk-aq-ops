@@ -124,7 +124,7 @@ def view(store, run_id, method):
     if method == "status":
         return {key: result[key] for key in ("id", "mode", "status", "phase", "deadline", "stop_reason",
                                              "invocation", "invocation_started_at", "invocation_finished_at",
-                                             "invocation_duration_seconds", "invocation_timing",
+                                             "invocation_duration_seconds", "invocation_timing", "start_at", "waiting_reason",
                                              "usage_mode", "usage_observed_at", "usage")}
     if method == "evidence":
         return {key: result[key] for key in ("evidence", "broker_diagnostics", "operations", "deployed", "git", "git_journal")}
@@ -335,7 +335,9 @@ def main():
         elif args.command == "authorise":
             json_output(approve_proposal(store, args.id, args.sha256, args.capability_evidence))
         elif args.command == "runs":
-            json_output(store.rows("SELECT id,status,deadline,stop_reason FROM runs ORDER BY created DESC LIMIT 100"))
+            json_output(store.rows("SELECT id,status,deadline,stop_reason,json_extract(manifest,'$.start_at') AS start_at,"
+                                   "CASE WHEN status='scheduled' THEN phase END AS waiting_reason "
+                                   "FROM runs ORDER BY created DESC LIMIT 100"))
         elif args.command in {"start", "resume"}:
             if args.command == "resume":
                 store.control(args.run, "resume", {})
