@@ -1,8 +1,10 @@
 """Restricted TEST Git transport and operator-pinned deployment/validation adapters."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import json
 import math
+import os
 from tempfile import TemporaryDirectory
 from pathlib import Path
 import re
@@ -13,8 +15,8 @@ from uuid import uuid4
 from overnight_evidence import EvidenceError, WIRE_LIMIT, validate_query
 from overnight_isolation import capture, minimal_env
 from overnight_policy import (PolicyError, REVISION, canonical, clean, controller_fingerprint, redact, file_hash, keys,
-                              load_json, private_file, relative, contains_secret, evidence_profile, fingerprint, utc)
-from overnight_state import evidence_category
+                              load_json, private_file, relative, contains_secret, evidence_profile, fingerprint, slug, utc)
+from overnight_state import evidence_category, lock
 
 
 AUTHORITY_MARKER = "<!-- uk-aq-overnight-authority: system_docs/overnight_development/contract.md -->"
@@ -107,14 +109,17 @@ class WorkspaceFetchTimeout(TimeoutError):
 
 
 class GitTransport:
-    def __init__(self, home, config, token, tick):
+    def __init__(self, home, config, token, tick, *, store=None):
         self.home, self.config, self.token, self.tick = home, config, token, tick
+        self.store = store
         self.owner = config["test_owner"]
+        self.root = Path(config["repositories_root"])
 
     def url(self, repo):
         return f"https://github.com/{self.owner}/{repo}.git"
 
-    def git(self, directory, *args, remote=False, success=(0,), timeout=45, safe_finish=False, limit=65536, index=None):
+    def git(self, directory, *args, remote=False, success=(0,), timeout=45, safe_finish=False,
+            limit=65536, index=None, local_transfer=False):
         env = minimal_env(self.home)
         if index is not None:
             env["GIT_INDEX_FILE"] = str(index)
@@ -122,6 +127,10 @@ class GitTransport:
                           "core.sshCommand": "/usr/bin/false", "http.followRedirects": "false",
                           "protocol.allow": "never", "protocol.https.allow": "always",
                           "commit.gpgSign": "false", "maintenance.auto": "false", "gc.auto": "0"}
+        if local_transfer:
+            if remote or args[0] != "fetch":
+                raise PolicyError("Local Git transfer is restricted to controller fetches")
+            command_config["protocol.file.allow"] = "always"
         if remote:
             credentials = base64.b64encode(f"x-access-token:{self.token}".encode()).decode()
             command_config["http.https://github.com/.extraHeader"] = f"Authorization: Basic {credentials}"
@@ -161,7 +170,7 @@ class GitTransport:
         except error.HTTPError as exc:
             raise PolicyError(f"GitHub capability request returned HTTP {exc.code}") from None
 
-    def repository_main(self, repo, *, require_push=False):
+    def repository_main(self, repo, *, require_push=False, require_protection=True):
         remote = self.api(f"/repos/{self.owner}/{repo}")
         if (remote.get("full_name", "").casefold() != f"{self.owner}/{repo}".casefold()
                 or remote.get("default_branch") != "main" or remote.get("archived")):
@@ -169,7 +178,7 @@ class GitTransport:
         if require_push and remote.get("permissions", {}).get("push") is not True:
             raise PolicyError("GitHub did not confirm candidate push access")
         main = self.api(f"/repos/{self.owner}/{repo}/branches/main")
-        if main.get("protected") is not True:
+        if require_protection and main.get("protected") is not True:
             raise PolicyError("GitHub does not report main as protected")
         return main.get("commit", {}).get("sha")
 
@@ -177,6 +186,137 @@ class GitTransport:
         output = self.git(directory, "ls-remote", "--refs", self.url(repo), "refs/heads/main", branch_ref,
                           remote=True, timeout=timeout)
         return {ref: sha for sha, ref in (line.split("\t") for line in output.splitlines())}
+
+    def verify_config(self, directory, repo, *, bare=False):
+        gitdir = directory if bare else directory / ".git"
+        if directory.is_symlink() or not gitdir.is_dir() or gitdir.is_symlink():
+            raise PolicyError("Use a dedicated standard clone")
+        for special in ("config", "objects", "objects/info", "objects/pack", "refs", "HEAD", "packed-refs"):
+            item = gitdir / special
+            if item.is_symlink():
+                raise PolicyError("Alternate Git metadata is outside controller scope")
+        if any((gitdir / item).exists() or (gitdir / item).is_symlink() for item in
+               ("config.worktree", "objects/info/alternates", "objects/info/http-alternates",
+                "info/attributes", "info/grafts", "refs/replace", "commondir", "shallow")):
+            raise PolicyError("Alternate Git configuration or object stores are refused")
+        # Read without includes and before running commands against this clone.
+        entries = self.git(self.home, "config", "--file", str(gitdir / "config"), "--no-includes", "--null", "--list")
+        known = {"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
+                 "core.ignorecase", "core.precomposeunicode", "remote.origin.url"}
+        seen = {}
+        for entry in entries.strip("\0").split("\0"):
+            key, _, value = entry.partition("\n")
+            if key not in known or key in seen:
+                raise PolicyError("Unapproved configuration in dedicated Git checkout")
+            seen[key] = value
+        if seen.get("remote.origin.url") != self.url(repo) or seen.get("core.bare") != ("true" if bare else "false"):
+            raise PolicyError("Dedicated checkout remote differs from the operator-authorised TEST repository")
+
+    @staticmethod
+    def private_git_directory(path):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink() or not path.is_dir() or path.stat().st_mode & 0o077 or path.stat().st_uid != os.getuid():
+            raise PolicyError("Use private controller-owned TEST Git directories")
+        return path
+
+    def cache_path(self, repo):
+        return self.root / "cache" / slug(self.owner) / (slug(repo) + ".git")
+
+    @contextmanager
+    def repository_cache(self, repo):
+        location = self.cache_path(repo)
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for path in (self.root, self.root / "cache", location.parent):
+            self.private_git_directory(path)
+        with lock(location.with_suffix(".lock")):
+            if not location.exists() and not location.is_symlink():
+                with TemporaryDirectory(prefix="init-", dir=location.parent) as staging:
+                    initial = Path(staging) / "repo.git"
+                    self.private_git_directory(initial)
+                    self.git(initial, "init", "--bare", "--template=", "--initial-branch=main")
+                    self.git(initial, "config", "--local", "remote.origin.url", self.url(repo))
+                    initial.rename(location)
+            self.private_git_directory(location)
+            self.verify_config(location, repo, bare=True)
+            yield location
+
+    def has_commit(self, directory, revision):
+        if not REVISION.fullmatch(revision or ""):
+            raise PolicyError("Expected an exact TEST Git revision")
+        return self.git(directory, "cat-file", "-t", revision, success=(0, 128), timeout=10) == "commit"
+
+    @staticmethod
+    def cached_ref(revision):
+        if not REVISION.fullmatch(revision or ""):
+            raise PolicyError("Expected an exact TEST Git revision")
+        return "refs/uk-aq/commits/" + revision
+
+    def fetch_objects(self, directory, source, refspec, *, remote, attempts=1, log=lambda _: None):
+        for attempt in range(1, attempts + 1):
+            direction = "Remote TEST Git" if remote else "Local Git"
+            log(f"{direction} object transfer attempt {attempt}/{attempts} (300-second timeout)")
+            try:
+                self.git(directory, "fetch", "--no-tags", "--no-write-fetch-head", "--atomic", source, refspec,
+                         remote=remote, local_transfer=not remote, timeout=300)
+            except TimeoutError:
+                if attempt == attempts:
+                    raise WorkspaceFetchTimeout("Git object transfer exhausted its timeout") from None
+            else:
+                return
+
+    def cache_origin_ref(self, cache, repo, ref, revision, *, attempts=1, log=lambda _: None):
+        pinned = self.cached_ref(revision)
+        if not self.has_commit(cache, revision):
+            self.reuse_retained_object(cache, repo, revision, log)
+            if not self.has_commit(cache, revision):
+                observed = "refs/uk-aq/observed/" + ref.removeprefix("refs/heads/")
+                self.fetch_objects(cache, self.url(repo), f"+{ref}:{observed}",
+                                   remote=True, attempts=attempts, log=log)
+                if self.git(cache, "rev-parse", "--verify", observed) != revision or not self.has_commit(cache, revision):
+                    raise PolicyError(f"TEST branch changed during synchronisation for {repo}. Prepare a fresh proposal")
+        self.git(cache, "update-ref", pinned, revision)
+        return pinned
+
+    def cache_main(self, cache, repo, revision, *, attempts=1, log=lambda _: None):
+        pinned = self.cache_origin_ref(cache, repo, "refs/heads/main", revision, attempts=attempts, log=log)
+        self.git(cache, "update-ref", "refs/heads/main", revision)
+        return pinned
+
+    def reuse_retained_object(self, cache, repo, revision, log):
+        if self.store is None:
+            return
+        retained = self.store.one("""
+            SELECT g.branch
+            FROM experiments e JOIN tasks t ON e.run=t.run AND e.task=t.id
+                 JOIN git_state g ON g.run=e.run AND g.repo=t.repo
+            WHERE t.repo=? AND e.candidate=? AND e.status='retained'
+            ORDER BY e.finished DESC LIMIT 1
+        """, repo, revision)
+        if not retained:
+            return
+        branch = retained["branch"]
+        if not branch.startswith("overnight/"):
+            return
+        parent = self.root / "clones" / repo
+        checkout = parent / slug(branch.removeprefix("overnight/"))
+        if not checkout.is_dir() or parent.is_symlink() or parent.parent.is_symlink():
+            return
+        try:
+            self.verify_config(checkout, repo)
+            if self.has_commit(checkout, revision):
+                self.fetch_objects(cache, str(checkout), f"{revision}:{self.cached_ref(revision)}",
+                                   remote=False, log=log)
+        except (OSError, PolicyError, WorkspaceFetchTimeout):
+            # The historical checkout is optional. The already verified TEST ref is the fallback.
+            log(f"{repo}: could not reuse the retained object for the exact TEST revision")
+
+    def cache_reviewed_commit(self, cache, repo, revision, *, log=lambda _: None):
+        pinned = self.cached_ref(revision)
+        if not self.has_commit(cache, revision):
+            self.fetch_objects(cache, self.url(repo), f"{revision}:{pinned}", remote=True, log=log)
+        if not self.has_commit(cache, revision):
+            raise PolicyError(f"The exact reviewed TEST revision is unavailable for {repo}")
+        self.git(cache, "update-ref", pinned, revision)
 
     def verify_agents(self, directory, repo, revision, spec):
         pins = {"AGENTS.md": spec["agents_sha256"], **spec.get("agents_files", {})}
@@ -209,52 +349,38 @@ class GitTransport:
 
 class Git(GitTransport):
     def __init__(self, store, run, tick, log=lambda _: None):
-        super().__init__(store.root / run["id"], run["config"], require_authority(run), tick)
-        self.store, self.run, self.log = store, run, log
+        super().__init__(store.root / run["id"], run["config"], require_authority(run), tick, store=store)
+        self.run, self.log = run, log
         self.run_id = run["id"]
-        self.root = Path(self.config["repositories_root"])
         self.clone_root = self.root / "clones"
-
-    def verify_config(self, directory, repo):
-        gitdir = directory / ".git"
-        if directory.is_symlink() or not gitdir.is_dir() or gitdir.is_symlink():
-            raise PolicyError("Use a dedicated standard clone")
-        for special in ("config", "objects", "refs", "HEAD"):
-            item = gitdir / special
-            if item.is_symlink():
-                raise PolicyError("Alternate Git metadata is outside controller scope")
-        if any((gitdir / item).exists() or (gitdir / item).is_symlink() for item in
-               ("config.worktree", "objects/info/alternates", "objects/info/http-alternates",
-                "info/attributes", "info/grafts", "refs/replace", "commondir")):
-            raise PolicyError("Alternate Git configuration or object stores are refused")
-        # Read without includes and before running commands against this clone.
-        entries = self.git(self.home, "config", "--file", str(gitdir / "config"), "--no-includes", "--null", "--list")
-        known = {"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
-                 "core.ignorecase", "core.precomposeunicode", "remote.origin.url"}
-        seen = {}
-        for entry in entries.strip("\0").split("\0"):
-            key, _, value = entry.partition("\n")
-            if key not in known or key in seen:
-                raise PolicyError("Unapproved configuration in dedicated Git checkout")
-            seen[key] = value
-        if seen.get("remote.origin.url") != self.url(repo) or seen.get("core.bare") != "false":
-            raise PolicyError("Dedicated checkout remote differs from the operator-authorised TEST repository")
 
     def docs(self, name):
         path = relative(name)
         if not path.parts or path.parts[0] not in {"system_docs", "plans"} or path.suffix.lower() != ".md":
             raise PolicyError("Only pinned System Docs Markdown is available")
+        repo = self.config["docs_repo"]
         directory = Path(self.config["docs_checkout"])
-        if not directory.is_dir() or not (directory / ".git").is_dir():
-            raise PolicyError("Authoritative System Docs checkout is unavailable")
-        remote = self.git(directory, "config", "--local", "--no-includes", "--get", "remote.origin.url")
-        if remote != self.url(self.config["docs_repo"]):
-            raise PolicyError("Authoritative System Docs checkout has an unexpected origin")
         revision = self.run["manifest"]["docs_revision"]
-        return {"path": name, "revision": revision, "text": redact(self.git(directory, "show", f"{revision}:{path}"))}
+        if directory == self.cache_path(repo):
+            with self.repository_cache(repo) as cache:
+                if not self.has_commit(cache, revision):
+                    main = self.repository_main(repo, require_protection=False)
+                    self.cache_main(cache, repo, main, attempts=2, log=self.log)
+                    self.cache_reviewed_commit(cache, repo, revision, log=self.log)
+                body = self.git(cache, "show", f"{revision}:{path}")
+        else:
+            if not directory.is_dir() or not (directory / ".git").is_dir():
+                raise PolicyError("Authoritative System Docs checkout is unavailable")
+            remote = self.git(directory, "config", "--local", "--no-includes", "--get", "remote.origin.url")
+            if remote != self.url(repo):
+                raise PolicyError("Authoritative System Docs checkout has an unexpected origin")
+            body = self.git(directory, "show", f"{revision}:{path}")
+        return {"path": name, "revision": revision, "text": redact(body)}
 
     def prepare(self, repo):
-        spec = self.run["manifest"]["repos"][repo]
+        spec = self.run["manifest"]["repos"].get(repo)
+        if not spec or repo.casefold() == self.config["docs_repo"].casefold():
+            raise PolicyError("Repository is outside this run's authorised workspace scope")
         branch = spec["branch"]
         branch_ref = "refs/heads/" + branch
         self.clone_root.mkdir(mode=0o700, exist_ok=True)
@@ -278,8 +404,10 @@ class Git(GitTransport):
             self.git(directory, "init", "--template=", "--initial-branch=main")
             self.git(directory, "config", "--local", "remote.origin.url", self.url(repo))
         self.verify_config(directory, repo)
-        self.repository_main(repo)
+        pinned = spec.get("baseline_revision")
+        require_push = bool(pinned and "push" in spec["git"])
         if row:
+            self.repository_main(repo, require_push=require_push)
             if self.git(directory, "symbolic-ref", "HEAD") != branch_ref:
                 raise PolicyError("Dedicated checkout is no longer on its authorised branch")
             self.verify_agents(directory, repo, row["head"], spec)
@@ -288,35 +416,32 @@ class Git(GitTransport):
             raise PolicyError("Dedicated clone has existing changes requiring operator review")
         remote_main = "refs/remotes/origin/main"
         remote_branch = "refs/remotes/origin/" + branch
-        refs = self.remote_refs(directory, repo, branch_ref)
-        if not REVISION.fullmatch(refs.get("refs/heads/main", "")):
-            raise PolicyError("Could not establish a TEST main baseline")
-        pinned = spec.get("baseline_revision")
-        if pinned and (refs["refs/heads/main"] != pinned or branch_ref in refs):
-            raise PolicyError("The reviewed TEST main or unused candidate branch changed before checkout")
-        refspecs = [f"+refs/heads/main:{remote_main}"]
-        if branch_ref in refs:
-            refspecs.append(f"+{branch_ref}:{remote_branch}")
-        # A fresh checkout can need the entire repository history. A timed-out
-        # read-only fetch is safe to retry after capture terminates its process
-        # group. Admission continues to enforce deadline, pause and allowance.
-        for attempt in (1, 2):
-            self.tick()
-            self.log(f"{repo}: Git fetch attempt {attempt}/2 (300-second timeout)")
-            try:
-                self.git(directory, "fetch", "--no-tags", self.url(repo), *refspecs,
-                         remote=True, timeout=300)
-            except TimeoutError:
-                self.log(f"{repo}: Git fetch attempt {attempt}/2 timed out")
-                if attempt == 2:
-                    raise WorkspaceFetchTimeout(f"{repo}: Git fetch timed out on both attempts") from None
-            else:
-                self.log(f"{repo}: Git fetch complete")
-                break
-        main_revision = self.git(directory, "rev-parse", remote_main)
-        if pinned and main_revision != pinned:
-            raise PolicyError("TEST main changed during checkout. Prepare and approve a fresh proposal")
-        head = self.git(directory, "rev-parse", remote_branch) if branch_ref in refs else main_revision
+        with self.repository_cache(repo) as cache:
+            current = self.repository_main(repo, require_push=require_push)
+            refs = self.remote_refs(directory, repo, branch_ref)
+            main = refs.get("refs/heads/main", "")
+            if not REVISION.fullmatch(main):
+                raise PolicyError("Could not establish a TEST main baseline")
+            if pinned and (main != pinned or current != pinned or branch_ref in refs):
+                raise PolicyError("The reviewed TEST main or unused candidate branch changed before checkout")
+            remote_head = refs.get(branch_ref)
+            checked_refs = [(self.cache_main(cache, repo, main, attempts=2, log=self.log), remote_main, main)]
+            self.verify_agents(cache, repo, main, spec)
+            if remote_head is not None:
+                cache_ref = self.cache_origin_ref(cache, repo, branch_ref, remote_head, attempts=2, log=self.log)
+                self.verify_agents(cache, repo, remote_head, spec)
+                checked_refs.append((cache_ref, remote_branch, remote_head))
+            for cache_ref, destination, revision in checked_refs:
+                if self.has_commit(directory, revision):
+                    self.git(directory, "update-ref", destination, revision)
+                else:
+                    self.fetch_objects(directory, str(cache), f"+{cache_ref}:{destination}", remote=False,
+                                       attempts=2, log=self.log)
+                if self.git(directory, "rev-parse", "--verify", destination) != revision:
+                    raise PolicyError("Workspace copy differs from the authorised TEST revision")
+        main_revision = main
+        head = remote_head or main_revision
+        self.store.event(self.run_id, "git_cache", f"{repo}: prepared workspace from cached TEST baseline {main_revision}")
         self.verify_agents(directory, repo, main_revision, spec)
         self.verify_agents(directory, repo, head, spec)
         base = self.git(directory, "merge-base", main_revision, head) if branch_ref in refs else main_revision
@@ -332,6 +457,23 @@ class Git(GitTransport):
         self.store.update("INSERT INTO git_state (run,repo,branch,baseline,head,pushed) VALUES (?,?,?,?,?,?)",
                           self.run_id, repo, branch, base, head, head if branch_ref in refs else None)
         return directory
+
+    def cache_retained(self, workspace, revision):
+        repo = workspace.task["repo"]
+        spec = self.run["manifest"]["repos"][repo]
+        self.verify_config(workspace.path, repo)
+        branch = "refs/heads/" + spec["branch"]
+        if self.git(workspace.path, "rev-parse", "--verify", branch) != revision:
+            raise PolicyError("Retained history differs from the authorised branch head")
+        with self.repository_cache(repo) as cache:
+            pinned = self.cached_ref(revision)
+            if not self.has_commit(cache, revision):
+                self.fetch_objects(cache, str(workspace.path), f"{revision}:{pinned}", remote=False, log=self.log)
+            if not self.has_commit(cache, revision):
+                raise PolicyError("Retained candidate copy could not be verified")
+            retained = f"refs/uk-aq/retained/{slug(self.run_id)}/{revision}"
+            self.git(cache, "update-ref", retained, revision)
+        self.store.event(self.run_id, "git_cache", f"{repo}: retained exact candidate {revision} in the local cache")
 
     def state(self, repo):
         return self.store.one("SELECT * FROM git_state WHERE run=? AND repo=?", self.run_id, repo)

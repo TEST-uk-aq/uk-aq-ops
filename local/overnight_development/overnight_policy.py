@@ -482,7 +482,7 @@ def evidence_profile(spec):
         raise PolicyError("Evidence installation or private binding is unavailable") from None
 
 
-def validate_manifest(manifest, config, root):
+def validate_manifest(manifest, config, root, *, provisional=False):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
                     "max_tasks", "repos", "operations", "tasks", "exclusions"),
          ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256"))
@@ -494,7 +494,9 @@ def validate_manifest(manifest, config, root):
         raise PolicyError("The proposal's installed controller source pin changed")
     if "reasoning_effort" in manifest:
         reasoning_effort(manifest["reasoning_effort"])
-    if manifest["mode"] == "overnight" and (not config.get("docs_checkout") or not REVISION.fullmatch(manifest.get("docs_revision", ""))):
+    if manifest["mode"] == "overnight" and (
+        (not provisional and not config.get("docs_checkout")) or not REVISION.fullmatch(manifest.get("docs_revision", ""))
+    ):
         raise PolicyError("Pin an authoritative TEST System Docs revision and configure its checkout")
     if deadline(manifest["deadline"]) <= time.time():
         raise PolicyError("Deadline has already passed")
@@ -551,7 +553,7 @@ def validate_manifest(manifest, config, root):
             slug(branch.removeprefix("overnight/"))
             if not {"branch", "commit"} <= set(spec["git"]):
                 raise PolicyError("Overnight repositories require explicit local branch and commit authority")
-            if not re.fullmatch(r"[0-9a-f]{64}", spec.get("agents_sha256", "")):
+            if (not provisional or "agents_sha256" in spec) and not re.fullmatch(r"[0-9a-f]{64}", spec.get("agents_sha256", "")):
                 raise PolicyError("Pin the reviewed AGENTS.md with agents_sha256")
             agents_files = spec.get("agents_files", {})
             if not isinstance(agents_files, dict) or len(agents_files) > 60:

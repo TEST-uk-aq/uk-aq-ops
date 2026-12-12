@@ -15,9 +15,10 @@ from overnight_isolation import verify_isolation
 from overnight_policy import (PolicyError, clean, integer, keys, load_json, private_dir, rate_observation,
                               slug, text, validate_config, validate_manifest)
 from overnight_runner import Runner
-from overnight_proposals import authorise, propose, summary as proposal_summary
+from overnight_proposals import propose, summary as proposal_summary
 from overnight_preparation import (
-    Operator, bind_launched, bind_oscar, capability_review, launch_run, objective_page, preflight, prepare_run, read_object,
+    Operator, approve_proposal, bind_launched, bind_oscar, capability_review, launch_run, objective_page, preflight,
+    prepare_run, read_object,
     reviewed_objectives,
 )
 from overnight_state import Store, lock, render_report
@@ -332,7 +333,7 @@ def main():
         elif args.command == "proposal":
             json_output(proposal_summary(store, args.id))
         elif args.command == "authorise":
-            json_output(authorise(store, args.id, args.sha256, args.capability_evidence))
+            json_output(approve_proposal(store, args.id, args.sha256, args.capability_evidence))
         elif args.command == "runs":
             json_output(store.rows("SELECT id,status,deadline,stop_reason FROM runs ORDER BY created DESC LIMIT 100"))
         elif args.command in {"start", "resume"}:

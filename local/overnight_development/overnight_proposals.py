@@ -14,8 +14,30 @@ from overnight_policy import (LONDON, PolicyError, REVISION, SHARED_FINDINGS, SH
 from overnight_state import lock, write_atomic
 
 
-def catalogue_review(config, catalogue, root):
-    """Resolve fingerprints from already selected local executable files and reviewed commits."""
+def reviewed_instruction_pins(checkout, review, root):
+    revision = review["revision"]
+    if not REVISION.fullmatch(revision):
+        raise PolicyError("Provide the exact commit whose repository instructions the operator reviewed")
+    paths = review.get("paths", [])
+    if not isinstance(paths, list) or len(paths) > 60:
+        raise PolicyError("Use up to 60 reviewed instruction paths")
+    env = minimal_env(root)
+    hashes = {}
+    for item in ["AGENTS.md", *paths]:
+        path = relative(item)
+        if path.name not in {"AGENTS.md", "AGENTS.override.md"}:
+            raise PolicyError("Review may pin only repository instruction files")
+        code, body = capture(["/usr/bin/git", "cat-file", "blob", f"{revision}:{path}"],
+                             checkout, env, 10, limit=65_536, structured=True)
+        if code or len(body) > 65_536:
+            raise PolicyError(f"Could not read pinned instructions: {path}")
+        hashes[str(path)] = hashlib.sha256(body).hexdigest()
+    root_pin = hashes.pop("AGENTS.md")
+    return {"agents_sha256": root_pin, "agents_files": hashes}
+
+
+def catalogue_review(config, catalogue, root, *, cache=False):
+    """Resolve trusted local adapters and retain the reviewed instruction identities."""
     keys(catalogue, ("defaults", "repositories", "operations"), ("objectives",))
     if not isinstance(catalogue["repositories"], dict) or not isinstance(catalogue["operations"], dict):
         raise PolicyError("Catalogue repositories and operations must be named objects")
@@ -25,30 +47,24 @@ def catalogue_review(config, catalogue, root):
         if "review" not in entry:
             continue
         review = entry["review"]
-        keys(review, ("checkout", "revision"), ("paths",))
+        keys(review, ("revision",), ("checkout", "paths"))
+        if cache:
+            review.pop("checkout", None)
+            continue
+        if "checkout" not in review:
+            raise PolicyError("Use the automatic preparation workflow for reviewed repositories without a legacy checkout")
         repo = Path(review["checkout"]).expanduser().resolve(strict=True)
-        if not REVISION.fullmatch(review["revision"]):
-            raise PolicyError("Provide the exact commit whose repository instructions the operator reviewed")
         env = minimal_env(root)
         code, remote = capture(["/usr/bin/git", "config", "--local", "--no-includes", "--get", "remote.origin.url"],
                                repo, env, 10)
         if code or remote.decode().strip() != f'https://github.com/{config["test_owner"]}/{name}.git':
             raise PolicyError(f"Unexpected TEST origin for instruction review of {name}")
-        policy = entry["policy"]
-        hashes = {}
-        for item in ["AGENTS.md", *review.get("paths", [])]:
-            path = relative(item)
-            if path.name not in {"AGENTS.md", "AGENTS.override.md"}:
-                raise PolicyError("Review may pin only repository instruction files")
-            code, body = capture(["/usr/bin/git", "cat-file", "blob", f'{review["revision"]}:{path}'],
-                                 repo, env, 10, limit=65_536, structured=True)
-            if code or len(body) > 65_536:
-                raise PolicyError(f"Could not read pinned instructions for {name}: {path}")
-            hashes[str(path)] = hashlib.sha256(body).hexdigest()
+        pins = reviewed_instruction_pins(repo, review, root)
         review["checkout"] = str(repo)
-        policy["agents_sha256"] = hashes.pop("AGENTS.md")
-        if hashes:
-            policy["agents_files"] = hashes
+        policy = entry["policy"]
+        policy["agents_sha256"] = pins["agents_sha256"]
+        if pins["agents_files"]:
+            policy["agents_files"] = pins["agents_files"]
     for name, op in catalogue["operations"].items():
         slug(name)
         path = Path(op["adapter"]).expanduser().resolve(strict=True)
@@ -59,9 +75,9 @@ def catalogue_review(config, catalogue, root):
     return catalogue
 
 
-def resolve_catalogue(store, config, catalogue):
+def resolve_catalogue(store, config, catalogue, *, cache=False):
     config = validate_config(deepcopy(config), store.root, fill_tool_hashes=True)
-    catalogue = catalogue_review(config, deepcopy(catalogue), store.root)
+    catalogue = catalogue_review(config, deepcopy(catalogue), store.root, cache=cache)
     return config, catalogue
 
 
@@ -71,7 +87,7 @@ def propose(store, config, catalogue, request):
     return save_proposal(store, config, catalogue, manifest)
 
 
-def compile_manifest(config, catalogue, request, root):
+def compile_manifest(config, catalogue, request, root, *, provisional=False):
     keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort"))
     defaults = catalogue["defaults"]
     keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
@@ -124,7 +140,7 @@ def compile_manifest(config, catalogue, request, root):
     if not isinstance(requested_ops, list) or any(name not in catalogue["operations"] for name in requested_ops):
         raise PolicyError("Select approved operation names")
     manifest["operations"] = {name: catalogue["operations"][name] for name in requested_ops}
-    return validate_manifest(manifest, config, root)
+    return validate_manifest(manifest, config, root, provisional=provisional)
 
 
 def save_proposal(store, config, catalogue, manifest, *, ident=None, preflight=None):

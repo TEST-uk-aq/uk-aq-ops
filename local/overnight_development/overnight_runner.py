@@ -1243,6 +1243,14 @@ class Runner:
                 self.set_context(task, {"prior_experiment": status, "summary": bounded_finding(detail["summary"], 600),
                                         "next_action": bounded_finding(detail.get("next_action", ""), 600),
                                         "outstanding_criteria": outstanding})
+        if status == "retained" and self.git and changed:
+            try:
+                self.git.cache_retained(work, revision)
+            except (PolicyError, OSError, TimeoutError) as exc:
+                # Retention is already durable in the isolated checkout and controller journal.
+                message = f'{task["repo"]}: retained candidate cache copy unavailable ({clean(exc, 350)})'
+                self.store.event(self.id, "git_cache", message)
+                self.log.log(message)
         if task_status is None:
             self.workspace = Workspace(self.store, self.run, task, work.path, self.local_check_progress)
             baseline = self.git.state(task["repo"])["head"] if self.git else "local workspace after prior experiment"

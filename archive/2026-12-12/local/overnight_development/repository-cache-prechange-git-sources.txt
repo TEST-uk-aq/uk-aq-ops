@@ -1,0 +1,9 @@
+Exact pre-cache sources at TEST Ops 860a4020d5e61c075f83bba2923a744adcea7f34
+
+Existing same-day archive copies are retained. These Git blobs identify the exact later pre-change source.
+
+95d0284de06eaca006f47de0711767a91d85f599  local/overnight_development/overnight_policy.py
+a82fc0f5d68ae5adf9704b8bb164226798781aa6  local/overnight_development/overnight_proposals.py
+5a3a29aaa659442ee90e8d1cd462a0e6f1433583  local/overnight_development/overnight_remote.py
+19d6f89ed3551c0044439518de68d0889cd692ba  local/overnight_development/overnight_runner.py
+1c997923659fed74a3ae3e868dcb49464dd95c65  local/overnight_development/overnight.py

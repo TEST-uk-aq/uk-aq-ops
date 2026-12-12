@@ -20,7 +20,9 @@ from overnight_policy import (
     private_dir, private_file, rate_observation, reasoning_effort, slug, text, usage_available, usage_stop,
     utc, validate_manifest,
 )
-from overnight_proposals import authorise, compile_manifest, resolve_catalogue, save_proposal, summary
+from overnight_proposals import (
+    authorise, compile_manifest, resolve_catalogue, reviewed_instruction_pins, save_proposal, summary,
+)
 from overnight_remote import (
     GitTransport, capability_requirements, evidence_authority, require_authority, reviewed_checks, scoped_git_token,
 )
@@ -231,7 +233,7 @@ def record_invocation(root, action):
         thread.start()
         code = 1
         try:
-            yield report, directory
+            yield report, directory, log
             code = 0
         except Exception as exc:
             reason = clean(exc, 500)
@@ -252,8 +254,12 @@ def record_invocation(root, action):
             log(f"Finished {action} exit={code} elapsed={elapsed}s report={directory / 'report.json'}")
 
 
-def transport(store, config):
-    return GitTransport(store.root, config, scoped_git_token(config), lambda **_: None)
+def transport(store, config, until):
+    def tick(**_):
+        if time.time() >= until:
+            raise PolicyError("Deadline has already passed")
+
+    return GitTransport(store.root, config, scoped_git_token(config), tick, store=store)
 
 
 def repository_baseline(git, name, spec):
@@ -262,19 +268,25 @@ def repository_baseline(git, name, spec):
     refs = git.remote_refs(git.home, name, branch_ref, timeout=10)
     if not REVISION.fullmatch(main or "") or refs.get("refs/heads/main") != main or branch_ref in refs:
         raise PolicyError(f"TEST main moved or the candidate branch is already present for {name}")
-    clone = Path(git.config["repositories_root"]) / "clones" / name / spec["branch"].split("/")[1]
+    clone = git.root / "clones" / name / spec["branch"].split("/")[1]
     if clone.exists() or clone.is_symlink():
         raise PolicyError(f"A dedicated checkout already exists for {name}")
+    if spec.get("baseline_revision", main) != main:
+        raise PolicyError(f"TEST main changed for {name}. Prepare a fresh proposal")
     return main
 
 
-def verify_docs(git, config, manifest):
-    checkout = Path(config["docs_checkout"])
-    origin = git.git(checkout, "config", "--local", "--no-includes", "--get", "remote.origin.url")
-    if origin != git.url(config["docs_repo"]):
-        raise PolicyError("Authoritative System Docs checkout has an unexpected TEST origin")
+def verify_docs(git, manifest, *, synchronise=False, progress=lambda _: None):
+    repo = git.config["docs_repo"]
+    progress(f"Checking exact System Docs revision in TEST repository {repo}")
     revision = manifest["docs_revision"]
-    git.git(checkout, "cat-file", "-e", f"{revision}:system_docs/overnight_development/contract.md", timeout=10)
+    with git.repository_cache(repo) as cache:
+        main = git.repository_main(repo, require_protection=False)
+        if synchronise or not git.has_commit(cache, revision):
+            git.cache_main(cache, repo, main, log=progress)
+        git.cache_reviewed_commit(cache, repo, revision, log=progress)
+        git.git(cache, "cat-file", "-e", f"{revision}:system_docs/overnight_development/contract.md", timeout=10)
+    return str(git.cache_path(repo))
 
 
 def review_fields(config, capabilities, source, *, needs_git):
@@ -304,12 +316,17 @@ def requires_evidence(manifest):
 
 
 def prepare_run(store, operator, request):
-    with record_invocation(store.root, "prepare-run") as (log, directory):
-        config, catalogue = resolve_catalogue(store, operator.controller_config(), operator.catalogue())
+    with record_invocation(store.root, "prepare-run") as (log, directory, progress):
+        config, catalogue = operator.controller_config(), operator.catalogue()
+        needs_git = catalogue["defaults"]["mode"] == "overnight"
+        if needs_git:
+            # Managed Git caches supersede the optional legacy documents checkout.
+            config.pop("docs_checkout", None)
+        config, catalogue = resolve_catalogue(store, config, catalogue, cache=needs_git)
         ident = uuid4().hex
         log["stage"] = "validating_request"
         compiled = compile_request(catalogue, request, ident)
-        manifest = compile_manifest(config, catalogue, compiled, store.root)
+        manifest = compile_manifest(config, catalogue, compiled, store.root, provisional=needs_git)
         until = deadline(manifest["deadline"])
         if manifest["usage"]["mode"] != "required" or until > time.time() + 7 * 86400:
             raise PolicyError("Use included allowance monitoring and a deadline within seven days")
@@ -321,26 +338,27 @@ def prepare_run(store, operator, request):
         except FileNotFoundError:
             raise PolicyError("Dedicated overnight sign-in is missing. Run the local login preflight") from None
         verify_isolation(store.root)
-        needs_git = manifest["mode"] == "overnight"
         baselines = {}
         if needs_git:
-            log["stage"] = "checking_test_sources"
-            git = transport(store, config)
-            verify_docs(git, config, manifest)
+            log["stage"] = "synchronising_test_sources"
+            git = transport(store, config, until)
             for name, spec in manifest["repos"].items():
-                main = repository_baseline(git, name, spec)
                 review = catalogue["repositories"][name].get("review")
-                if not review:
-                    raise PolicyError(f"Configure the reviewed instructions checkout for {name}")
-                checkout = Path(review["checkout"])
-                try:
-                    git.git(checkout, "cat-file", "-e", main + "^{commit}", timeout=10)
-                except PolicyError:
-                    raise PolicyError(f"Update the reviewed TEST checkout for {name} to include {main}") from None
-                git.verify_agents(checkout, name, main, spec)
-                if spec.get("baseline_revision", main) != main:
-                    raise PolicyError(f"The catalogue baseline for {name} differs from current TEST main")
+                if not review or not REVISION.fullmatch(review["revision"]):
+                    raise PolicyError(f"Pin the operator-reviewed instruction revision for {name}")
+                progress(f"Synchronising reviewed TEST repository {name}")
+                with git.repository_cache(name) as cache:
+                    main = repository_baseline(git, name, spec)
+                    progress(f"{name}: observed TEST main {main}")
+                    git.cache_main(cache, name, main, log=progress)
+                    git.cache_reviewed_commit(cache, name, review["revision"], log=progress)
+                    pins = reviewed_instruction_pins(cache, review, store.root)
+                    if any(spec.get(key, value) != value for key, value in pins.items()):
+                        raise PolicyError(f"Catalogue instruction fingerprints disagree with the reviewed commit for {name}")
+                    spec.update(pins)
+                    git.verify_agents(cache, name, main, spec)
                 spec["baseline_revision"] = baselines[name] = main
+            config["docs_checkout"] = verify_docs(git, manifest, synchronise=True, progress=progress)
         validate_manifest(manifest, config, store.root)
         capability = fingerprint([config, catalogue])
         expected = review_fields(config, capability, source, needs_git=needs_git)
@@ -462,8 +480,35 @@ def bind_oscar(store, operator, run_id, *, activate=True):
     return "staged"
 
 
+def recheck_sources(store, config, manifest, until, *, progress=lambda _: None):
+    git = transport(store, config, until)
+    for name, spec in manifest["repos"].items():
+        progress(f"Rechecking pinned TEST repository {name}")
+        with git.repository_cache(name) as cache:
+            main = repository_baseline(git, name, spec)
+            git.cache_main(cache, name, main, log=progress)
+            git.verify_agents(cache, name, main, spec)
+    if config["docs_checkout"] == str(git.cache_path(config["docs_repo"])):
+        verify_docs(git, manifest, progress=progress)
+
+
+def approve_proposal(store, ident, digest, evidence):
+    row = store.one("SELECT config,manifest,sha256,run FROM proposals WHERE id=?", ident)
+    if row and not row["run"] and row["sha256"] == digest and store.one(
+            "SELECT 1 FROM proposal_preflights WHERE proposal=?", ident):
+        _, config, manifest = exact_proposal(store, ident, digest)
+        if manifest["mode"] == "overnight":
+            with record_invocation(store.root, "authorise-proposal") as (log, _, progress):
+                log["proposal"] = ident
+                recheck_sources(store, config, manifest, deadline(manifest["deadline"]), progress=progress)
+                result = authorise(store, ident, digest, evidence)
+                log.update(result)
+                return result
+    return authorise(store, ident, digest, evidence)
+
+
 def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
-    with record_invocation(store.root, "launch-run") as (log, _), lock(store.root / "initial-launch.lock"):
+    with record_invocation(store.root, "launch-run") as (log, _, progress), lock(store.root / "initial-launch.lock"):
         row, config, manifest = exact_proposal(store, ident, digest)
         until = deadline(manifest["deadline"])
         if until <= time.time():
@@ -478,10 +523,7 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
                 raise PolicyError("This run already started. Use the controller's ordinary recovery commands")
         with lock(store.root / "controller.lock"):
             if manifest["mode"] == "overnight":
-                git = transport(store, config)
-                for name, spec in manifest["repos"].items():
-                    if repository_baseline(git, name, spec) != spec["baseline_revision"]:
-                        raise PolicyError(f"TEST main changed for {name}. Prepare a fresh proposal")
+                recheck_sources(store, config, manifest, until, progress=progress)
             fields = review_fields(config, row["capabilities"], manifest["controller_sha256"],
                                    needs_git=manifest["mode"] == "overnight")
             review_path = operator.review_path if requires_evidence(manifest) else None
