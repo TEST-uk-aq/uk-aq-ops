@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -172,8 +172,13 @@ async function fixture(t, { canonical = partitions, latest = canonical, extra = 
     r2: {}, assertOwned: origin.assertOwned, assertMutationOwnership: true, getObject: ({ key }) => origin.get(key),
     putConditional: origin.putConditional,
   });
-  const build = (selection = selectedAll) => buildRetirementPlan({
-    origin, selection, archiveRoot, reason: "Retire approved historical observations", writerSha, writerWorktreeSha256,
+  const build = (selection = selectedAll, reason = "Retire approved historical observations") => buildRetirementPlan({
+    origin, selection, archiveRoot, reason, writerSha, writerWorktreeSha256,
+  });
+  const journalPath = envelope => path.join(journalDirectory, `retirement-${envelope.approvedSha256}.jsonl`);
+  const recover = (envelope, options = {}) => buildRetirementPlan({
+    origin, writerSha, writerWorktreeSha256, recovery: { journal_path: journalPath(envelope),
+      source_sha256: envelope.approvedSha256, settlement_evidence: "Verified previous writes settled", ...options },
   });
   const verify = envelope => verifyRetirement({ origin, envelope, approvedSha256: envelope.approvedSha256 });
   const apply = (envelope, options = {}) => applyRetirement({
@@ -182,9 +187,8 @@ async function fixture(t, { canonical = partitions, latest = canonical, extra = 
     operationIdentity: v3PublicationOperation({ owner: "fixture", runId: "run", nonce: "locked", writerGitSha: writerSha }),
     lockEvidence: { backend_pid: 123 }, ...options,
   });
-  const journal = async envelope => (await readFile(path.join(journalDirectory,
-    `retirement-${envelope.approvedSha256}.jsonl`), "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  return { archiveRoot, archive, origin, objects, set, state, writes, hooks, controlTransitions, build, verify, apply, journal,
+  const journal = async envelope => (await readFile(journalPath(envelope), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  return { archiveRoot, archive, origin, objects, set, state, writes, hooks, controlTransitions, build, verify, apply, journal, journalPath, recover,
     loseLock: () => { owned = false; } };
 }
 
@@ -473,4 +477,146 @@ test("successful per-key DELETE acknowledgement still requires independent HEAD 
   assert.ok((await f.verify(plan)).outstanding.includes(key));
   const outcome = (await f.journal(plan)).at(-2).outcomes.find(outcome => outcome.key === key);
   assert.deepEqual(outcome, { key, status: "uncertain", absent: false });
+});
+
+for (const tracking of [false, true]) {
+  test(`recovery completes partial ancestor cleanup in ${tracking ? "tracked" : "untracked"} strict mode`, async t => {
+    const f = await fixture(t);
+    if (tracking) await f.state.acceptBaseline(null, await f.state.pin(), "b".repeat(64));
+    f.origin.tracking = tracking;
+    const original = await f.build();
+    const days = original.report.intended_deletes.filter(item => item.kind === "day");
+    assert.equal(days.length, 2);
+    f.hooks.failDeletes = keys => keys.includes(days[0].key) ? [days[0].key] : [];
+    await assert.rejects(f.apply(original), /did not verify absence/);
+    assert.ok(f.objects.has(days[0].key));
+    assert.ok(!f.objects.has(days[1].key));
+    const ordinary = await f.build();
+    assert.ok(ordinary.report.blockers.some(item => item.key === days[0].key && item.reason === "uncommitted_day_manifest_in_selected_dates"));
+    if (tracking) {
+      await assert.rejects(verifyBaseline({ state: f.state, getObject: ({ key }) => f.origin.get(key),
+        prior: await f.state.inspect(), settlement: "reviewed", scoped: true }), /canonical manifest outside the committed catalogue/);
+    }
+    const writes = f.writes.length;
+    const extraDay = buildHistoryV2DayManifestKey(prefix, "2026-04-05");
+    f.set(extraDay, f.objects.get(days[0].key).body);
+    await assert.rejects(f.recover(original), /protected inventory drift/);
+    f.objects.delete(extraDay);
+    const originalDay = f.objects.get(days[0].key);
+    f.set(days[0].key, "different ancestor bytes");
+    await assert.rejects(f.recover(original), /Scheduled cleanup identity changed/);
+    f.objects.set(days[0].key, originalDay);
+    await assert.rejects(f.recover(original, { source_sha256: "0".repeat(64) }), /approval digest/);
+    const recovered = await f.recover(original);
+    assert.equal(f.writes.length, writes);
+    assert.notEqual(recovered.approvedSha256, original.approvedSha256);
+    assert.deepEqual(recovered.report.intended_puts, []);
+    assert.ok(recovered.report.intended_deletes.some(item => item.key === days[0].key));
+    assert.ok(!recovered.report.intended_deletes.some(item => item.key === days[1].key));
+    await assert.rejects(f.apply(recovered, { executionApproval: "" }), /Explicit reviewed execution approval/);
+    await appendFile(f.journalPath(original), '{"event":"torn');
+    await assert.rejects(f.apply(recovered), /Stale approved plan/);
+    f.hooks.failDeletes = undefined;
+    const fresh = await f.recover(original);
+    assert.ok((await f.apply(fresh)).ok);
+    assert.ok((await f.verify(fresh)).ok);
+    if (tracking) assert.equal((await f.state.inspect()).value.state, "clean");
+    const baseline = await verifyBaseline({ state: f.state, getObject: ({ key }) => f.origin.get(key),
+      prior: await f.state.inspect(), settlement: "reviewed" });
+    assert.equal(baseline.proof.closure_coverage, "generation");
+    assert.deepEqual((await f.build()).report.intended_deletes, []);
+  });
+
+  test(`recovery conditionally publishes missing latest with final canonical authority in ${tracking ? "tracked" : "untracked"} strict mode`, async t => {
+    const f = await fixture(t);
+    if (tracking) await f.state.acceptBaseline(null, await f.state.pin(), "b".repeat(64));
+    f.origin.tracking = tracking;
+    const original = await f.build();
+    f.hooks.beforePut = ({ key }) => {
+      if (key === latestKey) throw Object.assign(new Error("conditional conflict"), { code: "R2_PRECONDITION_FAILED" });
+    };
+    await assert.rejects(f.apply(original), /conditional conflict/);
+    const latestBefore = f.objects.get(latestKey);
+    f.set(latestKey, "unexpected latest");
+    await assert.rejects(f.recover(original));
+    f.objects.set(latestKey, latestBefore);
+    const recovered = await f.recover(original);
+    assert.deepEqual(recovered.report.intended_puts.map(item => item.key), [latestKey]);
+    f.hooks.beforePut = ({ key, if_match }) => {
+      if (key === latestKey) assert.equal(if_match, latestBefore.etag);
+    };
+    assert.ok((await f.apply(recovered)).ok);
+    assert.ok((await f.verify(recovered)).ok);
+  });
+}
+
+test("recovery closes a still-dirty control after settled cleanup without new object mutations", async t => {
+  const f = await fixture(t);
+  await f.state.acceptBaseline(null, await f.state.pin(), "b".repeat(64));
+  f.origin.tracking = true;
+  const original = await f.build();
+  f.hooks.beforePut = ({ key, body }) => {
+    if (key === controlKey && JSON.parse(body).state === "clean") {
+      throw Object.assign(new Error("uncertain clean write"), { code: "R2_WRITE_AMBIGUOUS" });
+    }
+  };
+  await assert.rejects(f.apply(original), /uncertain clean write/);
+  assert.equal((await f.verify(original)).physical_absence, true);
+  const recovered = await f.recover(original);
+  assert.deepEqual(recovered.report.intended_deletes, []);
+  assert.deepEqual(recovered.report.intended_puts, []);
+  const writes = f.writes.length;
+  f.hooks.beforePut = undefined;
+  assert.ok((await f.apply(recovered)).ok);
+  assert.deepEqual(f.writes.slice(writes), [controlKey, controlKey, controlKey]);
+  assert.ok((await f.verify(recovered)).ok);
+});
+
+test("recovery permits a fresh ordinary PLAN after a settled pre-mutation stop", async t => {
+  const f = await fixture(t);
+  const original = await f.build();
+  f.hooks.beforePut = () => { throw new Error("stopped before dispatch"); };
+  await assert.rejects(f.apply(original), /stopped before dispatch/);
+  assert.deepEqual(f.writes, []);
+  await assert.rejects(f.recover(original), /incomplete canonical publication/);
+  const fresh = await f.build(selectedAll, "Retirement reapproved after verified pre-dispatch settlement");
+  f.hooks.beforePut = undefined;
+  assert.ok((await f.apply(fresh)).ok);
+  assert.ok((await f.verify(fresh)).ok);
+});
+
+test("recovery refuses a partial canonical hierarchy", async t => {
+  const f = await fixture(t);
+  const original = await f.build();
+  f.hooks.beforePut = ({ key }) => {
+    if (key === rootKey) throw new Error("partial canonical publication");
+  };
+  await assert.rejects(f.apply(original), /partial canonical publication/);
+  assert.ok(f.writes.length);
+  await assert.rejects(f.recover(original), /incomplete canonical publication/);
+});
+
+test("recovery of a landed clean transition uses independent VERIFY only", async t => {
+  const f = await fixture(t);
+  await f.state.acceptBaseline(null, await f.state.pin(), "b".repeat(64));
+  f.origin.tracking = true;
+  const original = await f.build();
+  const get = f.origin.get;
+  let unreadable = false;
+  f.origin.get = key => {
+    if (key === controlKey && unreadable) throw new Error("readback unavailable");
+    return get(key);
+  };
+  f.hooks.afterPut = ({ key, body }) => {
+    if (key === controlKey && JSON.parse(body).state === "clean") {
+      unreadable = true;
+      throw Object.assign(new Error("lost clean response"), { code: "R2_WRITE_AMBIGUOUS" });
+    }
+  };
+  await assert.rejects(f.apply(original), /readback unavailable/);
+  unreadable = false;
+  const writes = f.writes.length;
+  assert.ok((await f.verify(original)).ok);
+  await assert.rejects(f.recover(original), /use VERIFY if already clean/);
+  assert.equal(f.writes.length, writes);
 });

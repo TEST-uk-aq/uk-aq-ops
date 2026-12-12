@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { lstat, open, opendir, realpath, readFile } from "node:fs/promises";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { isDeepStrictEqual } from "node:util";
 
 import { isStrongR2Etag, sha256Hex } from "../../../workers/shared/r2_sigv4.mjs";
@@ -525,7 +526,7 @@ const cleanupStage = entry => cleanupStages.indexOf(entry.kind === "connector_ma
 const strictAdmissions = ["strict_initial_untracked", "tracked_strict"];
 
 export async function buildRetirementPlan(options) {
-  return timed(options.origin, "planning_ms", () => planRetirement(options));
+  return timed(options.origin, "planning_ms", () => options.recovery ? planRecovery(options) : planRetirement(options));
 }
 
 async function planRetirement({ origin, selection: requested, archiveRoot, reason, writerSha, writerWorktreeSha256 }) {
@@ -803,10 +804,12 @@ function retirementCoverage(deletes, removed, selectedLatest) {
   return { kind: "scopes", scopes: [...exact.values(), ...parents].sort((a, b) => compare(scopeId(a), scopeId(b))) };
 }
 
-async function inspectFinalGraph(origin, plan) {
-  const authority = await originAuthority(origin);
-  const reads = new Map([[rootKey, authority.root], [latestKey, authority.latest]]);
-  const changed = new Set(plan.intended_puts.map(entry => entry.key));
+async function inspectFinalGraph(origin, plan, { authority = null, proposedLatest = null } = {}) {
+  authority ??= await originAuthority(origin);
+  const scheduled = plan.recovery?.verify_puts ?? plan.intended_puts;
+  const latest = proposedLatest ? { key: latestKey, body: proposedLatest.body } : authority.latest;
+  const reads = new Map([[rootKey, authority.root], [latestKey, latest]]);
+  const changed = new Set(scheduled.map(entry => entry.key));
   const get = async key => {
     const object = await origin.get(key);
     if (changed.has(key)) reads.set(key, object);
@@ -814,22 +817,22 @@ async function inspectFinalGraph(origin, plan) {
   };
   const hierarchy = await readHierarchy({ get }, plan.selection, plan.writer_git_sha, authority.root);
   const { entries, removed } = hierarchy;
-  const roots = authority.registry.roots;
+  const roots = (proposedLatest ? parseV3Latest(latest) : authority.registry).roots;
   await verifyRetainedIndexes(origin, entries, roots);
   requireThat(!removed.size && !roots.some(scope => selected(plan.selection, scope)) &&
     authority.canonical_root.sha256 === plan.expected.root_sha256 &&
-    authority.latest_global.sha256 === plan.expected.latest_sha256 &&
+    (proposedLatest?.sha256 ?? authority.latest_global.sha256) === plan.expected.latest_sha256 &&
     hierarchy.finalRoot?.content_hash === plan.expected.root_content_hash &&
     entries.size === plan.expected.retained_canonical_count && roots.length === plan.expected.retained_latest_count &&
     digest([...entries.values()]) === plan.expected.retained_canonical_sha256 &&
     digest(roots) === plan.expected.retained_latest_sha256,
   "Committed hierarchy or latest membership differs from the approved final state");
   const finalPins = new Map([[rootKey, authority.canonical_root], [latestKey, authority.latest_global]]);
-  for (const entry of plan.intended_puts) {
+  for (const entry of scheduled) {
     const object = reads.get(entry.key);
     requireThat(object && object.body.length === entry.byte_size && sha256Hex(object.body) === entry.sha256,
       `Approved final object differs: ${entry.key}`);
-    finalPins.set(entry.key, publicationObjectIdentity(object, entry.key));
+    if (entry.key !== latestKey || !proposedLatest) finalPins.set(entry.key, publicationObjectIdentity(object, entry.key));
   }
   for (const key of [rootKey, latestKey]) {
     const before = key === rootKey ? plan.predecessor.canonical_root : plan.predecessor.latest_global;
@@ -841,20 +844,23 @@ async function inspectFinalGraph(origin, plan) {
     committedAggregates, committedDays, committedConnectors };
 }
 
-async function inspectFinalInventory(origin, plan, graph, { beforeCleanup = false, priorListing = null } = {}) {
+async function inspectFinalInventory(origin, plan, graph,
+  { beforeCleanup = false, priorListing = null, discoverCleanup = false } = {}) {
   const deletionByKey = new Map(plan.intended_deletes.map(object => [object.key, object]));
-  const excluded = new Set([...plan.intended_puts.map(object => object.key), ...deletionByKey.keys(), latestKey]);
+  const excluded = new Set([...(plan.recovery?.verify_puts ?? plan.intended_puts).map(object => object.key),
+    ...deletionByKey.keys(), latestKey]);
   const outstanding = [];
   const finalPins = new Map(graph?.finalPins);
-  const finalListing = new Map();
+  const finalListing = new Map(), present = new Set();
   const expectPresent = beforeCleanup ? new Set(deletionByKey.keys()) : new Set();
   const preservation = await inventory(origin, key => excluded.has(key), (listed, item) => {
     const { key, byte_size, etag, last_modified } = listed;
     const scheduled = deletionByKey.get(key);
-    if (beforeCleanup && scheduled) {
+    if ((beforeCleanup || discoverCleanup) && scheduled) {
       requireThat(byte_size === scheduled.byte_size && etag === scheduled.etag && last_modified === scheduled.last_modified,
         `Scheduled cleanup identity changed before cleanup: ${key}`);
       expectPresent.delete(key);
+      present.add(key);
     } else if (scheduled || (item?.connector_id === plan.selection.connector_id && inDates(plan.selection, item.day_utc) &&
       ((item.pollutant_code !== undefined && selected(plan.selection, item)) ||
         (item.kind === "unsupported" && !pollutant.test(item.pollutant_code ?? "")) ||
@@ -873,7 +879,7 @@ async function inspectFinalInventory(origin, plan, graph, { beforeCleanup = fals
   });
   requireThat(!finalPins.size, `Final authority is missing from listing: ${finalPins.keys().next().value}`);
   requireThat(!expectPresent.size, `Scheduled cleanup object disappeared early: ${expectPresent.values().next().value}`);
-  return { preserved: isDeepStrictEqual(preservation, plan.protected_inventory), outstanding: outstanding.sort(compare), finalListing };
+  return { preserved: isDeepStrictEqual(preservation, plan.protected_inventory), outstanding: outstanding.sort(compare), finalListing, present };
 }
 
 function matchesFinalControl(origin, plan, authority) {
@@ -882,7 +888,7 @@ function matchesFinalControl(origin, plan, authority) {
   if (plan.admission !== "tracked_strict" || mode !== "tracked_strict") return false;
   const previous = plan.publication_control;
   const current = authority.control.value;
-  const changed = plan.intended_puts.length + plan.intended_deletes.length > 0;
+  const changed = plan.recovery || plan.intended_puts.length + plan.intended_deletes.length > 0;
   return current.epoch_id === previous.epoch_id && current.baseline_proof_sha256 === previous.baseline_proof_sha256 &&
     current.revision === previous.revision + (changed ? 3 : 0) &&
     (changed || isDeepStrictEqual(authority.control.identity, plan.predecessor.control));
@@ -916,6 +922,144 @@ export async function verifyRetirement({ origin, envelope, approvedSha256 }) {
       target: origin.target, logical_absence: logical, physical_absence: physical,
       protected_inventory_preserved: preserved, publication_control_consistent: publication, outstanding, failures };
   });
+}
+
+async function readRecoveryJournal(filename, sourceSha256) {
+  const stat = await lstat(filename);
+  requireThat(stat.isFile() && stat.size > 0 && stat.size <= 768 * 1024 * 1024,
+    "Recovery requires a regular, bounded original retirement journal");
+  const contents = createHash("sha256");
+  const stream = createReadStream(filename);
+  let lastByte, bytes = 0, pendingLine, header, plan, attempt;
+  const completedDeletes = new Set(), readbacks = new Map();
+  const deletions = new Set(), publications = new Set();
+  const consume = line => {
+    const record = JSON.parse(line);
+    if (!header) {
+      header = record;
+      plan = authenticateRetirementPlan(header.plan, sourceSha256);
+      requireThat(header.event === "approved_schedule" && header.journal_schema_version === 1 &&
+        header.original_operation?.lock && header.original_operation.writer_git_sha === plan.writer_git_sha &&
+        strictAdmissions.includes(plan.admission) && !plan.blockers.length, "Invalid retirement recovery journal header");
+      for (const entry of plan.intended_deletes) deletions.add(entry.key);
+      for (const entry of plan.intended_puts) publications.add(entry.key);
+    } else if (record.event === "mutation_attempt") {
+      attempt = record;
+    } else if (record.event === "mutation_outcome") {
+      requireThat(attempt && record.sequence === attempt.sequence && record.action === attempt.action &&
+        isDeepStrictEqual(record.keys, attempt.keys), "Retirement journal checkpoint does not match its attempt");
+      if (record.action === "delete") {
+        for (const item of record.outcomes) {
+          requireThat(attempt.keys.includes(item.key) && deletions.has(item.key), "Retirement journal contains an unknown deletion");
+          if (item.status === "completed" && item.absent === true) completedDeletes.add(item.key);
+        }
+      }
+      if (["put", "publish_latest"].includes(record.action) && record.readback) {
+        const { key, byte_size, sha256, etag } = record.readback;
+        requireThat(attempt.keys.length === 1 && attempt.keys[0] === key && publications.has(key),
+          "Retirement journal contains an unknown publication readback");
+        readbacks.set(key, { key, byte_size, sha256, etag });
+      }
+      attempt = null;
+    } else if (record.event === "verified_authority") {
+      for (const pin of [record.authority.canonical_root, record.authority.latest_global]) readbacks.set(pin.key, pin);
+    } else requireThat(record.event !== "completed", "Retirement journal already records completion; run independent VERIFY");
+  };
+  stream.on("data", chunk => {
+    bytes += chunk.length;
+    lastByte = chunk.at(-1);
+    contents.update(chunk);
+  });
+  try {
+    for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+      if (pendingLine !== undefined) consume(pendingLine);
+      pendingLine = line;
+    }
+    if (lastByte === 10 && pendingLine !== undefined) consume(pendingLine);
+  } finally { stream.destroy(); }
+  const after = await lstat(filename);
+  requireThat(header && stat.dev === after.dev && stat.ino === after.ino && stat.size === bytes && stat.size === after.size &&
+    stat.mtimeMs === after.mtimeMs && stat.ctimeMs === after.ctimeMs, "Recovery journal is incomplete or changed while reading");
+  const { lock: _lock, ...operation } = header.original_operation;
+  return { plan, operation, completedDeletes, readbacks, journalSha256: contents.digest("hex") };
+}
+
+async function planRecovery({ origin, recovery, writerSha, writerWorktreeSha256 }) {
+  const { journal_path, source_sha256, settlement_evidence } = recovery;
+  requireThat(typeof journal_path === "string" && path.isAbsolute(journal_path) && sha.test(source_sha256 ?? "") &&
+    typeof settlement_evidence === "string" && settlement_evidence.trim() === settlement_evidence &&
+    settlement_evidence.length > 0 && settlement_evidence.length <= 500 && /^[a-f0-9]{40}$/.test(writerSha) &&
+    sha.test(writerWorktreeSha256), "Recovery requires the original plan digest, journal and reviewed settlement evidence");
+  const { plan: source, operation, completedDeletes, readbacks, journalSha256 } = await readRecoveryJournal(journal_path, source_sha256);
+  requireThat(isDeepStrictEqual(source.target, origin.target), "Recovery journal targets a different R2 configuration");
+  const authority = await originAuthority(origin);
+  const predecessor = pins(authority);
+  const accepted = source.recovery?.accepted ?? {
+    canonical_root: source.predecessor.canonical_root, latest_global: source.predecessor.latest_global,
+  };
+  const control = authority.control?.value;
+  if (source.admission === "tracked_strict") {
+    const prior = source.publication_control;
+    requireThat(origin.tracking && control?.state === "dirty" && control.verification_mode === "strict" &&
+      control.epoch_id === prior.epoch_id && control.baseline_proof_sha256 === prior.baseline_proof_sha256 &&
+      isDeepStrictEqual(control.accepted, accepted) && isDeepStrictEqual(control.pending.operation, operation) &&
+      control.pending.coverage.kind === "scopes" &&
+      digest(control.pending.coverage.scopes) === digest([...source.coverage.scopes].sort((a, b) => compare(JSON.stringify(a), JSON.stringify(b)))) &&
+      (control.pending.prepared === null ? control.revision === prior.revision + 1
+        : control.revision === prior.revision + 2 && control.pending.prepared.plan_sha256 === source_sha256 &&
+          control.pending.prepared.canonical_root.sha256 === source.expected.root_sha256 &&
+          control.pending.prepared.latest_global.sha256 === source.expected.latest_sha256),
+    "Recovery requires the exact failed operation's dirty strict control; inspect status and use VERIFY if already clean");
+  } else requireThat(publicationAdmission(origin, authority) === "strict_initial_untracked",
+    "Recovery requires the same untracked strict admission and an absent control object");
+
+  const verifyPuts = source.recovery?.verify_puts ?? source.intended_puts;
+  requireThat(authority.canonical_root.sha256 === source.expected.root_sha256,
+    "Recovery requires the exact approved final canonical root; reconcile incomplete canonical publication separately");
+  const latestIntent = verifyPuts.find(entry => entry.key === latestKey);
+  let proposedLatest = null, puts = [];
+  if (authority.latest_global.sha256 !== source.expected.latest_sha256) {
+    requireThat(latestIntent && isDeepStrictEqual(authority.latest_global, latestIntent.before),
+      "Recovery latest is neither the approved final bytes nor the strong approved predecessor");
+    const artifact = updateObservationHistoryExactLeafIndexV3Latest({
+      existingLatest: authority.registry.artifact, removedScopes: source.selected_latest,
+    });
+    requireThat(artifact.sha256 === latestIntent.sha256 && artifact.byte_size === latestIntent.byte_size,
+      "Recovered latest does not match the original approved identity");
+    proposedLatest = { ...artifact, body: Buffer.from(artifact.body) };
+    puts = [{ ...latestIntent, body: proposedLatest.body }];
+  }
+  // Keep normal orphan discovery unchanged. Only prior approved keys can be
+  // admitted here, with a fresh final-graph proof and exact origin identities.
+  const graph = await inspectFinalGraph(origin, source, { authority, proposedLatest });
+  for (const [key, pin] of readbacks) {
+    requireThat(isDeepStrictEqual(graph.finalPins.get(key), pin), `Verified publication identity changed after interruption: ${key}`);
+  }
+  const inventory = await inspectFinalInventory(origin, source, graph, { discoverCleanup: true });
+  requireThat(inventory.preserved && !inventory.outstanding.length,
+    `Unexpected object or protected inventory drift during recovery: ${inventory.outstanding[0] ?? "protected inventory"}`);
+  const deletes = source.intended_deletes.filter(entry => inventory.present.has(entry.key));
+  for (const entry of deletes) {
+    requireThat(!completedDeletes.has(entry.key), `A previously verified deletion reappeared: ${entry.key}`);
+    checkDeleteScope(entry, source, graph);
+  }
+  const archive = await readArchive(source.archive.root, source.selection, origin.diagnostics);
+  requireThat(archive.root === source.archive.root && !archive.gaps.length &&
+    isDeepStrictEqual([...archive.objects.values()].sort(byKey), source.archive.objects) &&
+    isDeepStrictEqual([...archive.scopes.values()].sort((a, b) => compare(scopeId(a), scopeId(b))), source.archive.scopes),
+  "Preservation archive differs from the original reviewed evidence");
+  requireThat(isDeepStrictEqual(predecessor, pins(await originAuthority(origin, { registry: false }))),
+    "Recovery authority changed during planning");
+  const report = {
+    ...source, writer_git_sha: writerSha, writer_worktree_sha256: writerWorktreeSha256,
+    predecessor, intended_puts: puts.map(({ body: _body, ...entry }) => entry), intended_deletes: deletes,
+    publication_control: control ? { ...source.publication_control, revision: control.revision,
+      proposed_transitions: ["begin_scoped_recovery", "prepare_origin_pair", "finish_clean_after_verified_cleanup"] } : null,
+    totals: { ...source.totals, present_objects: deletes.length, present_bytes: deletes.reduce((sum, entry) => sum + entry.byte_size, 0) },
+    recovery: { journal_path, source_sha256, settlement_evidence, journal_sha256: journalSha256, accepted, verify_puts: verifyPuts,
+      already_absent_count: source.intended_deletes.length - deletes.length },
+  };
+  return { report, approvedSha256: digest(report), puts, recoveryControl: authority.control };
 }
 
 async function createJournal(directory, plan, approval, originalOperation) {
@@ -1031,12 +1175,12 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
     plan.writer_worktree_sha256 === writerWorktreeSha256, "Reviewed plan target or writer revision differs");
   await origin.assertOwned();
   const fresh = await buildRetirementPlan({ origin, selection: plan.selection, archiveRoot: plan.archive.root,
-    reason: plan.reason, writerSha, writerWorktreeSha256 });
+    reason: plan.reason, writerSha, writerWorktreeSha256, recovery: plan.recovery });
   requireThat(fresh.approvedSha256 === approvedSha256 && !fresh.report.blockers.length,
     "Stale approved plan: exact locked revalidation changed the reviewed predecessor, archive, or schedule");
   const { puts } = fresh;
   const deletes = fresh.report.intended_deletes;
-  if (!puts.length && !deletes.length) {
+  if (!puts.length && !deletes.length && !(plan.recovery && plan.admission === "tracked_strict")) {
     const result = await verifyRetirement({ origin, envelope, approvedSha256 });
     return { ...result, no_op: true };
   }
@@ -1105,7 +1249,10 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
       if (plan.admission === "tracked_strict") {
         state = createV3PublicationState({ r2: {}, assertOwned: origin.assertOwned, assertMutationOwnership: true,
           getObject: ({ key }) => origin.get(key), putConditional });
-        await mutation("begin_dirty_control", [controlKey], () => state.begin(operationIdentity, plan.coverage));
+        if (plan.recovery) {
+          await mutation("begin_scoped_recovery", [controlKey], () =>
+            state.beginScopedRecovery(fresh.recoveryControl, operationIdentity, plan.predecessor));
+        } else await mutation("begin_dirty_control", [controlKey], () => state.begin(operationIdentity, plan.coverage));
       }
       beginning = false;
       for (const entry of puts) {

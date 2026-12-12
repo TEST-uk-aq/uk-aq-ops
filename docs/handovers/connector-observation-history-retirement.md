@@ -46,7 +46,32 @@ The journal is an exclusive, digest-named JSONL file in `JOURNAL_DIR`. Its first
 
 With initial untracked strict admission, tracking must be disabled and the control object absent. The external journal holds the durable operation evidence. With tracked strict admission, the shared control must be clean, strict and pinned to current root/latest. The shared protocol records dirty coverage, prepares the exact resulting root/latest pair and the approved digest, then closes clean only after logical and physical verification. An incremental target requires the separately approved shared transition to strict before a retirement PLAN.
 
-After partial or uncertain execution, keep maintenance exclusion in effect. The last journal stage identifies the operation boundary. Per-key outcomes record verified completion, explicit failures and uncertainty. Inspect origin under the supported maintenance and settlement procedure before taking another mutation decision. Tracked failures prior to verified finish leave dirty authority, or a control transition whose outcome must be established from origin. A timeout or terminated process cannot establish remote settlement. For tracked recovery, use the [shared publication-state handover](observation-history-v3-publication.md) and its reviewed `plan-recovery`/`accept-recovery` or baseline pathway as applicable. For untracked recovery, retain the external journal and resolve any outstanding writes or incomplete authority before a new approval. Any restoration requires separately approved recovery from preserved canonical sources and rebuilt derived indexes. Restoring old shared parents, latest or control from the journal can reintroduce inconsistent authority.
+After partial or uncertain execution, keep maintenance exclusion in effect. Read the last journal stage, per-key outcomes and exact origin/control identities. Independently establish that every outstanding request has settled or been effectively isolated, then record the evidence under a reviewed reference. A timeout, terminated client or later lock acquisition cannot prove remote settlement. Preserve the exact journal bytes. A truncated last checkpoint is treated as uncertain.
+
+| Interruption boundary | Initial untracked strict | Tracked strict |
+| --- | --- | --- |
+| Before the first mutation | With unchanged origin, absent control and settled requests, generate an ordinary PLAN with a reason citing the new review. Approve the new digest. | With unchanged clean control and origin, use the same fresh PLAN procedure. If only dirty admission landed, shared scoped recovery may close it after proving the original closure and absence of unexpected manifests. Use `plan-recovery` followed by separately approved `accept-recovery`. |
+| Partial or contradictory canonical hierarchy | Keep exclusion. Use the journal's exact before/after identities to review separately authorised canonical repair from preserved sources. Reconcile a coherent authority before any cleanup. | Keep dirty authority and exclusion. Use the same canonical repair procedure and the applicable shared recovery or baseline review after the graph is coherent. The shared baseline verifier cannot make inconsistent parent references valid. |
+| Final canonical hierarchy, latest failed or uncertain | If current latest is exactly the original strong predecessor, a recovery PLAN can regenerate the approved latest bytes and schedule a conditional PUT. If latest already matches the verified final identity, recovery schedules cleanup only. | Same, with fresh scoped recovery under the shared dirty-state protocol. The original dirty control must match the source journal's operation, coverage and approved predecessor. |
+| Final hierarchy and latest, cleanup incomplete | A recovery PLAN admits the still-present, unchanged subset of the original DELETE schedule. | Same, with a new original lock session and shared scoped recovery. Leave the control dirty through physical verification. Shared `plan-recovery` alone can reject the still-present retired canonical manifests, so use the retirement recovery PLAN. |
+| Cleanup complete, final closure uncertain | Original independent VERIFY proves the result with absent control. Continue to the existing strict baseline lifecycle. | Poll `status` after settlement. If the exact expected clean control landed, original independent VERIFY is sufficient. If the original control remains dirty and the verified final graph and inventory match, a recovery PLAN with zero data mutations can finish shared control. |
+
+To review a recovery after the original canonical hierarchy reached its approved final state, use the journal from the interrupted invocation and the digest that invocation used. The recovery PLAN binds the actual journal hash, original digest, settlement reference, freshly observed predecessor and remaining schedule. It reauthenticates the archive and retained inventory. It admits an obsolete year, month or day pointer only when the original approved DELETE schedule contains the very same object, the verified final graph deauthorises it and its origin identity still matches. A normal PLAN continues to block unexplained orphan day manifests. Previously verified deletions that reappear and unexpected objects or drift require separate review. Use the newest failed recovery journal and its own reviewed digest if the recovery itself entered dirty control and then failed.
+
+```sh
+node "$tool" plan --recovery-journal "$FAILED_JOURNAL" \
+  --original-approved-sha256 "$FAILED_PLAN_SHA" --settlement-evidence "$SETTLEMENT_REF" \
+  --output-dir "$RECOVERY_OUTPUT"
+
+node "$tool" apply --plan "$RECOVERY_OUTPUT/plan.json" \
+  --approved-sha256 "$REVIEWED_RECOVERY_SHA" --execution-approval "$RECOVERY_APPROVAL_REF" \
+  --journal-dir "$JOURNAL_DIR"
+
+node "$tool" verify --plan "$RECOVERY_OUTPUT/plan.json" \
+  --approved-sha256 "$REVIEWED_RECOVERY_SHA" --output-dir "$VERIFY_OUTPUT"
+```
+
+Review `intended_puts` and `intended_deletes` for the remaining mutations and `recovery.already_absent_count` for previously scheduled objects that are now absent. Archive data and the source journal are read-only. For a failed tracked attempt where only dirty admission landed, review the [shared publication-state handover](observation-history-v3-publication.md). The existing commands in that branch are `node "$state" plan-recovery --settlement-evidence "$SETTLEMENT_REF"` and, after review, `node "$state" accept-recovery --settlement-evidence "$SETTLEMENT_REF" --approved-sha256 "$SCOPED_PROOF_SHA"`. If the proof rejects the closure or detects unexplained drift, keep the pending control for review. Restoring old shared parents, latest or control directly from the journal can reintroduce inconsistent authority.
 
 ## Limits
 
@@ -54,11 +79,131 @@ Current retained scopes must use the supported schema-1 exact/aligned format. Re
 
 ## Separately authorised TEST acceptance
 
-1. Select a representative authorised TEST retirement or isolated restored target. Confirm the profile, archive durability and operator maintenance window. Pause and drain competing writers and normal Dropbox backup using existing controls. Cover legacy and direct mutation paths and coordinate direct-key readers. Keep manufactured corruption out of actual TEST history.
-2. Inspect control with `node scripts/operations/uk_aq_manage_observation_history_v3_publication.mjs status`. If tracked incremental, use the separately approved `strict --approved-sha256 "$CONTROL_SHA"` command through that tool before PLAN. Leave the tracking setting as required by the selected admission path.
-3. Run PLAN. Review exact keys, siblings, missing objects, archive evidence, request/byte counts and the digest. Obtain separate execution approval, then run APPLY once and independent VERIFY while exclusion holds. Confirm successful lock acquisition/release, exact latest, no outstanding keys, unchanged siblings and expected strict control. Generate a fresh read-only repeat PLAN and confirm its empty schedule. Review isolated failure and recovery evidence before operational release.
-4. Run the existing full strict baseline proof using `node scripts/operations/uk_aq_manage_observation_history_v3_publication.mjs plan-baseline --settlement-evidence "$REVIEWED_SETTLEMENT_REF"` under exclusion. For initial untracked operation, separately approve `accept-baseline --approved-sha256 "$REVIEWED_BASELINE_SHA" --settlement-evidence "$REVIEWED_SETTLEMENT_REF"` and coordinate tracking enablement on participating writers before they resume. For already tracked strict operation, review the clean control and strict proof.
-5. Authorise one normal TEST backup run while other writers remain excluded. On the accepted TEST revision the workflow is `gh workflow run uk_aq_r2_history_dropbox_backup.yml --repo TEST-uk-aq/uk-aq-ops --ref main`. Verify the resulting checkpoint and mirror converge to the retired generation, the separate archive stays intact and direct readers see the agreed result. Release exclusion after acceptance. Treat later incremental reactivation as a separate decision.
+Use one AURN pollutant for connector `1` on `2026-11-27` UTC. AURN data for that date was authenticated in the accepted TEST Prune trial. Select the smallest non-empty pollutant by bytes from the materialised TEST mirror and confirm the exact candidate against the fresh origin PLAN. Require at least one retained pollutant for the same connector/day. If the day or scope no longer meets those checks, review another single-day, single-pollutant candidate before proceeding. [TEST trial evidence](https://github.com/TEST-uk-aq/uk-aq-ops/actions/runs/48805908460)
+
+Run the commands in the TEST Ops checkout with the selected TEST profile loaded. Use a durable work directory, a new independently synchronised preservation directory outside the normal backup mirror, and the normal session-preserving PostgreSQL route. Set `WORK`, `MIRROR_OBSERVATIONS` and `ARCHIVE_ROOT` to those paths. Review archive durability and the intended direct-key reader handling in the operator's maintenance record. PLAN provides the current origin/archived byte comparison, so recheck the candidate if the mirror checkpoint is stale.
+
+**Acceptance gate:** Keep the proposed APPLY pending until the operator has approved a narrow procedure for the normal Dropbox mirror. For a previously backed-up pollutant, the normal changed-day copy updates retained parents but leaves the old destination pollutant manifest. `pruneStaleParquetForUnit` then finds the old manifest referencing the retired Parquet and fails with `MANIFEST_BACKED_DESTINATION_DIVERGENCE`. The changed-day copy cannot verify or advance its processed state. It will fail the same way on repeat while the stale reference remains. A wholly absent source day may fall outside normal changed-day discovery entirely. The current approved retirement and backup contracts do not supply a mirror reconciliation procedure for those keys.
+
+For this retained-day pilot, the missing authority is an independently reviewed, exact-key mirror reconciliation after successful R2 VERIFY and before normal backup. It must pin the normal mirror target and exact obsolete destination manifest, prove the selected Parquet is preserved independently and excluded from the final R2 graph and the resulting mirror graph, and authorise quarantine or removal of that stale manifest under exclusion. Keep mirror readers excluded while its old parent still references the retired object. The normal changed-day backup can then copy the new retained parents, run its existing guarded Parquet prune and complete the checkpoint. Keep backup controls, protected objects and the independent archive intact. Broader absent-day and empty-ancestor mirror convergence needs its own explicit scope. The commands below prepare the pilot and describe the remainder contingent on that authority.
+
+```sh
+repo=TEST-uk-aq/uk-aq-ops
+tool=scripts/operations/uk_aq_retire_connector_observation_history.mjs
+state=scripts/operations/uk_aq_manage_observation_history_v3_publication.mjs
+backup=uk_aq_r2_history_dropbox_backup.yml
+day=2026-11-27
+connector=1
+scope="day_utc=$day/connector_id=$connector"
+source_dir="$MIRROR_OBSERVATIONS/$scope"
+mkdir -p "$WORK/journal"
+JOURNAL_DIR="$WORK/journal"
+
+pollutant=$(node --input-type=module -e '
+  import { readFileSync } from "node:fs";
+  const refs = JSON.parse(readFileSync(process.argv[1], "utf8")).pollutant_manifests
+    .filter(item => item.row_count > 0 && item.total_bytes > 0)
+    .sort((a, b) => a.total_bytes - b.total_bytes || a.pollutant_code.localeCompare(b.pollutant_code));
+  if (refs.length < 2 || !/^[a-z0-9_]+$/.test(refs[0].pollutant_code)) process.exit(1);
+  console.log(refs[0].pollutant_code);
+' "$source_dir/manifest.json")
+test -n "$pollutant" && test ! -e "$ARCHIVE_ROOT" &&
+  mkdir -p "$ARCHIVE_ROOT/$scope" &&
+  cp -p "$source_dir/manifest.json" "$ARCHIVE_ROOT/$scope/manifest.json" &&
+  cp -pR "$source_dir/pollutant_code=$pollutant" "$ARCHIVE_ROOT/$scope/" &&
+  find "$ARCHIVE_ROOT" -type f -exec shasum -a 256 {} + > "$WORK/preservation.sha256" &&
+  shasum -a 256 -c "$WORK/preservation.sha256"
+```
+
+Confirm the independent copy is fully materialised and synchronised. Establish the approved maintenance hold across Prune, Black Carbon, normal and forced backup, manual workflows, Integrity, historical backfill, restore and legacy or direct writers. Keep the existing scheduler dispatch holds in effect through backup convergence. For hosted workflows, record the original state, then use the approved temporary workflow fences where needed. Exclude local and GCP jobs using their existing operational controls. Inspect queued and in-progress runs and let them drain under the hold before PLAN. The shared advisory lock provides exclusion within each invocation.
+
+```sh
+for workflow in uk_aq_prune_daily.yml uk_aq_ukair_bc_daily.yml \
+  uk_aq_ukair_bc_observation_reconciliation.yml uk_aq_r2_history_restore_from_dropbox.yml "$backup"
+do
+  gh api "repos/$repo/actions/workflows/$workflow" --jq '{name, state}'
+  # Run the temporary fence only on routes active before this window.
+  # gh workflow disable "$workflow" -R "$repo"
+  for run_state in requested queued pending waiting in_progress; do
+    gh run list -R "$repo" --all --workflow "$workflow" --status "$run_state"
+  done
+done
+node "$state" status | tee "$WORK/control-before.json"
+```
+
+If `status` shows clean incremental control, obtain separate mode-change approval and return to strict using its verified control SHA. An unresolved control record requires prior recovery. For initial untracked strict admission, confirm absent control and the operator's settlement evidence instead.
+
+```sh
+# Only after separate approval for a current clean incremental control.
+control_sha=$(jq -er '.publication_state.identity.sha256' "$WORK/control-before.json")
+node "$state" strict --approved-sha256 "$control_sha"
+```
+
+```sh
+node "$tool" plan --connector-id "$connector" --start-day "$day" --end-day "$day" \
+  --pollutants "$pollutant" --archive-root "$ARCHIVE_ROOT" --output-dir "$WORK/plan" \
+  --reason 'Approved TEST one-day AURN pollutant retirement acceptance'
+
+jq -e '.report | (.blockers | length == 0) and (.selected_canonical | length == 1) and
+  any(.intended_puts[]; .stage == "connector") and any(.intended_puts[]; .stage == "latest") and
+  any(.intended_deletes[]; .kind == "parquet") and any(.intended_deletes[]; .kind == "exact_manifest")' \
+  "$WORK/plan/plan.json"
+```
+
+Review exact keys, sibling preservation, archive proof and the existing execution prerequisites. Once the mirror reconciliation authority and its rollback evidence are approved, use the reviewed digest and explicit acceptance approval reference for the single supervised APPLY. Keep writer exclusion through independent VERIFY, strict baseline verification and backup convergence. A real failed execution follows the recovery table. Isolated fixtures supply interruption evidence for acceptance.
+
+```sh
+node "$tool" apply --plan "$WORK/plan/plan.json" --approved-sha256 "$REVIEWED_SHA256" \
+  --execution-approval "$ACCEPTANCE_APPROVAL_REF" --journal-dir "$JOURNAL_DIR"
+node "$tool" verify --plan "$WORK/plan/plan.json" --approved-sha256 "$REVIEWED_SHA256" \
+  --output-dir "$WORK/verify"
+
+node "$state" plan-baseline --settlement-evidence "$REVIEWED_MAINTENANCE_REF" > "$WORK/baseline.json"
+jq -e '.closure_coverage == "generation" and (.verified_affected_closures == .verified_canonical_scopes)' \
+  "$WORK/baseline.json"
+
+node "$tool" plan --connector-id "$connector" --start-day "$day" --end-day "$day" \
+  --pollutants "$pollutant" --archive-root "$ARCHIVE_ROOT" --output-dir "$WORK/repeat-plan" \
+  --reason 'Verify absence after approved TEST retirement'
+jq -e '.report | (.blockers | length == 0) and (.intended_puts | length == 0) and (.intended_deletes | length == 0)' \
+  "$WORK/repeat-plan/plan.json"
+```
+
+On an initially untracked target, separately approve and run `node "$state" accept-baseline --approved-sha256 "$REVIEWED_BASELINE_SHA" --settlement-evidence "$REVIEWED_MAINTENANCE_REF"` and coordinate tracking enablement for participating writers before they resume. A tracked strict trial uses the existing clean control and the read-only full strict proof. Verify the expected clean strict state with `node "$state" status` before proceeding.
+
+After the separately authorised mirror reconciliation, enable the normal backup workflow for the single supervised dispatch if it was fenced and keep scheduler dispatch and competing writers held. Confirm the accepted TEST workflow revision. Correlate the normal run and watch it complete.
+
+```sh
+# If the backup workflow was temporarily fenced, enable for this approved run.
+# gh workflow enable "$backup" -R "$repo"
+test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$APPROVED_BACKUP_SHA"
+backup_ref="retirement-test-$(date -u +%Y%m%dT%H%M%SZ)"
+gh workflow run "$backup" -R "$repo" --ref main -f caller_run_id="$backup_ref"
+gh run list -R "$repo" --workflow "$backup" --event workflow_dispatch --json databaseId,displayTitle \
+  | jq -r --arg ref "$backup_ref" '.[] | select(.displayTitle | contains($ref)) | .databaseId'
+# Use the correlated run ID from the preceding output.
+gh run watch "$BACKUP_RUN_ID" -R "$repo" --exit-status
+gh run view "$BACKUP_RUN_ID" -R "$repo" --json conclusion,headSha,displayTitle
+
+gh run download "$BACKUP_RUN_ID" -R "$repo" -n uk-aq-r2-history-dropbox-backup-report -D "$WORK/backup-report"
+expected_root=$(jq -er '.report.expected.root_content_hash' "$WORK/plan/plan.json")
+expected_latest=$(jq -er '.report.expected.latest_sha256' "$WORK/plan/plan.json")
+jq -e --arg root "$expected_root" --arg latest "$expected_latest" '
+  .ok and .complete and (.observations.processed_source_root_hash == $root) and
+  (.latest_timeseries.processed_source_identity.sha256 == $latest) and
+  .latest_timeseries.processed_source_identity.verified
+' "$WORK/backup-report/r2_history_dropbox_backup_report.json"
+
+test ! -e "$source_dir/pollutant_code=$pollutant/manifest.json"
+if test -d "$source_dir/pollutant_code=$pollutant"; then
+  test -z "$(find "$source_dir/pollutant_code=$pollutant" -name '*.parquet' -print -quit)"
+fi
+jq -e --arg code "$pollutant" '.pollutant_manifests | length > 0 and all(.[]; .pollutant_code != $code)' \
+  "$source_dir/manifest.json"
+shasum -a 256 -c "$WORK/preservation.sha256"
+```
+
+Wait for the local mirror to materialise the completed backup before checking its files. Confirm the retained sibling identities against the pre-operation evidence. Verify direct reader behaviour. After operator acceptance, release the existing scheduler and local/GCP holds and restore only workflow routes that were active before the window, using `gh workflow enable "$workflow" -R "$repo"` for each temporarily fenced hosted route. Continue in strict mode until any separately authorised incremental reactivation.
 
 ## Subsequent LIVE procedure
 
@@ -76,4 +221,11 @@ node --test --test-name-pattern='selected.scope' \
   tests/uk_aq_observation_history_steady_state_writer_v3.test.mjs
 ```
 
-The retirement tests use the production APPLY adapter with an isolated object transport and local archive and journal files. They exercise complete and partial scope selection, absent ancestors, missing selected files and indexes, orphans, membership discrepancies, preserved siblings, blocked formats, stale approval, strict admissions, lock loss, publication failures, partial cleanup and the existing full strict baseline verifier. Real R2 performance, PostgreSQL lock continuity and backup convergence require operational acceptance.
+For recovery-only changes, use the focused selection:
+
+```sh
+node --test --test-name-pattern='recovery|physical cleanup|strict baseline compatibility' \
+  tests/uk_aq_connector_history_retirement.test.mjs
+```
+
+The recovery fixtures finish partial ancestor cleanup and missing-latest publication in both strict modes, test both outcomes of an uncertain clean transition, and reject unexplained or changed keys. The retirement tests use the production APPLY adapter with an isolated object transport and local archive and journal files. They exercise complete and partial scope selection, absent ancestors, missing selected files and indexes, orphans, membership discrepancies, preserved siblings, blocked formats, stale approval, strict admissions, lock loss, publication failures, partial cleanup and the existing full strict baseline verifier. Real R2 performance, PostgreSQL lock continuity and backup convergence require operational acceptance.

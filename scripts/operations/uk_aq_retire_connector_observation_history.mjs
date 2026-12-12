@@ -22,6 +22,7 @@ const HELP = `Usage (selected v3 history profile)
       (--all-dates | --start-day YYYY-MM-DD --end-day YYYY-MM-DD)
       (--all-pollutants | --pollutants CODE[,CODE...])
       --archive-root PATH --output-dir PATH --reason TEXT
+  plan --recovery-journal PATH --original-approved-sha256 DIGEST --settlement-evidence REFERENCE --output-dir PATH
   apply --plan PATH --approved-sha256 DIGEST --execution-approval REFERENCE --journal-dir PATH
   verify --plan PATH --approved-sha256 DIGEST --output-dir PATH
 
@@ -37,6 +38,7 @@ export function parseRetirementArgs(argv) {
     "all-pollutants": { type: "boolean" }, pollutants: { type: "string" }, "archive-root": { type: "string" },
     "output-dir": { type: "string" }, plan: { type: "string" }, "approved-sha256": { type: "string" },
     reason: { type: "string" }, "execution-approval": { type: "string" }, "journal-dir": { type: "string" },
+    "recovery-journal": { type: "string" }, "original-approved-sha256": { type: "string" }, "settlement-evidence": { type: "string" },
   } });
   if (values.help) return { help: true };
   const seen = new Set();
@@ -46,7 +48,10 @@ export function parseRetirementArgs(argv) {
   }
   const [mode = "plan"] = positionals;
   if (positionals.length > 1 || !["plan", "apply", "verify"].includes(mode)) throw new Error("Use --help for supported commands");
-  const allowed = mode === "plan" ? ["environment", "output-dir", "connector-id", "all-dates", "start-day", "end-day",
+  const recoveryOptions = ["recovery-journal", "original-approved-sha256", "settlement-evidence"];
+  const recoveryPlan = mode === "plan" && recoveryOptions.some(option => seen.has(option));
+  const allowed = recoveryPlan ? ["environment", "output-dir", ...recoveryOptions]
+    : mode === "plan" ? ["environment", "output-dir", "connector-id", "all-dates", "start-day", "end-day",
     "all-pollutants", "pollutants", "archive-root", "reason"] : ["environment", "plan", "approved-sha256",
     ...(mode === "apply" ? ["execution-approval", "journal-dir"] : ["output-dir"])];
   for (const key of seen) if (!allowed.includes(key)) throw new Error(`--${key} does not belong to ${mode}`);
@@ -62,6 +67,14 @@ export function parseRetirementArgs(argv) {
       throw new Error("APPLY requires an explicit --execution-approval and --journal-dir");
     }
     return { mode, label, planPath: path.resolve(values.plan), approvedSha256, output, executionApproval, journalDirectory };
+  }
+  if (recoveryPlan) {
+    const source_sha256 = values["original-approved-sha256"];
+    const settlement_evidence = values["settlement-evidence"]?.trim();
+    if (!values["recovery-journal"] || !/^[a-f0-9]{64}$/.test(source_sha256 ?? "") || !settlement_evidence || settlement_evidence.length > 500) {
+      throw new Error("Recovery PLAN requires the original journal, approved digest and reviewed settlement evidence");
+    }
+    return { mode, label, output, recovery: { journal_path: path.resolve(values["recovery-journal"]), source_sha256, settlement_evidence } };
   }
   if (!values["archive-root"] || !values.reason?.trim()) throw new Error("An archive root and retirement reason are required");
   return { mode, label, output, archiveRoot: path.resolve(values["archive-root"]), reason: values.reason.trim(),
@@ -200,8 +213,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const target = { endpoint: endpoint.origin, bucket: r2.bucket, region: r2.region };
   if (approved && !isDeepStrictEqual(target, approved.target)) throw new Error("Reviewed plan targets a different R2 configuration");
 
-  const archiveRoot = args.mode === "verify" ? approved.archive.root : await realpath(approved?.archive.root ?? args.archiveRoot);
-  const output = args.mode === "apply"
+  const archiveRoot = args.recovery ? null : args.mode === "verify" ? approved.archive.root
+    : await realpath(approved?.archive.root ?? args.archiveRoot);
+  let output = args.recovery ? null : args.mode === "apply"
     ? await safeOutput(await realpath(args.journalDirectory), archiveRoot) : await safeOutput(args.output, archiveRoot);
   const owner = args.mode === "apply" ? "observation_history_retirement" : "observation_history_retirement_inspection";
   const runId = randomUUID();
@@ -233,6 +247,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
     }, { applicationName: owner });
   } catch (error) {
+    if (!output) throw error;
     diagnostics.peak_rss_kib = process.resourceUsage().maxRSS;
     const evidence = await saveJson(output, `${args.mode}-failure-${runId}.json`, {
       ok: false, mode: args.mode, target, finding: error.message, diagnostics,
@@ -241,6 +256,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   }
   diagnostics.peak_rss_kib = process.resourceUsage().maxRSS;
   result.diagnostics = diagnostics;
+  output ??= await safeOutput(args.output, result.report.archive.root);
   const filename = args.mode === "plan" ? "plan.json" : `${args.mode}-${runId}.json`;
   const evidencePath = await saveJson(output, filename, result);
   console.log(JSON.stringify({ evidence_path: evidencePath, diagnostics,
