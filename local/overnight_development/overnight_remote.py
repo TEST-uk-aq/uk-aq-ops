@@ -14,6 +14,7 @@ from overnight_evidence import EvidenceError, WIRE_LIMIT, validate_query
 from overnight_isolation import capture, minimal_env
 from overnight_policy import (PolicyError, REVISION, canonical, clean, redact, file_hash, keys,
                               load_json, private_file, relative, contains_secret, evidence_profile, fingerprint, utc)
+from overnight_state import evidence_category
 
 
 AUTHORITY_MARKER = "<!-- uk-aq-overnight-authority: system_docs/overnight_development/contract.md -->"
@@ -756,10 +757,7 @@ class Operations:
                               "", time.time(), "pending", spec["rollback"])
         kind = query["kind"]
         provider = spec["scope"]["provider"]
-        category = ("actual_billing" if kind in {"billing", "local_billing"} else "measured_performance"
-                    if kind in {"run_metrics", "pubsub_metrics", "worker_metrics", "r2_operations", "r2_storage"}
-                    else "planner_estimate" if kind == "database_plan" else "provider_observation")
-        provenance = {"category": category, "provider": provider, "kind": kind, "environment": "test",
+        provenance = {"category": evidence_category(kind), "provider": provider, "kind": kind, "environment": "test",
                       "resource": spec["resource"], "query_sha256": query_hash,
                       **{key: query[key] for key in ("start", "end", "revision", "metric", "source") if key in query}}
         try:

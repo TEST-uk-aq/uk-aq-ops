@@ -1,7 +1,7 @@
 """Durable state and operator evidence. SQLite is the run authority."""
 from contextlib import contextmanager
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -12,6 +12,7 @@ import sys
 import time
 from uuid import uuid4
 
+from overnight_evidence import KINDS
 from overnight_policy import (CONTROL, REVISION, SHARED_FINDINGS, SLUG, PolicyError, bounded_finding, bounded_json,
                               candidate_digest, canonical, clean, contains_secret, deadline, fingerprint,
                               integer, keys, slug, text, utc, validate_task)
@@ -104,6 +105,25 @@ HEX_ID = re.compile(r"[a-f0-9]{32}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
 RECEIPT_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 RECEIPT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9:.]{5,20}(?:Z|[+-][0-9:]{5}))?")
+RECEIPT_CLASSIFICATIONS = {
+    "actual_billing": "actual_measurement",
+    "measured_performance": "actual_measurement",
+    "planner_estimate": "estimate",
+    "provider_observation": "model_observation",
+}
+BILLING_KINDS = {"billing", "local_billing"}
+PERFORMANCE_KINDS = {"run_metrics", "pubsub_metrics", "worker_metrics", "r2_operations", "r2_storage"}
+EVIDENCE_KINDS = set().union(*KINDS.values())
+BILLING_METRICS = {"gross_charge", "gross_cost", "gross_cost_micros", "net_charge", "net_cost",
+                   "net_cost_micros", "signed_credits", "credits", "credit_micros"}
+RECEIPT_KIND_METRICS = {
+    "worker_metrics": {"invocations", *(f"{kind}_{stat}_ms" for kind in ("cpu", "wall")
+                                        for stat in ("sum", "avg", "p95"))},
+    "r2_operations": {"requests"},
+    "r2_storage": {"object_count", "upload_count", "payload_size", "metadata_size"},
+    "database_plan": {"startup_cost", "total_cost", "plan_rows", "plan_width"},
+}
+SUBWINDOW_RECEIPTS = {"run_metrics", "pubsub_metrics", "r2_storage", "run_logs", "worker_logs"}
 MARKDOWN_REFERENCE = re.compile(r"(?<!`)\x60([A-Za-z0-9][A-Za-z0-9_. -]{0,79})\x60(?!`)")
 CSV_CELL = re.compile(r"[\w.%+:/-]+")
 CSV_SCALAR = re.compile(r"(?:[-+−]?[0-9][0-9.eE+-]*|[A-Z]{3}|(?:true|false|null))")
@@ -196,6 +216,19 @@ def shared_token(value, pattern):
     return None
 
 
+def observation_window(start, end):
+    """Compare UTC instants, using midnight for date-only, exclusive bounds."""
+    if not all(isinstance(value, str) and RECEIPT_DATE.fullmatch(value) for value in (start, end)):
+        return None
+    try:
+        bounds = tuple(datetime.fromisoformat(value) for value in (start, end))
+        bounds = tuple(value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+                       for value in bounds)
+    except (ValueError, OverflowError):
+        return None
+    return bounds if bounds[0] < bounds[1] else None
+
+
 def validate_aggregates(items):
     if not isinstance(items, list) or len(items) > AGGREGATE_LIMIT:
         raise PolicyError("Supply up to 12 structured aggregate measurements")
@@ -216,27 +249,93 @@ def validate_aggregates(items):
         receipt, start, end = (item[name] for name in ("receipt_id", "window_start", "window_end"))
         if receipt is not None and not shared_token(receipt, HEX_ID):
             raise PolicyError("Invalid aggregate measurement receipt")
-        if start is not None or end is not None or item["classification"] == "actual_measurement":
+        if start is not None or end is not None:
             if (not shared_token(start, RECEIPT_DATE) or not shared_token(end, RECEIPT_DATE)
-                    or len(start) != len(end) or (len(start) > 10 and not all(
+                    or (len(start) == 10) != (len(end) == 10) or (len(start) > 10 and not all(
                         value.endswith(("Z", "+00:00")) for value in (start, end)))):
                 raise PolicyError("Use two comparable UTC timestamps or dates for the measurement window")
-            try:
-                increasing = datetime.fromisoformat(start) < datetime.fromisoformat(end)
-            except ValueError:
-                increasing = False
-            if not increasing:
+            if observation_window(start, end) is None:
                 raise PolicyError("The measurement window must have an earlier start")
-        if item["classification"] == "actual_measurement" and receipt is None:
-            raise PolicyError("An actual measurement requires its controller receipt reference")
         notes = item["limitations"]
         if notes is not None:
             text(notes, "aggregate measurement limitations", 220)
 
 
+def evidence_category(kind):
+    if kind in BILLING_KINDS:
+        return "actual_billing"
+    if kind in PERFORMANCE_KINDS:
+        return "measured_performance"
+    return "planner_estimate" if kind == "database_plan" else "provider_observation"
+
+
+def receipt_metadata(row):
+    try:
+        stored = json.loads(row["evidence"] or "{}")
+    except (ValueError, RecursionError):
+        return {}
+    return stored if isinstance(stored, dict) else {}
+
+
+def aggregate_provenance(item, receipt):
+    """Use only scoped journal metadata. The model's numeric value is never verified here."""
+    if receipt is None:
+        if not item["receipt_id"] and item["classification"] != "actual_measurement":
+            return "model_only", "Model observation or estimate.", None
+        return "unconfirmed", "No confirmed receipt from this experiment supports the claim.", None
+    if receipt["class"] != "evidence":
+        return "conflicting", "The referenced operation is outside the evidence class.", None
+    metadata = receipt_metadata(receipt)
+    category = shared_token(metadata.get("category"), RECEIPT_LABEL)
+    kind = shared_token(metadata.get("kind"), RECEIPT_LABEL)
+    classification = RECEIPT_CLASSIFICATIONS.get(category)
+    if not classification or kind not in EVIDENCE_KINDS:
+        return "unconfirmed", "Receipt category or query kind is unavailable.", None
+    if category != evidence_category(kind) or classification != item["classification"]:
+        return "conflicting", "Receipt evidence category conflicts with the measurement classification.", None
+    if metadata.get("rows_returned") == 0:
+        return "conflicting", "The receipt returned no evidence rows.", None
+
+    billing = category == "actual_billing"
+    if item["currency"] is not None and category in {"measured_performance", "planner_estimate"}:
+        return "conflicting", "The evidence category does not support a currency amount.", None
+    scope = shared_token(receipt["resource"], SLUG)
+    recorded_scope = shared_token(metadata.get("resource"), SLUG)
+    if scope and recorded_scope and scope != recorded_scope:
+        return "conflicting", "The journal and receipt name different resource scopes.", None
+    recorded_metric = shared_token(metadata.get("metric"), RECEIPT_LABEL)
+    allowed_metrics = BILLING_METRICS if billing else RECEIPT_KIND_METRICS.get(kind, set())
+    if recorded_metric:
+        allowed_metrics = {recorded_metric}
+    if allowed_metrics and item["metric"] not in allowed_metrics:
+        return "conflicting", "The claimed metric conflicts with the receipt query.", None
+
+    claimed = observation_window(item["window_start"], item["window_end"])
+    covered = observation_window(metadata.get("start"), metadata.get("end"))
+    if claimed and covered and (claimed[0] < covered[0] or claimed[1] > covered[1]):
+        return "conflicting", "The claimed window extends outside the receipt window.", None
+    if not allowed_metrics:
+        return "unconfirmed", "The receipt metadata cannot establish the claimed metric.", None
+    if (claimed is None or covered is None) and (
+            classification == "actual_measurement" or any(
+                value is not None for value in (item["window_start"], metadata.get("start"), metadata.get("end")))):
+        return "unconfirmed", "The claim or receipt lacks complete observation-window bounds.", None
+    if claimed != covered and kind not in SUBWINDOW_RECEIPTS:
+        return "unconfirmed", "Receipt metadata cannot establish a narrower period for this aggregate.", None
+    if not scope or (not billing and item["resource"] != scope):
+        return "unconfirmed", "The claim's resource alias cannot be tied to the receipt scope.", None
+    if billing:
+        if item["currency"] is None:
+            return "unconfirmed", "The billing claim lacks a currency.", None
+        return "compatible", "Billing query scope matches. The resource alias and currency are model-reported.", category
+    if claimed != covered:
+        return "compatible", "The time series or event window covers the claimed subset.", category
+    return "compatible", "Receipt metadata matches the claim's scope.", category
+
+
 def shared_receipt(row):
     """A receipt excerpt intentionally ignores raw data, cursors, output and provider messages."""
-    stored = json.loads(row["evidence"] or "{}")
+    stored = receipt_metadata(row)
     result = {"id": shared_token(row["id"], HEX_ID),
               "operation": shared_token(row["name"], SLUG), "class": row["class"],
               "status": row["status"], "started_at": utc(row["started"]),
@@ -477,23 +576,34 @@ class Store:
 
     def shared_experiments(self, run_id, task=None):
         # Rank only on durable same-run records. Keep a reference even for an unproductive experiment.
-        return self.rows(
+        rows = self.rows(
             "WITH receipts AS ("
             " SELECT task,experiment,max(class='evidence' AND status='confirmed') AS has_evidence,"
-            " max(class='validate' AND status='confirmed' AND candidate<>''"
-            " AND json_extract(evidence,'$.revision')=candidate AND json_type(evidence,'$.accepted')='true')"
+            " max(CASE WHEN class='validate' AND status='confirmed' AND candidate<>'' AND json_valid(evidence)"
+            " THEN json_extract(evidence,'$.revision')=candidate AND json_type(evidence,'$.accepted')='true'"
+            " ELSE 0 END)"
             " AS has_validation FROM operations WHERE run=? GROUP BY task,experiment"
             "), records AS ("
             " SELECT e.task,e.number,e.status,coalesce(r.has_evidence,0) AS has_evidence,"
             " coalesce(r.has_validation,0) AS has_validation,"
-            " (coalesce(json_array_length(e.detail,'$.aggregate_measurements'),0)>0"
-            " OR coalesce(json_extract(e.detail,'$.measurements'),'')<>'') AS has_measurements,"
+            " CASE WHEN json_type(e.detail,'$.aggregate_measurements')='array'"
+            " THEN json_extract(e.detail,'$.aggregate_measurements') END AS aggregates,"
+            " coalesce(json_extract(e.detail,'$.measurements'),'')<>'' AS has_measurements,"
             " (e.detail IS NOT NULL OR e.structural IS NOT NULL OR e.finished IS NOT NULL OR r.task IS NOT NULL)"
             " AS recorded FROM experiments e LEFT JOIN receipts r ON e.task=r.task AND e.number=r.experiment"
             " WHERE e.run=? AND (? IS NULL OR e.task=?)"
-            ") SELECT *,CASE WHEN has_evidence AND has_measurements THEN 4 WHEN has_evidence THEN 3"
-            " WHEN status='retained' OR has_validation THEN 2 WHEN has_measurements THEN 1 ELSE 0 END AS priority"
-            " FROM records ORDER BY priority DESC,number DESC,task", run_id, run_id, task, task)
+            ") SELECT * FROM records", run_id, run_id, task, task)
+        for row in rows:
+            stored = row.pop("aggregates")
+            aggregates, _ = self.shared_aggregates(run_id, row["task"], row["number"],
+                                                   json.loads(stored) if stored else None)
+            supported = any(item["classification"] == "actual_measurement"
+                            and item["provenance_status"] == "compatible" for item in aggregates)
+            row["has_measurements"] = bool(row["has_measurements"] or aggregates)
+            row["priority"] = (4 if supported else 3 if row["has_evidence"] else
+                               2 if row["status"] == "retained" or row["has_validation"] else
+                               1 if row["has_measurements"] else 0)
+        return sorted(rows, key=lambda row: (-row["priority"], -row["number"], row["task"]))
 
     @staticmethod
     def experiment_ref(row):
@@ -536,15 +646,21 @@ class Store:
             validate_aggregates(items)
         except PolicyError:
             return [], 1
-        result, omitted = [], 0
+        refs = sorted({item["receipt_id"] for item in items if item["receipt_id"]})
+        receipts = {}
+        if refs:
+            placeholders = ",".join("?" for _ in refs)
+            receipts = {row["id"]: row for row in self.rows(
+                "SELECT id,class,resource,evidence FROM operations WHERE run=? AND task=? AND experiment=? "
+                f"AND status='confirmed' AND id IN ({placeholders})", run_id, task, experiment, *refs)}
+        result = []
         for item in items:
-            ref = item["receipt_id"]
-            if ref and not self.one("SELECT 1 FROM operations WHERE run=? AND task=? AND experiment=? "
-                                    "AND id=? AND status='confirmed'", run_id, task, experiment, ref):
-                omitted += 1
-                continue
-            result.append({**item, "limitations": shared_prose(item["limitations"], 220)})
-        return result, omitted
+            status, detail, category = aggregate_provenance(item, receipts.get(item["receipt_id"]))
+            result.append({**item, "receipt_id": item["receipt_id"] if status == "compatible" else None,
+                           "limitations": shared_prose(item["limitations"], 220),
+                           "provenance_status": status, "provenance_detail": detail,
+                           "evidence_category": category})
+        return result, 0
 
     def shared_experiment(self, run, task, experiment, page, *, compact=False):
         offset = (page - 1) * SHARED_PAGE_SIZE
@@ -600,7 +716,7 @@ class Store:
         }
         if aggregates[offset:] or (page == 1 and omitted):
             narrative["aggregate_measurements"] = aggregates[offset:offset + (3 if compact else limit)]
-            narrative["measurement_verification"] = "Model reported. A confirmed receipt supplies provenance only."
+            narrative["measurement_verification"] = "Values and calculations are model-reported. Compatible receipts establish provenance only."
             if omitted:
                 narrative["omitted_measurements"] = omitted
         if not compact:
