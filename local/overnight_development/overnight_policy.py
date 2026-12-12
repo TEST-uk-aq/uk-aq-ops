@@ -233,6 +233,12 @@ def file_hash(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def controller_fingerprint():
+    directory = Path(__file__).resolve().parent
+    paths = [*directory.glob("overnight*.py"), directory / "oscar_mcp.py", directory / "oscar_mcp_output.py"]
+    return fingerprint({path.name: file_hash(path) for path in paths})
+
+
 def utc(epoch=None):
     return datetime.fromtimestamp(time.time() if epoch is None else epoch, timezone.utc).isoformat(timespec="seconds")
 
@@ -479,11 +485,13 @@ def evidence_profile(spec):
 def validate_manifest(manifest, config, root):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
                     "max_tasks", "repos", "operations", "tasks", "exclusions"),
-         ("docs_revision", "templates", "shared_findings", "reasoning_effort"))
+         ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
     if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:
         raise PolicyError("Unsupported shared findings policy")
+    if "controller_sha256" in manifest and manifest["controller_sha256"] != controller_fingerprint():
+        raise PolicyError("The proposal's installed controller source pin changed")
     if "reasoning_effort" in manifest:
         reasoning_effort(manifest["reasoning_effort"])
     if manifest["mode"] == "overnight" and (not config.get("docs_checkout") or not REVISION.fullmatch(manifest.get("docs_revision", ""))):
@@ -520,7 +528,7 @@ def validate_manifest(manifest, config, root):
         if name.casefold() in seen:
             raise PolicyError("Repository names must be unique on case-insensitive filesystems")
         seen.add(name.casefold())
-        keys(spec, ("read", "write", "git"), ("branch", "checks", "agents_sha256", "agents_files"))
+        keys(spec, ("read", "write", "git"), ("branch", "checks", "agents_sha256", "agents_files", "baseline_revision"))
         for field in ("read", "write", "git"):
             if not isinstance(spec[field], list):
                 raise PolicyError(f"{field} must be a list")
@@ -530,6 +538,10 @@ def validate_manifest(manifest, config, root):
             raise PolicyError("Unsupported Git permission")
         if manifest["mode"] == "local" and (spec["git"] or "branch" in spec):
             raise PolicyError("Local mode uses a new run-owned workspace with no Git operations")
+        if "baseline_revision" in spec and (
+            manifest["mode"] != "overnight" or not REVISION.fullmatch(spec["baseline_revision"])
+        ):
+            raise PolicyError("A pinned TEST main baseline requires an exact overnight revision")
         if manifest["mode"] == "overnight":
             branch = spec.get("branch", "")
             if name.casefold() == config["docs_repo"].casefold():

@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS proposals (
     id TEXT PRIMARY KEY, created REAL NOT NULL, config TEXT NOT NULL, manifest TEXT NOT NULL,
     capabilities TEXT NOT NULL, sha256 TEXT NOT NULL, run TEXT
 );
+CREATE TABLE IF NOT EXISTS proposal_preflights (
+    proposal TEXT PRIMARY KEY REFERENCES proposals(id), details TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY, created REAL NOT NULL, deadline REAL NOT NULL, config TEXT NOT NULL,
     manifest TEXT NOT NULL, scope_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ready',

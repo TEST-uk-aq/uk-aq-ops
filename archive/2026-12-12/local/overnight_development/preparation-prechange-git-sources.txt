@@ -1,0 +1,12 @@
+Exact pre-change sources at TEST Ops 6bc085d3a4661e67485b5ce4cd8719756b015b70
+
+The earlier same-day archive copies are retained under AGENTS.md.
+The following committed blobs capture the pre-change bytes for the later 12 December preparation change.
+
+9592593f6abb7e871fb49ade4629632cbe86f596  local/overnight_development/overnight.py
+1f456f8e2612fb69ba4d5bc9e144d37eaef0d8c2  local/overnight_development/overnight_proposals.py
+4d08877e36ea1bdfd4b2abdd06cc31b62798f9a0  local/overnight_development/overnight_policy.py
+edc0c71c99b37cb19139276c3b424aa098e5d92e  local/overnight_development/overnight_remote.py
+ab316f333f762dabe1fc4409ba0570db89c7c814  local/overnight_development/overnight_state.py
+1a86b3bbeb9a0e0ae9edfce5701b91afaf6e4aaf  local/overnight_development/oscar_mcp_output.py
+8803f415d9a572a7578ab2ad25fa83bc9a62ccff  local/overnight_development/overnight_runner.py

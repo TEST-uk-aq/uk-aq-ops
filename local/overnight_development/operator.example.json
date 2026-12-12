@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "controller_config": "/absolute/private/overnight/config.json",
+  "catalogue": "/absolute/private/overnight/catalogue.json",
+  "capability_review": "/absolute/private/overnight/capability-review.json"
+}

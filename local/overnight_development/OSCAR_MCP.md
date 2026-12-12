@@ -33,6 +33,35 @@ Each call uses a fixed controller command and a minimal subprocess environment. 
 
 There are no MCP methods for commands, shell, files, databases, credentials, authorisation, startup, resume, reconciliation or budget changes. Pausing or stopping does not itself reconcile in-flight operations.
 
+## Prepare with Oscar
+
+Follow [the local preparation runbook](README.md#prepare-and-launch-a-reviewed-run) to create the persistent operator file and review the capability catalogue. Review the existing private tunnel's access before enabling proposals or run management. Use a fresh private adapter install and settings path for this revision. The new binding uses the same local controller state and existing tunnel.
+
+An optional `oscar` object in the operator file can look like this.
+
+```json
+{
+  "settings": "/absolute/private/oscar/overnight-settings.json",
+  "enable_proposals": true,
+  "management_minutes": 0,
+  "launchd_label": "uk.aq.oscar-tunnel",
+  "ready_port": 8080
+}
+```
+
+Set `management_minutes` above zero only after approving the existing five management controls for future launches. The grant applies to the exact launched run and expires at the earlier of the run deadline and the configured duration, up to 24 hours. A local retry retains that cap. Optionally add `previous_run` with an exact local run ID whose screened experiment findings you approve for sharing through this tunnel. Choose it explicitly after reviewing sensitivity. The adapter gets no history selector.
+
+Run `odctl stage-oscar` for a proposals-only initial binding, or `odctl stage-oscar "$run"` to bind an exact existing run read-only while testing the setup. Point the existing reviewed tunnel command at this revision's private `oscar_mcp.py` and the new fixed settings path. Keep the previous tunnel profile and runtime for rollback. Use `--check-config`, then restart the separately approved existing tunnel and refresh the plugin's tool catalogue. The launcher reloads that same LaunchAgent after later binds when `launchd_label` is set. Set `ready_port` to the port of the existing loopback readiness listener to verify the reload. For a foreground tunnel, reconnect it to load the staged settings. A process with stale settings stops serving its old binding.
+
+| Tool | Arguments | Result |
+| --- | --- | --- |
+| `objectives` | Optional `page` | Reviewed objective names, bounded descriptions, permitted profile names and allowance minima |
+| `prepare_run` | `request` using the same JSON shape as the local CLI | Exact inert proposal ID and fingerprint |
+| `preflight` | Adapter-issued proposal `id` | Recorded preparation checks, baseline revisions and capability review status |
+| `previous_findings` | Optional `page` | Screened newest-first experiment findings from the exact locally selected previous run |
+
+With this binding, use `prepare_run` for new proposals and `proposal` for readback. Use the local full proposal view and `launch-run` for operator approval and startup. The MCP interface carries no operator approval or launch command. The existing tunnel's stdio path provides no independently authenticated operator action for granting either. Oscar can continue to use its enabled management tools after verifying that `status` shows the intended run.
+
 ## Review access before activating
 
 In the Platform tunnel settings and ChatGPT plugin settings, verify the exact existing tunnel ID, its association with the intended personal workspace, the principals who can use it, the plugin's private visibility and the clients allowed to invoke it. Include Oscar and the project ChatGPT only where both are intended. Review any other app, workspace share or product route attached to the tunnel. Verify the key's restrictions from its existing metadata without opening the key file. Keep tool confirmation enabled for writes. Use only read-only mode while any of these checks are unresolved.

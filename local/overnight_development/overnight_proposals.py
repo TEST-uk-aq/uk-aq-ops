@@ -16,7 +16,7 @@ from overnight_state import lock, write_atomic
 
 def catalogue_review(config, catalogue, root):
     """Resolve fingerprints from already selected local executable files and reviewed commits."""
-    keys(catalogue, ("defaults", "repositories", "operations"))
+    keys(catalogue, ("defaults", "repositories", "operations"), ("objectives",))
     if not isinstance(catalogue["repositories"], dict) or not isinstance(catalogue["operations"], dict):
         raise PolicyError("Catalogue repositories and operations must be named objects")
     for name, entry in catalogue["repositories"].items():
@@ -59,9 +59,19 @@ def catalogue_review(config, catalogue, root):
     return catalogue
 
 
-def propose(store, config, catalogue, request):
+def resolve_catalogue(store, config, catalogue):
     config = validate_config(deepcopy(config), store.root, fill_tool_hashes=True)
     catalogue = catalogue_review(config, deepcopy(catalogue), store.root)
+    return config, catalogue
+
+
+def propose(store, config, catalogue, request):
+    config, catalogue = resolve_catalogue(store, config, catalogue)
+    manifest = compile_manifest(config, catalogue, request, store.root)
+    return save_proposal(store, config, catalogue, manifest)
+
+
+def compile_manifest(config, catalogue, request, root):
     keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort"))
     defaults = catalogue["defaults"]
     keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
@@ -114,12 +124,18 @@ def propose(store, config, catalogue, request):
     if not isinstance(requested_ops, list) or any(name not in catalogue["operations"] for name in requested_ops):
         raise PolicyError("Select approved operation names")
     manifest["operations"] = {name: catalogue["operations"][name] for name in requested_ops}
-    manifest = validate_manifest(manifest, config, store.root)
+    return validate_manifest(manifest, config, root)
+
+
+def save_proposal(store, config, catalogue, manifest, *, ident=None, preflight=None):
     capabilities = fingerprint([config, catalogue])
     digest = fingerprint([config, manifest, capabilities])
-    ident = uuid4().hex
-    store.update("INSERT INTO proposals (id,created,config,manifest,capabilities,sha256) VALUES (?,?,?,?,?,?)",
-                 ident, time.time(), canonical(config), canonical(manifest), capabilities, digest)
+    ident = ident or uuid4().hex
+    with store.tx():
+        store.update("INSERT INTO proposals (id,created,config,manifest,capabilities,sha256) VALUES (?,?,?,?,?,?)",
+                     ident, time.time(), canonical(config), canonical(manifest), capabilities, digest)
+        if preflight is not None:
+            store.update("INSERT INTO proposal_preflights (proposal,details) VALUES (?,?)", ident, canonical(preflight))
     return summary(store, ident)
 
 
@@ -140,7 +156,7 @@ def summary(store, ident):
             },
             "usage": manifest["usage"], "docs_revision": manifest.get("docs_revision"), "objectives": manifest["tasks"], "exclusions": manifest["exclusions"],
             "budgets": {key: manifest[key] for key in ("turns_per_task", "experiments_per_task", "max_tasks")},
-            "repositories": {name: {key: spec[key] for key in ("branch", "git", "read", "write", "checks", "agents_sha256", "agents_files")
+            "repositories": {name: {key: spec[key] for key in ("branch", "git", "read", "write", "checks", "agents_sha256", "agents_files", "baseline_revision")
                                      if key in spec} for name, spec in manifest["repos"].items()},
             "operations": {name: {key: spec[key] for key in ("class", "repo", "target", "resource", "adapter", "sha256", "scope", "max_calls", "timeout", "rollback")}
                            for name, spec in manifest["operations"].items()}}
@@ -165,6 +181,11 @@ def authorise(store, ident, digest, evidence_path=None):
             verified = load_json(private_file(evidence_path.expanduser()))
             if verified.get("capabilities_sha256") != row["capabilities"]:
                 raise PolicyError("Capability evidence is for a different catalogue")
+            pin = manifest.get("controller_sha256")
+            if pin:
+                from overnight_policy import controller_fingerprint
+                if verified.get("controller_sha256") != pin or pin != controller_fingerprint():
+                    raise PolicyError("Capability evidence is for a different installed controller")
             directory = store.root / "proposal-authorities"
             directory.mkdir(mode=0o700, exist_ok=True)
             authority = directory / (ident + ".json")

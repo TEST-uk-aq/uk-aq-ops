@@ -12,10 +12,14 @@ from uuid import uuid4
 
 from overnight_codex import Codex, ProtocolError
 from overnight_isolation import verify_isolation
-from overnight_policy import (PolicyError, clean, keys, load_json, private_dir, rate_observation,
+from overnight_policy import (PolicyError, clean, integer, keys, load_json, private_dir, rate_observation,
                               slug, text, validate_config, validate_manifest)
 from overnight_runner import Runner
 from overnight_proposals import authorise, propose, summary as proposal_summary
+from overnight_preparation import (
+    Operator, bind_launched, bind_oscar, capability_review, launch_run, objective_page, preflight, prepare_run, read_object,
+    reviewed_objectives,
+)
 from overnight_state import Store, lock, render_report
 from overnight_remote import Operations
 
@@ -28,23 +32,28 @@ def launcher(store, run_id, *, background, caffeinate):
     run = store.run(run_id)
     if run["stop_reason"]:
         raise PolicyError(f'Run is permanently stopped: {run["stop_reason"]}')
-    if not background and not caffeinate:
+    if background:
+        json_output(spawn_background(store, run_id, caffeinate=caffeinate))
+        return 0
+    if not caffeinate:
         return Runner(store, run_id).execute()
+    return subprocess.call(["/usr/bin/caffeinate", "-i", sys.executable, str(Path(__file__).resolve()),
+                            "--root", str(store.root), "start", run_id])
+
+
+def spawn_background(store, run_id, *, caffeinate):
     command = [sys.executable, str(Path(__file__).resolve()), "--root", str(store.root), "start", run_id]
     if caffeinate:
         command = ["/usr/bin/caffeinate", "-i", *command]
-    if not background:
-        return subprocess.call(command)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     output = store.root / run_id / f"{stamp}_launch_{uuid4().hex[:8]}.log"
     with output.open("xb") as log:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                 start_new_session=True)
-    json_output({"run": run_id, "launcher_pid": proc.pid, "launch_log": str(output)})
-    return 0
+    return {"run": run_id, "launcher_pid": proc.pid, "launch_log": str(output)}
 
 
-def oscar(store, run_id=None, *, config=None, catalogue=None):
+def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None):
     """Attach a trusted bridge to this process's stdio. The bridge gets no operator verbs."""
     if run_id:
         store.run(run_id)
@@ -68,7 +77,17 @@ def oscar(store, run_id=None, *, config=None, catalogue=None):
                 raise PolicyError("Invalid request method")
             params = payload.get("params", {})
             if not run_id:
-                if method == "propose":
+                if operator is not None and method == "objectives":
+                    keys(params, (), ("page",))
+                    page = integer(params.get("page", 1), 1, 9, "objective page")
+                    result = objective_page(operator.catalogue(), page)
+                elif operator is not None and method == "prepare_run":
+                    keys(params, ("request",))
+                    result = prepare_run(store, operator, params["request"])
+                elif operator is not None and method == "preflight":
+                    keys(params, ("id",))
+                    result = preflight(store, slug(params["id"]))
+                elif operator is None and method == "propose":
                     keys(params, ("request",))
                     result = propose(store, config, catalogue, params["request"])
                 elif method == "proposal":
@@ -76,6 +95,14 @@ def oscar(store, run_id=None, *, config=None, catalogue=None):
                     result = proposal_summary(store, slug(params["id"]))
                 else:
                     raise PolicyError("Unsupported Oscar proposal action")
+            elif method == "previous_findings":
+                keys(params, (), ("page",))
+                page = integer(params.get("page", 1), 1, 1000, "findings page")
+                experiments = view(store, run_id, "experiments")
+                offset = (page - 1) * 12
+                end = max(0, len(experiments) - offset)
+                result = {"run": run_id, "experiments": list(reversed(experiments[max(0, end - 12):end])),
+                          "next_page": page + 1 if end > 12 else None, "total": len(experiments)}
             elif method in views:
                 keys(params, ())
                 result = view(store, run_id, method)
@@ -85,7 +112,7 @@ def oscar(store, run_id=None, *, config=None, catalogue=None):
             else:
                 raise PolicyError("Unsupported Oscar action")
             response = {"id": request_id, "ok": True, "result": result}
-        except (PolicyError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        except (PolicyError, ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error) as exc:
             response = {"id": request_id, "ok": False, "error": clean(str(exc), 250)}
         print(json.dumps(response, ensure_ascii=True), flush=True)
     return 0
@@ -106,7 +133,22 @@ def view(store, run_id, method):
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--root", type=Path, default=Path.home() / ".local/state/uk-aq-overnight")
+    cli.add_argument("--operator", type=Path, default=Path.home() / ".config/uk-aq-overnight/operator.json",
+                     help="private persistent configuration for the preparation workflow")
     commands = cli.add_subparsers(dest="command", required=True)
+    commands.add_parser("objectives", help="list reusable reviewed objective templates")
+    commands.add_parser("oscar-prepare", help="restricted Oscar preparation JSON-lines interface")
+    prep = commands.add_parser("prepare-run", help="preflight and save an inert run request")
+    prep.add_argument("request", type=Path)
+    for name in ("preflight", "capability-review", "launch-run", "bind-oscar"):
+        sub = commands.add_parser(name)
+        sub.add_argument("id")
+        if name in {"launch-run", "bind-oscar"}:
+            sub.add_argument("--sha256", required=True)
+        if name == "launch-run":
+            sub.add_argument("--caffeinate", action="store_true")
+    bootstrap = commands.add_parser("stage-oscar", help="write the initial read-only Oscar settings")
+    bootstrap.add_argument("run", nargs="?")
     prepare = commands.add_parser("prepare", help="authorise and persist a new run as the operator")
     prepare.add_argument("--config", required=True, type=Path)
     prepare.add_argument("--manifest", required=True, type=Path)
@@ -256,7 +298,24 @@ def main():
                     json_output(result)
             return 0
         store = Store(root)
-        if args.command == "prepare":
+        if args.command == "objectives":
+            json_output(reviewed_objectives(Operator(args.operator).catalogue()))
+        elif args.command == "oscar-prepare":
+            return oscar(store, operator=Operator(args.operator))
+        elif args.command == "prepare-run":
+            json_output(prepare_run(store, Operator(args.operator), read_object(args.request, private=False, limit=32768)))
+        elif args.command == "preflight":
+            json_output(preflight(store, args.id))
+        elif args.command == "capability-review":
+            json_output(capability_review(store, args.id))
+        elif args.command == "launch-run":
+            json_output(launch_run(store, Operator(args.operator), args.id, args.sha256, spawn_background,
+                                   caffeinate=args.caffeinate))
+        elif args.command == "bind-oscar":
+            json_output(bind_launched(store, Operator(args.operator), args.id, args.sha256))
+        elif args.command == "stage-oscar":
+            json_output({"oscar_binding": bind_oscar(store, Operator(args.operator), args.run, activate=False)})
+        elif args.command == "prepare":
             config = validate_config(load_json(args.config), root)
             manifest = validate_manifest(load_json(args.manifest), config, root)
             if any(op["class"] == "evidence" for op in manifest["operations"].values()):
@@ -300,7 +359,7 @@ def main():
         else:
             data = load_json(args.task, 32768) if args.command == "submit" else vars(args)
             json_output(store.control(args.run, args.command, data))
-    except (PolicyError, ProtocolError, TypeError, KeyError, OSError, ValueError, sqlite3.Error) as exc:
+    except (PolicyError, ProtocolError, TypeError, KeyError, OSError, ValueError, RecursionError, sqlite3.Error) as exc:
         print(f"Overnight controller error: {clean(exc, 500)}", file=sys.stderr)
         return 1
     return 0

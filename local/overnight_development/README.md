@@ -94,6 +94,52 @@ the preflight. If the credential is missing or its provenance is uncertain, disc
 credential while offline and sign in to the dedicated account again. Keep this recovery local
 and out of logs, Oscar and repository operations.
 
+## Prepare and launch a reviewed run
+
+Run the controller directly from a reviewed private installation outside Dropbox and Git. Use a new install directory for this revision, copying the active `overnight*.py` files, `oscar_mcp.py` and `oscar_mcp_output.py` together. Keep the existing private controller state, dedicated repository root and overnight authentication vault. Use the existing scoped TEST Git credential path in the controller configuration.
+
+Create a private operator file from [operator.example.json](operator.example.json). Give it absolute paths to the existing controller configuration and reviewed capability catalogue, plus a path for the operator's capability review. The files should have mode `0600` and their immediate directories should have mode `0700`. Use `codex_account_sha256` in the controller configuration to bind the existing dedicated ChatGPT sign-in. If this is the first use of persistent sign-in, follow [persistent overnight sign-in](#persistent-overnight-sign-in) once. Reuse that account and the current scoped TEST Git credential for subsequent runs.
+
+Add reusable objectives under `objectives` in the existing catalogue. Each entry has a `task` with the existing task fields, optional named `operations` for that repository and an optional `git` permission list from the existing repository profile. Reuse suitable tasks from reviewed requests and manifests. Use the same ID as the catalogue key. For overnight repositories, retain their reviewed instructions checkout, exact instructions revision and any nested instruction paths. Retain the pinned authoritative System Docs revision in catalogue defaults. See [the example catalogue](catalogue.example.json).
+
+For a night, copy [run-request.example.json](run-request.example.json), set an explicit future London deadline, and select objectives and reserves. Set per-objective priorities or instructions on each selection. Optional top-level `instructions` apply to all selected objectives. `reasoning_effort` is optional at both levels. A task-level value takes precedence. Medium is the default in the absence of a catalogue or run setting. Structured-only delivery is the controller default for this preparation workflow. Reserves are remaining percentages before the existing buffers are added. Each must meet the catalogue minimum.
+
+When the catalogue has no suitable template, supply a `free_form` selection with a `task` containing `id`, `repo`, `objective` and `completion`. Optional task fields are `baseline`, `completion_criteria` and `required_operations`. Optional `free_form.git` and `free_form.operations` select existing reviewed capabilities for that repository. The same exact proposal review covers free-form tasks and any additional instructions. Overnight selections include the catalogue's required local branch and commit permissions. Any push, PR or named operation is selected explicitly in the template profile or free-form request and appears in the proposal. The controller combines the selected permissions for objectives that share a repository.
+
+Use the same operator and state paths with the local CLI and Oscar. For example, define a shell function for the reviewed install.
+
+```bash
+odctl() {
+  python3 -E -s -B "$overnight_install/overnight.py" --root "$overnight_state" \
+    --operator "$overnight_operator" "$@"
+}
+
+odctl objectives
+odctl prepare-run request.json
+odctl preflight "$proposal"
+odctl proposal "$proposal"
+```
+
+Set `proposal` and `sha256` from the returned proposal ID and full fingerprint. Preparation records its checks in the existing state store, with an invocation log and report under the state root. It checks local isolation, the dedicated sign-in file, the applicable instruction files, the pinned System Docs checkout, TEST repository identity and main protection, and fresh overnight branch names. It uses read-only Git references and local commit objects. If a reviewed TEST checkout lacks the observed main commit, fetch that TEST main into its reviewed checkout and retry. Launch checks the pin again and holds the proposal if main has advanced. The controller fetches the run workspace at execution and proves the fetched revision matches the reviewed pin before using it. Historical baseline packages and their retained candidates remain usable with their original controller.
+
+When `preflight` reports `operator_review_required`, use the template in the preparation invocation directory or print it with `odctl capability-review "$proposal"`. Fill its evidence and UTC epoch expiry in the configured private capability review file. Review the exact installed sources, credential scope, protection and merge rules, workflow permissions, included-only account settings, and provider or operational capabilities where listed. The review must expire after the requested deadline and within seven days of use. A matching, current review can cover later proposals with the same configuration, catalogue, installed controller and credentials. It carries capability evidence and no run approval.
+
+Review the complete `proposal` output, including the selected objectives, deadlines, reserves, Git permissions, paths and operations. Running the following command with its full fingerprint records the operator's exact approval and starts that proposal in the background.
+
+```bash
+odctl launch-run "$proposal" --sha256 "$sha256" --caffeinate
+```
+
+The launch checks the included allowance through private Codex account metadata, with no model turn during preflight. The result includes a launcher PID and log path. Use `odctl status "$run"` to verify the run entered execution. The ordinary controller still controls admission, usage, deadlines, execution, retention and reports. A failed or uncertain handoff after an initial launch claim requires checking the run's status and launch log before using the existing recovery commands.
+
+If Oscar is configured, the launcher binds the authorised run automatically. See [Oscar MCP setup](OSCAR_MCP.md#prepare-with-oscar). If the binding fails, inspect `oscar_binding` and `oscar_error` in the launch result. After resolving it, `odctl bind-oscar "$proposal" --sha256 "$sha256"` retries the binding without starting development again.
+
+### Operational acceptance and rollback
+
+Use the next meaningful, separately approved TEST run to confirm proposal readback, baseline readback from controller Git evidence, one exact operator approval, admission with the selected allowance reserves, requested reasoning and action delivery in the report, and Oscar status for the exact launched run. If previous findings or management are enabled, check their exact bindings, expiry and permitted scope. Observe the outcome and save the existing run and invocation reports.
+
+Keep the older private runtime and tunnel profile for rollback. Restore their prior fixed settings and restart the existing tunnel if needed. Existing runs, state rows, workspaces and reports stay available. Use the original reviewed runtime for any run pinned to it.
+
 ## Propose and authorise a nightly run
 
 New overnight proposals default to Medium reasoning. Choose Low explicitly for routine inspection,

@@ -1,0 +1,11 @@
+{
+  "objectives": [
+    {
+      "template": "scratch-check",
+      "priority": 10,
+      "instructions": "Record the syntax check result."
+    }
+  ],
+  "deadline": "2030-01-01T06:00:00+00:00",
+  "reserves": {"five_hour": 25, "weekly": 35}
+}

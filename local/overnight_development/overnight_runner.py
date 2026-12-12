@@ -11,9 +11,9 @@ from uuid import uuid4
 from overnight_codex import (ACTIONS, ACTION_FIELDS, BROKER_ACTIONS, DISPOSITIONS, LOCAL_ACTIONS,
                              Codex, ProtocolError, protocol_label, turn_error, wire_text)
 from overnight_isolation import verify_isolation
-from overnight_policy import (SHARED_FINDINGS, PolicyError, bounded_finding, canonical, clean, contains_secret, fingerprint,
-                              keys, private_dir, paid_capacity, rate_observation, relative, slug, text, usage_available,
-                              usage_stop)
+from overnight_policy import (SHARED_FINDINGS, PolicyError, bounded_finding, canonical, clean, contains_secret,
+                              controller_fingerprint, fingerprint, keys, private_dir, paid_capacity, rate_observation,
+                              relative, slug, text, usage_available, usage_stop)
 from overnight_remote import Git, Operations, WorkspaceFetchTimeout, evidence_authority, require_authority
 from overnight_state import FINDING_FIELDS, Invocation, lock, validate_aggregates
 from overnight_workspace import Workspace, permitted, safe_name
@@ -213,6 +213,9 @@ class Runner:
 
     def cycle(self):
         self.log.begin("verifying the local execution boundary")
+        pin = self.run["manifest"].get("controller_sha256")
+        if pin and pin != controller_fingerprint():
+            raise PolicyError("The authorised controller source pin changed")
         diagnostic = verify_isolation(self.store.root, self.tick)
         self.store.event(self.id, "isolation", canonical(diagnostic))
         if self.mode == "overnight":

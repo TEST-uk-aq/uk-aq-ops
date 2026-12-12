@@ -359,6 +359,7 @@ def proposal(value):
         "scope": literal(re.escape(SHARED_FINDINGS_SCOPE) + "|" + re.escape("Disabled for this legacy proposal.")),
     }, required=("policy", "scope"))
     repo = lambda item: record(item, {"branch": branch, "git": lambda entries: rows(entries, ident, 10),
+                                      "baseline_revision": revision,
                                       "checks": lambda entries: named(entries, lambda _: True)})
     return record(value, {"proposal": literal(PROPOSAL), "sha256": literal(rf"{HEX}{{64}}"),
                           "capabilities_sha256": literal(rf"{HEX}{{64}}"), "created_at": timestamp,
@@ -414,11 +415,40 @@ def project(method, value, run, proposal_id=None):
         return rows(value, experiment, 20, latest=True)
     if method == "evidence":
         return record(value, EVIDENCE, required=("evidence", "operations", "git"))
-    if method in ("proposal", "propose"):
+    if method == "previous_findings":
+        output = record(value, {"run": literal(RUN), "experiments": lambda items: rows(items, experiment, 12),
+                                "next_page": nullable(integer), "total": integer},
+                        required=("run", "experiments", "next_page", "total"))
+        if output["run"] != run:
+            raise ResponseError()
+        return output
+    if method == "objectives":
+        profile = lambda item: record(item, {"task": objective, "git": lambda items: rows(items, ident, 5),
+                                             "operations": lambda items: rows(items, ident, 20)}, required=("task",))
+        return record(value, {"objectives": lambda items: named(items, profile, 12),
+                              "next_page": nullable(integer), "reasoning_effort": ident,
+                              "repositories": lambda items: named(items, lambda repo: record(repo, {
+                                  "git": lambda permissions: rows(permissions, ident, 5)}), 15),
+                              "operations": lambda items: named(items, lambda op: record(op, {
+                                  "repo": ident, "class": ident}), 20),
+                              "allowance": lambda item: record(item, {"five_hour": allowance, "weekly": allowance})},
+                      required=("objectives", "next_page"))
+    if method == "preflight":
+        output = record(value, {
+            "proposal": literal(PROPOSAL), "checked_at": timestamp, "status": literal("prepared"),
+            "isolation": literal("passed"), "dedicated_auth": literal("present"),
+            "allowance": literal("checked_at_launch"),
+            "capability_review": literal("current|operator_review_required|not_applicable"),
+            "docs_revision": nullable(revision), "baselines": lambda item: named(item, revision, 15),
+        }, required=("proposal", "status", "checked_at"))
+        if output["proposal"] != proposal_id:
+            raise ResponseError()
+        return output
+    if method in ("proposal", "propose", "prepare_run"):
         output = proposal(value)
         if proposal_id is not None and output["proposal"] != proposal_id:
             raise ResponseError()
-        if method == "propose" and output["authorised_run"] is not None:
+        if method in {"propose", "prepare_run"} and output["authorised_run"] is not None:
             raise ResponseError()
         return output
     expected = "stopped" if method == "stop" else "accepted"

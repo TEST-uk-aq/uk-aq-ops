@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from overnight_evidence import EvidenceError, WIRE_LIMIT, validate_query
 from overnight_isolation import capture, minimal_env
-from overnight_policy import (PolicyError, REVISION, canonical, clean, redact, file_hash, keys,
+from overnight_policy import (PolicyError, REVISION, canonical, clean, controller_fingerprint, redact, file_hash, keys,
                               load_json, private_file, relative, contains_secret, evidence_profile, fingerprint, utc)
 from overnight_state import evidence_category
 
@@ -27,6 +27,24 @@ class NoRedirect(request.HTTPRedirectHandler):
         raise PolicyError("Redirect refused by the GitHub capability broker")
 
 
+def capability_requirements(manifest):
+    checks = {"codex_boundary", "included_only_account"}
+    if manifest["mode"] == "overnight":
+        checks.update({"test_repository_access", "main_and_merge_protection", "system_docs_read_only",
+                       "branch_workflow_permissions"})
+    operations = manifest["operations"]
+    if any(spec["class"] != "evidence" for spec in operations.values()):
+        checks.update({"adapter_credentials", "shared_test_coordination", "candidate_execution_boundary"})
+    hosted = {name for name, spec in operations.items() if spec["class"] == "evidence"}
+    return checks, hosted
+
+
+def reviewed_checks(record, required):
+    return isinstance(record, dict) and all(
+        isinstance(record.get(key), str) and record[key].strip() for key in required
+    )
+
+
 def require_authority(run):
     config = run["config"]
     try:
@@ -34,19 +52,24 @@ def require_authority(run):
         token_file = private_file(Path(config["git_credentials"]))
     except KeyError:
         raise PolicyError("Overnight mode requires operator authority evidence and a scoped TEST credential file") from None
-    checks = {"codex_boundary", "test_repository_access", "main_and_merge_protection",
-              "system_docs_read_only", "branch_workflow_permissions", "included_only_account"}
-    if any(spec["class"] != "evidence" for spec in run["manifest"]["operations"].values()):
-        checks.update({"adapter_credentials", "shared_test_coordination", "candidate_execution_boundary"})
+    checks, _ = capability_requirements(run["manifest"])
     if (attestation.get("scope_sha256") != run["scope_hash"] or
             attestation.get("codex_sha256") != file_hash(Path(config["codex_binary"])) or
             attestation.get("credential_sha256") != file_hash(token_file) or
             not isinstance(attestation.get("expires_at_epoch"), (int, float)) or
             not run["deadline"] <= attestation["expires_at_epoch"] <= time.time() + 86400 * 7 or
-            not isinstance(attestation.get("evidence"), dict) or
-            any(not isinstance(attestation["evidence"].get(key), str) or not attestation["evidence"][key].strip()
-                for key in checks)):
+            not reviewed_checks(attestation.get("evidence"), checks)):
         raise PolicyError("Operator verification is missing, expired, or bound to a different run or credential")
+    if "controller_sha256" in attestation and attestation["controller_sha256"] != controller_fingerprint():
+        raise PolicyError("The authorised controller source pin changed")
+    return scoped_git_token(config)
+
+
+def scoped_git_token(config):
+    try:
+        token_file = private_file(Path(config["git_credentials"]))
+    except KeyError:
+        raise PolicyError("Configure the existing scoped TEST Git credential file") from None
     token = token_file.read_text().strip()
     if not re.fullmatch(r"(github_pat_[A-Za-z0-9_]{25,250}|ghs_[A-Za-z0-9_]{25,250})", token):
         raise PolicyError("Use a restricted GitHub App installation token or fine-grained GitHub credential")
@@ -83,17 +106,10 @@ class WorkspaceFetchTimeout(TimeoutError):
     """A read-only workspace fetch exhausted its bounded retries."""
 
 
-class Git:
-    def __init__(self, store, run, tick, log=lambda _: None):
-        self.store, self.run, self.tick = store, run, tick
-        self.log = log
-        self.config = run["config"]
-        self.run_id = run["id"]
-        self.owner = self.config["test_owner"]
-        self.home = store.root / run["id"]
-        self.token = require_authority(run)
-        self.root = Path(self.config["repositories_root"])
-        self.clone_root = self.root / "clones"
+class GitTransport:
+    def __init__(self, home, config, token, tick):
+        self.home, self.config, self.token, self.tick = home, config, token, tick
+        self.owner = config["test_owner"]
 
     def url(self, repo):
         return f"https://github.com/{self.owner}/{repo}.git"
@@ -127,6 +143,77 @@ class Git:
             # Git stderr may include a remote response or credential-bearing hook output.
             raise PolicyError(f"Git {args[0]} failed or output exceeded its limit (exit {status})")
         return output.decode("utf-8", errors="strict").rstrip("\n")
+
+    def api(self, path, method="GET", payload=None):
+        self.tick(safe_finish=method != "GET")
+        url = "https://api.github.com" + path
+        req = request.Request(url, method=method,
+                              data=canonical(payload).encode() if payload is not None else None,
+                              headers={"Authorization": "Bearer " + self.token, "User-Agent": "uk-aq-overnight",
+                                       "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
+        opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+        try:
+            with opener.open(req, timeout=10) as handle:
+                data = handle.read(262145)
+            if len(data) > 262144:
+                raise PolicyError("GitHub response exceeded broker limit")
+            return json.loads(data)
+        except error.HTTPError as exc:
+            raise PolicyError(f"GitHub capability request returned HTTP {exc.code}") from None
+
+    def repository_main(self, repo, *, require_push=False):
+        remote = self.api(f"/repos/{self.owner}/{repo}")
+        if (remote.get("full_name", "").casefold() != f"{self.owner}/{repo}".casefold()
+                or remote.get("default_branch") != "main" or remote.get("archived")):
+            raise PolicyError("GitHub did not confirm the expected TEST repository and main branch")
+        if require_push and remote.get("permissions", {}).get("push") is not True:
+            raise PolicyError("GitHub did not confirm candidate push access")
+        main = self.api(f"/repos/{self.owner}/{repo}/branches/main")
+        if main.get("protected") is not True:
+            raise PolicyError("GitHub does not report main as protected")
+        return main.get("commit", {}).get("sha")
+
+    def remote_refs(self, directory, repo, branch_ref, timeout=45):
+        output = self.git(directory, "ls-remote", "--refs", self.url(repo), "refs/heads/main", branch_ref,
+                          remote=True, timeout=timeout)
+        return {ref: sha for sha, ref in (line.split("\t") for line in output.splitlines())}
+
+    def verify_agents(self, directory, repo, revision, spec):
+        pins = {"AGENTS.md": spec["agents_sha256"], **spec.get("agents_files", {})}
+        # Include ancestor instructions of exact file scopes and nested instructions
+        # inside declared directory scopes, plus a possible root override.
+        names = {"AGENTS.md", "AGENTS.override.md"}
+        for prefix in spec["read"] + spec["write"]:
+            path = relative(prefix)
+            names.update((parent / filename).as_posix() for parent in path.parents
+                         for filename in ("AGENTS.md", "AGENTS.override.md"))
+        target_paths = sorted(names | set(spec["read"] + spec["write"]))
+        entries = self.git(directory, "--literal-pathspecs", "ls-tree", "-r", "--name-only", "-z", revision,
+                           "--", *target_paths, limit=1_000_000).split("\0")
+        found = {name for name in entries if Path(name).name.casefold() in {"agents.md", "agents.override.md"}}
+        if "AGENTS.md" not in found or not found <= pins.keys():
+            raise PolicyError("Applicable instructions include an unreviewed or missing AGENTS.md/override")
+        instructions = ""
+        for name in sorted(found):
+            code, raw = capture(["/usr/bin/git", "cat-file", "blob", f"{revision}:{name}"], directory,
+                                minimal_env(self.home), 15, tick=self.tick, limit=65536)
+            if code or len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != pins[name]:
+                raise PolicyError(f"Applicable instructions differ from the operator-reviewed {name}")
+            if name == "AGENTS.md":
+                instructions = raw.decode("utf-8")
+        opted_in = AUTHORITY_MARKER in instructions.splitlines()
+        legacy = repo == "uk-aq-ops" and pins["AGENTS.md"] == OPS_LEGACY_RULE
+        if not (opted_in or legacy):
+            raise PolicyError("Repository instructions lack the explicit Overnight Development contract opt-in")
+
+
+class Git(GitTransport):
+    def __init__(self, store, run, tick, log=lambda _: None):
+        super().__init__(store.root / run["id"], run["config"], require_authority(run), tick)
+        self.store, self.run, self.log = store, run, log
+        self.run_id = run["id"]
+        self.root = Path(self.config["repositories_root"])
+        self.clone_root = self.root / "clones"
 
     def verify_config(self, directory, repo):
         gitdir = directory / ".git"
@@ -191,26 +278,22 @@ class Git:
             self.git(directory, "init", "--template=", "--initial-branch=main")
             self.git(directory, "config", "--local", "remote.origin.url", self.url(repo))
         self.verify_config(directory, repo)
-        remote_repo = self.api(f"/repos/{self.owner}/{repo}")
-        if (remote_repo.get("full_name", "").casefold() != f"{self.owner}/{repo}".casefold()
-                or remote_repo.get("default_branch") != "main" or remote_repo.get("archived")):
-            raise PolicyError("GitHub did not confirm the expected TEST repository and main branch")
-        main = self.api(f"/repos/{self.owner}/{repo}/branches/main")
-        if main.get("protected") is not True:
-            raise PolicyError("GitHub does not report main as protected")
+        self.repository_main(repo)
         if row:
             if self.git(directory, "symbolic-ref", "HEAD") != branch_ref:
                 raise PolicyError("Dedicated checkout is no longer on its authorised branch")
-            self.verify_agents(directory, repo, row["head"])
+            self.verify_agents(directory, repo, row["head"], spec)
             return directory
         if self.git(directory, "status", "--porcelain=v1", "--untracked-files=all"):
             raise PolicyError("Dedicated clone has existing changes requiring operator review")
         remote_main = "refs/remotes/origin/main"
         remote_branch = "refs/remotes/origin/" + branch
-        available = self.git(directory, "ls-remote", "--refs", self.url(repo), "refs/heads/main", branch_ref, remote=True)
-        refs = dict((ref, sha) for sha, ref in (line.split("\t") for line in available.splitlines()))
+        refs = self.remote_refs(directory, repo, branch_ref)
         if not REVISION.fullmatch(refs.get("refs/heads/main", "")):
             raise PolicyError("Could not establish a TEST main baseline")
+        pinned = spec.get("baseline_revision")
+        if pinned and (refs["refs/heads/main"] != pinned or branch_ref in refs):
+            raise PolicyError("The reviewed TEST main or unused candidate branch changed before checkout")
         refspecs = [f"+refs/heads/main:{remote_main}"]
         if branch_ref in refs:
             refspecs.append(f"+{branch_ref}:{remote_branch}")
@@ -231,9 +314,11 @@ class Git:
                 self.log(f"{repo}: Git fetch complete")
                 break
         main_revision = self.git(directory, "rev-parse", remote_main)
+        if pinned and main_revision != pinned:
+            raise PolicyError("TEST main changed during checkout. Prepare and approve a fresh proposal")
         head = self.git(directory, "rev-parse", remote_branch) if branch_ref in refs else main_revision
-        self.verify_agents(directory, repo, main_revision)
-        self.verify_agents(directory, repo, head)
+        self.verify_agents(directory, repo, main_revision, spec)
+        self.verify_agents(directory, repo, head, spec)
         base = self.git(directory, "merge-base", main_revision, head) if branch_ref in refs else main_revision
         if not REVISION.fullmatch(base):
             raise PolicyError("Could not establish the overnight branch baseline")
@@ -248,54 +333,8 @@ class Git:
                           self.run_id, repo, branch, base, head, head if branch_ref in refs else None)
         return directory
 
-    def verify_agents(self, directory, repo, revision):
-        spec = self.run["manifest"]["repos"][repo]
-        pins = {"AGENTS.md": spec["agents_sha256"], **spec.get("agents_files", {})}
-        # Include ancestor instructions of exact file scopes and nested instructions
-        # inside declared directory scopes, plus a possible root override.
-        names = {"AGENTS.md", "AGENTS.override.md"}
-        for prefix in spec["read"] + spec["write"]:
-            path = relative(prefix)
-            names.update((parent / filename).as_posix() for parent in path.parents
-                         for filename in ("AGENTS.md", "AGENTS.override.md"))
-        target_paths = sorted(names | set(spec["read"] + spec["write"]))
-        entries = self.git(directory, "--literal-pathspecs", "ls-tree", "-r", "--name-only", "-z", revision,
-                           "--", *target_paths, limit=1_000_000).split("\0")
-        found = {name for name in entries if Path(name).name.casefold() in {"agents.md", "agents.override.md"}}
-        if "AGENTS.md" not in found or not found <= pins.keys():
-            raise PolicyError("Applicable instructions include an unreviewed or missing AGENTS.md/override")
-        instructions = ""
-        for name in sorted(found):
-            code, raw = capture(["/usr/bin/git", "cat-file", "blob", f"{revision}:{name}"], directory,
-                                minimal_env(self.home), 15, tick=self.tick, limit=65536)
-            if code or len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != pins[name]:
-                raise PolicyError(f"Applicable instructions differ from the operator-reviewed {name}")
-            if name == "AGENTS.md":
-                instructions = raw.decode("utf-8")
-        opted_in = AUTHORITY_MARKER in instructions.splitlines()
-        legacy = repo == "uk-aq-ops" and pins["AGENTS.md"] == OPS_LEGACY_RULE
-        if not (opted_in or legacy):
-            raise PolicyError("Repository instructions lack the explicit Overnight Development contract opt-in")
-
     def state(self, repo):
         return self.store.one("SELECT * FROM git_state WHERE run=? AND repo=?", self.run_id, repo)
-
-    def api(self, path, method="GET", payload=None):
-        self.tick(safe_finish=method != "GET")
-        url = "https://api.github.com" + path
-        req = request.Request(url, method=method,
-                              data=canonical(payload).encode() if payload is not None else None,
-                              headers={"Authorization": "Bearer " + self.token, "User-Agent": "uk-aq-overnight",
-                                       "Accept": "application/vnd.github+json", "Content-Type": "application/json"})
-        opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
-        try:
-            with opener.open(req, timeout=10) as handle:
-                data = handle.read(262145)
-            if len(data) > 262144:
-                raise PolicyError("GitHub response exceeded broker limit")
-            return json.loads(data)
-        except error.HTTPError as exc:
-            raise PolicyError(f"GitHub capability request returned HTTP {exc.code}") from None
 
     def tree_changes(self, workspace, before, after):
         output = self.git(workspace.path, "diff-tree", "--no-commit-id", "--no-renames",

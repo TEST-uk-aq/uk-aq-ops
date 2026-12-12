@@ -27,5 +27,16 @@
       }
     }
   },
-  "operations": {}
+  "operations": {},
+  "objectives": {
+    "scratch-check": {
+      "task": {
+        "id": "scratch-check",
+        "repo": "scratch",
+        "priority": 10,
+        "objective": "Create candidate.sh and example.sh as small Bash examples. Run the named syntax check and retain the results if it succeeds.",
+        "completion": "Both authorised scratch files are present and the named syntax check succeeds."
+      }
+    }
+  }
 }
