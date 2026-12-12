@@ -420,6 +420,7 @@ async function fetchR2WithRetry({
   pruneRetry = null,
   key = null,
   operation = method,
+  onAttempt = null,
 }) {
   const boundedMaxAttempts = pruneRetry ? PRUNE_R2_REQUEST_MAX_ATTEMPTS
     : Number.isSafeInteger(Number(maxAttempts)) && Number(maxAttempts) > 0
@@ -462,6 +463,7 @@ async function fetchR2WithRetry({
     const request = buildRequest();
     let result, failure, failedHttpStatus;
     try {
+      onAttempt?.();
       result = await fetchWithTimeout(
         request.url,
         { method, headers: request.headers, body },
@@ -965,6 +967,7 @@ export async function r2ListObjectsV2({
   max_keys = 1000,
   delimiter = null,
   require_valid_listing = false,
+  on_attempt = null,
 }) {
   const query = {
     "list-type": 2,
@@ -981,6 +984,7 @@ export async function r2ListObjectsV2({
   const { response, text: xml } = await fetchR2WithRetry({
     method: "GET",
     operation: "LIST",
+    onAttempt: on_attempt,
     key: prefix,
     pruneRetry: r2.prune_retry,
     buildRequest: () => buildAwsSignedRequest({
@@ -1083,7 +1087,7 @@ function buildDeleteObjectsXml(keys) {
   ].join("\n");
 }
 
-export async function r2DeleteObjects({ r2, keys }) {
+export async function r2DeleteObjects({ r2, keys, assertHeld = null, max_attempts = undefined }) {
   if (!Array.isArray(keys) || keys.length === 0) {
     return {
       deleted_count: 0,
@@ -1098,6 +1102,8 @@ export async function r2DeleteObjects({ r2, keys }) {
 
   const { response, text: xml } = await fetchR2WithRetry({
     method: "POST",
+    assertHeld,
+    maxAttempts: max_attempts,
     body: bodyBuffer,
     buildRequest: () => buildAwsSignedRequest({
       method: "POST",
