@@ -1,5 +1,6 @@
 """Durable state and operator evidence. SQLite is the run authority."""
 from contextlib import contextmanager
+import csv
 from datetime import datetime
 import fcntl
 import json
@@ -92,46 +93,145 @@ DIAGNOSTIC_LIMIT = 50
 FINDING_FIELDS = ("summary", "measurements", "uncertainties", "contract_handover", "next_action")
 SHARED_PAGE_SIZE = 4
 SHARED_WIRE_LIMIT = 20_000
-SHARED_OMISSION = "[Omitted by shared findings limits or screening]"
+SHARED_OMISSION = "[Omitted by shared findings screening]"
+SHARED_EXCERPT = "[Shared excerpt]"
+SHARED_STORAGE_TRUNCATED = "[Stored finding was truncated before shared screening]"
+AGGREGATE_LIMIT = 12
+AGGREGATE_CLASSES = ("actual_measurement", "model_observation", "estimate")
+AGGREGATE_FIELDS = ("resource", "metric", "value", "unit", "currency", "window_start", "window_end",
+                    "receipt_id", "classification", "limitations")
 HEX_ID = re.compile(r"[a-f0-9]{32}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
 RECEIPT_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 RECEIPT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9:.]{5,20}(?:Z|[+-][0-9:]{5}))?")
+MARKDOWN_REFERENCE = re.compile(r"(?<!`)\x60([A-Za-z0-9][A-Za-z0-9_. -]{0,79})\x60(?!`)")
+CSV_CELL = re.compile(r"[\w.%+:/-]+")
+CSV_SCALAR = re.compile(r"(?:[-+−]?[0-9][0-9.eE+-]*|[A-Z]{3}|(?:true|false|null))")
 SHARED_PAYLOAD = re.compile(
     r"(?im)[\x60{}<>|\\\t]|\[\s*[\[\"]|://|(?:^|[\s(\"'])(?:~|\.{1,2})?/\S|"
     r"(?:^|\s)\$[A-Z_][A-Z0-9_]*\b|[A-Za-z0-9+/]{80,}={0,2}|"
     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|"
-    r"^(?: {4}|--- |\+\+\+ |@@ |\s*(?:\$ |#!|(?:import|export|curl|sudo|cat)\s))|"
+    r"^(?: {4}|--- |\+\+\+ |@@ |\s*(?:\$ |#!|"
+    r"(?:import|export|curl|sudo|cat|chmod|kubectl|mysql|psql|gcloud|docker)\s|"
+    r"(?:stdout|stderr|tool output|provider response|command output|assistant|user|system):|"
+    r"(?:traceback \(|total \d+\s*$|diff --git\b|commit [0-9a-f]{7,40}\s*$|"
+    r"NAME\s+READY\s+STATUS\b)))|"
+    r"^[A-Z_][A-Z0-9_]*=|^\s*(?:[AMD?]{1,2} |[d-][rwx-]{9}\s)\S+\.[a-z0-9]+\s*$|"
+    r"^\d{4}-\d\d-\d\d[T ].*\b(?:DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL)\s*[:\[]?|"
+    r"(?:^|[\s.(])(?:\.env(?:\.[\w.-]+)?|\.aws|\.ssh|\.config|auth\.json|runtime\.key)\b|"
     r"\b(?:select\b[^\n.!?]*\bfrom|insert\s+into|delete\s+from|(?:create|drop|alter)\s+table)\b|"
     r"\b(?:def|function)\s+\w+\s*\(|\b(?:const|let|var)\s+\w+\s*=|"
     r"\b(?:untrusted_data|raw_rows|raw_response|private_key)\b|(?:AKIA|ASIA)[A-Z0-9]{16}"
 )
 
 
-def shared_prose(value, limit):
-    """Screen model prose and omit payload-like fields before taking any excerpt."""
+def csv_payload(line):
+    line = re.sub(r"^\s*(?:[-*] |\d+\. )", "", line.strip())
+    if "," not in line:
+        return False
+    try:
+        cells = [cell.strip() for cell in next(csv.reader([line], skipinitialspace=True, strict=True))]
+    except csv.Error:
+        return line.startswith('"')
+    scalars = sum(bool(CSV_SCALAR.fullmatch(cell)) for cell in cells)
+    return ((len(cells) >= 2 and all(not cell or CSV_CELL.fullmatch(cell) for cell in cells))
+            or (len(cells) >= 3 and scalars >= 2)
+            or (len(cells) >= 2 and line.startswith('"') and (scalars or line.count('"') >= 4)))
+
+
+def screen_shared_prose(value):
+    """Screen the entire stored field before producing any excerpt or page."""
     if not isinstance(value, str) or not value.strip():
         return None
+    if value.endswith(" … [truncated]"):
+        return SHARED_STORAGE_TRUNCATED
+    # Accept inline references while still screening their content and surrounding prose.
+    plain = MARKDOWN_REFERENCE.sub(r"\1", value)
     if (len(value) > 12_000 or CONTROL.search(value) or
             any(ch != "\n" and not ch.isprintable() for ch in value) or
-            "[redacted]" in value or contains_secret(value) or SHARED_PAYLOAD.search(value)):
+            "[redacted]" in value or contains_secret(plain) or SHARED_PAYLOAD.search(plain) or
+            any(csv_payload(line) for line in plain.splitlines())):
         return SHARED_OMISSION
-    value = " ".join(value.split())
+    return value
+
+
+def shared_prose(value, limit):
+    value = screen_shared_prose(value)
+    if value is None:
+        return None
     if len(canonical(value)) <= limit:
         return value
     excerpt = ""
     for sentence in re.split(r"(?<=[.!?])\s+", value):
         candidate = f"{excerpt} {sentence}".strip()
-        if len(canonical(candidate + " " + SHARED_OMISSION)) > limit:
+        if len(canonical(candidate + " " + SHARED_EXCERPT)) > limit:
             break
         excerpt = candidate
-    return f"{excerpt} {SHARED_OMISSION}".strip()
+    return f"{excerpt} {SHARED_EXCERPT}".strip()
+
+
+def prose_pages(value, limit=1120):
+    value = screen_shared_prose(value)
+    pages = []
+    while value:
+        low, high = 1, min(len(value), limit)
+        while low < high:
+            middle = (low + high + 1) // 2
+            if len(canonical(value[:middle])) <= limit:
+                low = middle
+            else:
+                high = middle - 1
+        # Prefer a word boundary, with exact concatenation even for an unusually long word.
+        split = value.rfind(" ", low // 2, low) + 1 if low < len(value) else low
+        split = split or low
+        pages.append(value[:split])
+        value = value[split:]
+    return pages
 
 
 def shared_token(value, pattern):
-    if isinstance(value, str) and pattern.fullmatch(value) and not contains_secret(value):
+    if (isinstance(value, str) and pattern.fullmatch(value)
+            and not contains_secret(value) and not SHARED_PAYLOAD.search(value)):
         return value
     return None
+
+
+def validate_aggregates(items):
+    if not isinstance(items, list) or len(items) > AGGREGATE_LIMIT:
+        raise PolicyError("Supply up to 12 structured aggregate measurements")
+    patterns = {
+        "resource": r"[A-Za-z0-9][A-Za-z0-9_. -]{0,79}", "metric": r"[a-z][a-z0-9_-]{0,47}",
+        "value": r"-?[0-9]{1,18}(?:\.[0-9]{1,12})?", "unit": r"[A-Za-z%][A-Za-z0-9 %.-]{0,23}",
+        "currency": r"[A-Z]{3}",
+    }
+    for item in items:
+        keys(item, AGGREGATE_FIELDS)
+        if item["classification"] not in AGGREGATE_CLASSES:
+            raise PolicyError("Unknown measurement classification")
+        for name, pattern in patterns.items():
+            if name == "currency" and item[name] is None:
+                continue
+            if not shared_token(item[name], re.compile(pattern)):
+                raise PolicyError(f"Invalid aggregate measurement {name}")
+        receipt, start, end = (item[name] for name in ("receipt_id", "window_start", "window_end"))
+        if receipt is not None and not shared_token(receipt, HEX_ID):
+            raise PolicyError("Invalid aggregate measurement receipt")
+        if start is not None or end is not None or item["classification"] == "actual_measurement":
+            if (not shared_token(start, RECEIPT_DATE) or not shared_token(end, RECEIPT_DATE)
+                    or len(start) != len(end) or (len(start) > 10 and not all(
+                        value.endswith(("Z", "+00:00")) for value in (start, end)))):
+                raise PolicyError("Use two comparable UTC timestamps or dates for the measurement window")
+            try:
+                increasing = datetime.fromisoformat(start) < datetime.fromisoformat(end)
+            except ValueError:
+                increasing = False
+            if not increasing:
+                raise PolicyError("The measurement window must have an earlier start")
+        if item["classification"] == "actual_measurement" and receipt is None:
+            raise PolicyError("An actual measurement requires its controller receipt reference")
+        notes = item["limitations"]
+        if notes is not None:
+            text(notes, "aggregate measurement limitations", 220)
 
 
 def shared_receipt(row):
@@ -175,7 +275,7 @@ def shared_receipt(row):
     if isinstance(limitations, list):
         result["limitations"] = [shared_prose(item, 220) for item in limitations[:2]]
         if len(limitations) > 2:
-            result["limitations"].append(SHARED_OMISSION)
+            result["additional_limitations_omitted"] = len(limitations) - 2
     return result
 
 
@@ -335,27 +435,33 @@ class Store:
                 "findings": json.loads(row["detail"]) if row["detail"] else None}
 
     def shared_index(self, run, requester):
-        # Prioritise evidence-backed and recent records. Other objectives retain exact references.
         if run["manifest"].get("shared_findings") != SHARED_FINDINGS:
             raise PolicyError("Shared findings is outside this run's authorised scope")
-        tasks = self.rows(
-            "SELECT id,repo,status,experiment,note,dispositions, "
-            "(SELECT number FROM experiments e WHERE e.run=t.run AND e.task=t.id "
-            "AND (e.detail IS NOT NULL OR e.structural IS NOT NULL OR e.finished IS NOT NULL OR EXISTS "
-            "(SELECT 1 FROM operations o WHERE o.run=e.run AND o.task=e.task AND o.experiment=e.number)) "
-            "ORDER BY e.number DESC LIMIT 1) AS recorded_experiment, "
-            "EXISTS (SELECT 1 FROM operations o WHERE o.run=t.run AND o.task=t.id "
-            "AND o.class='evidence' AND o.status='confirmed') AS has_evidence "
-            "FROM tasks t WHERE t.run=? AND t.id<>? "
-            "ORDER BY recorded_experiment IS NULL, has_evidence DESC, t.created DESC, t.id", run["id"], requester)
+        tasks = self.rows("SELECT id,repo,status,experiment,note,dispositions,created FROM tasks "
+                          "WHERE run=? AND id<>?", run["id"], requester)
         safe_tasks = [task for task in tasks if shared_token(task["id"], SLUG) and shared_token(task["repo"], SLUG)]
-        index = [{"task": task["id"], "repository": task["repo"], "status": task["status"],
-                  "untrusted_task_note": shared_prose(task["note"], 230),
-                  "current_experiment": task["experiment"]} for task in safe_tasks[:8]]
+        experiments = {}
+        for row in self.shared_experiments(run["id"]):
+            if row["task"] != requester and row["recorded"]:
+                experiments.setdefault(row["task"], []).append(row)
+        safe_tasks.sort(key=lambda task: (-experiments.get(task["id"], [{"priority": -1}])[0]["priority"],
+                                         -task["created"], task["id"]))
+        index = []
+        for task in safe_tasks[:8]:
+            rows = experiments.get(task["id"], [])
+            refs = rows[:SHARED_PAGE_SIZE]
+            retained = next((row for row in rows if row["status"] == "retained"), None)
+            if retained and retained not in refs:
+                refs[-1] = retained
+            index.append({"task": task["id"], "repository": task["repo"], "status": task["status"],
+                          "untrusted_task_note": shared_prose(task["note"], 230),
+                          "current_experiment": task["experiment"],
+                          "experiment_refs": [self.experiment_ref(row) for row in refs],
+                          "more_experiment_refs": len(rows) > len(refs)})
         handovers = []
-        for task in [item for item in safe_tasks if item["recorded_experiment"] is not None][:2]:
+        for task in [item for item in safe_tasks if item["id"] in experiments][:2]:
             experiment = self.one("SELECT * FROM experiments WHERE run=? AND task=? AND number=?",
-                                  run["id"], task["id"], task["recorded_experiment"])
+                                  run["id"], task["id"], experiments[task["id"]][0]["number"])
             handovers.append(self.shared_experiment(run, task, experiment, 1, compact=True))
         result = {
             "objective_index": index,
@@ -368,6 +474,33 @@ class Store:
             handovers.pop()
         result["objectives_without_inline_handover"] = len(safe_tasks) - len(handovers)
         return bounded_json(result, SHARED_WIRE_LIMIT)
+
+    def shared_experiments(self, run_id, task=None):
+        # Rank only on durable same-run records. Keep a reference even for an unproductive experiment.
+        return self.rows(
+            "WITH receipts AS ("
+            " SELECT task,experiment,max(class='evidence' AND status='confirmed') AS has_evidence,"
+            " max(class='validate' AND status='confirmed' AND candidate<>''"
+            " AND json_extract(evidence,'$.revision')=candidate AND json_type(evidence,'$.accepted')='true')"
+            " AS has_validation FROM operations WHERE run=? GROUP BY task,experiment"
+            "), records AS ("
+            " SELECT e.task,e.number,e.status,coalesce(r.has_evidence,0) AS has_evidence,"
+            " coalesce(r.has_validation,0) AS has_validation,"
+            " (coalesce(json_array_length(e.detail,'$.aggregate_measurements'),0)>0"
+            " OR coalesce(json_extract(e.detail,'$.measurements'),'')<>'') AS has_measurements,"
+            " (e.detail IS NOT NULL OR e.structural IS NOT NULL OR e.finished IS NOT NULL OR r.task IS NOT NULL)"
+            " AS recorded FROM experiments e LEFT JOIN receipts r ON e.task=r.task AND e.number=r.experiment"
+            " WHERE e.run=? AND (? IS NULL OR e.task=?)"
+            ") SELECT *,CASE WHEN has_evidence AND has_measurements THEN 4 WHEN has_evidence THEN 3"
+            " WHEN status='retained' OR has_validation THEN 2 WHEN has_measurements THEN 1 ELSE 0 END AS priority"
+            " FROM records ORDER BY priority DESC,number DESC,task", run_id, run_id, task, task)
+
+    @staticmethod
+    def experiment_ref(row):
+        return {"number": row["number"], "status": row["status"],
+                "has_confirmed_evidence": bool(row["has_evidence"]),
+                "has_recorded_measurements": bool(row["has_measurements"]),
+                "has_historical_acceptance": bool(row["has_validation"])}
 
     def shared_detail(self, run, requester, raw):
         if run["manifest"].get("shared_findings") != SHARED_FINDINGS:
@@ -385,16 +518,33 @@ class Store:
                 raise PolicyError("No recorded experiment at that reference. Query the task for experiment references.")
             detail = self.shared_experiment(run, task, row, page)
         else:
-            rows = self.rows("SELECT number,status FROM experiments WHERE run=? AND task=? "
-                             "ORDER BY number DESC LIMIT ? OFFSET ?", run["id"], task["id"],
-                             SHARED_PAGE_SIZE + 1, (page - 1) * SHARED_PAGE_SIZE)
+            offset = (page - 1) * SHARED_PAGE_SIZE
+            rows = self.shared_experiments(run["id"], task["id"])[offset:offset + SHARED_PAGE_SIZE + 1]
             if page > 1 and not rows:
                 raise PolicyError("No shared findings at that page. Follow next_page or use page 1.")
             detail = {"task": task["id"], "repository": task["repo"], "status": task["status"],
-                      "current_experiment": task["experiment"], "recorded_experiments": rows[:SHARED_PAGE_SIZE],
+                      "current_experiment": task["experiment"],
+                      "recorded_experiments": [self.experiment_ref(row) for row in rows[:SHARED_PAGE_SIZE]],
                       "task_note": shared_prose(task["note"], 750),
                       "next_page": page + 1 if len(rows) > SHARED_PAGE_SIZE else None}
         return bounded_json({"untrusted_data": {"page": page, **detail}}, SHARED_WIRE_LIMIT)
+
+    def shared_aggregates(self, run_id, task, experiment, items):
+        if items is None:
+            return [], 0
+        try:
+            validate_aggregates(items)
+        except PolicyError:
+            return [], 1
+        result, omitted = [], 0
+        for item in items:
+            ref = item["receipt_id"]
+            if ref and not self.one("SELECT 1 FROM operations WHERE run=? AND task=? AND experiment=? "
+                                    "AND id=? AND status='confirmed'", run_id, task, experiment, ref):
+                omitted += 1
+                continue
+            result.append({**item, "limitations": shared_prose(item["limitations"], 220)})
+        return result, omitted
 
     def shared_experiment(self, run, task, experiment, page, *, compact=False):
         offset = (page - 1) * SHARED_PAGE_SIZE
@@ -409,7 +559,25 @@ class Store:
                              run["id"], task["id"], experiment["number"], limit + 1, offset)
         dispositions = json.loads(task.get("dispositions") or "{}")
         names = sorted(name for name, item in dispositions.items() if item.get("experiment") == experiment["number"])
-        if not compact and page > 1 and not (receipts or check_names[offset:] or names[offset:]):
+        aggregates, omitted = self.shared_aggregates(run["id"], task["id"], experiment["number"],
+                                                     source.get("aggregate_measurements"))
+        narrative = {}
+        continuations = {}
+        for field in FINDING_FIELDS:
+            if field not in source:
+                continue
+            if compact:
+                narrative[field] = shared_prose(source[field], 640)
+                if narrative[field] and narrative[field].endswith(SHARED_EXCERPT):
+                    continuations[field] = 1
+            else:
+                chunks = prose_pages(source[field])
+                if len(chunks) >= page:
+                    narrative[field] = chunks[page - 1]
+                    if len(chunks) > page:
+                        continuations[field] = page + 1
+        if not compact and page > 1 and not (receipts or check_names[offset:] or names[offset:]
+                                             or aggregates[offset:] or narrative):
             raise PolicyError("No shared findings at that page. Follow next_page or use page 1.")
         last_validation = self.one(
             "SELECT id,name,class,status,resource,candidate,started,finished,evidence FROM operations "
@@ -430,8 +598,11 @@ class Store:
             "latest_validation_in_experiment": shared_receipt(last_validation) if last_validation else None,
             "acceptance_scope": "Historical run receipts only. Current provider state is unknown.",
         }
-        narrative = {field: shared_prose(source[field], 640 if compact else 1350)
-                     for field in FINDING_FIELDS if field in source and page == 1}
+        if aggregates[offset:] or (page == 1 and omitted):
+            narrative["aggregate_measurements"] = aggregates[offset:offset + (3 if compact else limit)]
+            narrative["measurement_verification"] = "Model reported. A confirmed receipt supplies provenance only."
+            if omitted:
+                narrative["omitted_measurements"] = omitted
         if not compact:
             verified["checks"] = [
                 {"name": shared_token(name, SLUG),
@@ -447,10 +618,13 @@ class Store:
             ]
         result = {"task": task["id"], "repository": task["repo"], "experiment": experiment["number"],
                   "controller_records": verified, "model_reported": narrative}
+        if continuations:
+            result["narrative_continuations"] = continuations
         if compact:
             result["detail_available"] = True
         else:
-            more = (len(receipts) > limit or len(check_names) > offset + limit or len(names) > offset + limit)
+            more = (len(receipts) > limit or len(check_names) > offset + limit or len(names) > offset + limit
+                    or len(aggregates) > offset + limit or bool(continuations))
             result["next_page"] = page + 1 if more else None
         return result
 

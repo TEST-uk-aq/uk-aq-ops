@@ -861,7 +861,14 @@ function subscriptionPath(): string {
   return `projects/${PUBSUB_PROJECT_ID}/subscriptions/${PUBSUB_SUBSCRIPTION}`;
 }
 
+let googleAccessToken: { token: string; reuseUntilMs: number } | null = null;
+
 async function fetchGoogleAccessToken(): Promise<string> {
+  const requestedAtMs = performance.now();
+  if (googleAccessToken && requestedAtMs < googleAccessToken.reuseUntilMs) {
+    return googleAccessToken.token;
+  }
+  googleAccessToken = null;
   const response = await fetchWithTimeout(
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
     { headers: { "Metadata-Flavor": "Google" } },
@@ -873,6 +880,13 @@ async function fetchGoogleAccessToken(): Promise<string> {
   const payload = await response.json().catch(() => null);
   const token = typeof payload?.access_token === "string" ? payload.access_token.trim() : "";
   if (!token) throw new Error("Metadata token response missing access_token");
+
+  const expiresIn = payload?.expires_in;
+  if (typeof expiresIn === "number" && Number.isSafeInteger(expiresIn) && expiresIn > 30) {
+    // Count request latency against the lifetime and refresh before expiry.
+    const reuseUntilMs = requestedAtMs + (expiresIn - 30) * 1000;
+    if (performance.now() < reuseUntilMs) googleAccessToken = { token, reuseUntilMs };
+  }
   return token;
 }
 
@@ -898,6 +912,7 @@ async function pubsubPost(path: string, body: Record<string, unknown>): Promise<
       const payload = await response.json().catch(() => ({}));
       if (response.ok) return asRecord(payload) || {};
 
+      googleAccessToken = null;
       const message = asRecord(payload)?.error
         ? JSON.stringify(asRecord(payload)?.error)
         : `HTTP ${response.status}`;
@@ -908,6 +923,7 @@ async function pubsubPost(path: string, body: Record<string, unknown>): Promise<
       }
       throw new Error(message);
     } catch (error) {
+      googleAccessToken = null;
       lastError = error instanceof Error ? error.message : String(error);
       if (attempt < PUBSUB_PULL_RETRIES) {
         await sleep(Math.min(5000, attempt * 1000));

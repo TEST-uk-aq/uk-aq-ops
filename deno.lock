@@ -312,7 +312,8 @@
         "npm:parquet-wasm@~0.7.1",
         "npm:pg-cursor@^2.18.0",
         "npm:pg@^8.19.0",
-        "npm:proj4@^2.20.8"
+        "npm:proj4@^2.20.8",
+        "npm:saxes@6.0.0"
       ]
     }
   }

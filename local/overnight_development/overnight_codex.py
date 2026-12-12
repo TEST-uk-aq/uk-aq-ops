@@ -79,6 +79,21 @@ OUTPUT_SCHEMA["properties"]["completion_dispositions"] = {
               "properties": {"criterion": {"type": "string"}, "status": {"type": "string", "enum": list(DISPOSITIONS)},
                              "evidence": {"type": "string"}}},
 }
+AGGREGATE_PROPERTIES = {
+    **{name: {"type": "string"} for name in ("resource", "metric", "value", "unit")},
+    **{name: {"type": ["string", "null"]} for name in
+       ("currency", "window_start", "window_end", "receipt_id", "limitations")},
+    "classification": {"type": "string", "enum": ["actual_measurement", "model_observation", "estimate"]},
+}
+SHARED_OUTPUT_SCHEMA = {
+    **OUTPUT_SCHEMA,
+    "required": [*OUTPUT_SCHEMA["required"], "aggregate_measurements"],
+    "properties": {**OUTPUT_SCHEMA["properties"], "aggregate_measurements": {
+        "type": ["array", "null"], "maxItems": 12,
+        "items": {"type": "object", "additionalProperties": False, "required": list(AGGREGATE_PROPERTIES),
+                  "properties": AGGREGATE_PROPERTIES},
+    }},
+}
 
 
 class ProtocolError(RuntimeError):
@@ -287,10 +302,11 @@ class Codex:
         self.send({"id": request_id, "result": {"success": success,
                    "contentItems": [{"type": "inputText", "text": json.dumps(result, ensure_ascii=True)}]}})
 
-    def turn_args(self, thread, content):
+    def turn_args(self, thread, content, *, shared_findings=False):
         return {"threadId": thread, "cwd": str(self.cwd), "input": wire_text(content),
                 "approvalPolicy": "never", "environments": [],
-                "sandboxPolicy": {"type": "readOnly", "networkAccess": False}, "outputSchema": OUTPUT_SCHEMA}
+                "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
+                "outputSchema": SHARED_OUTPUT_SCHEMA if shared_findings else OUTPUT_SCHEMA}
 
     def __exit__(self, *_):
         self.close()

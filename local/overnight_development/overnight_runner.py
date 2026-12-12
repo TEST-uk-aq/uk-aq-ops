@@ -14,7 +14,7 @@ from overnight_policy import (SHARED_FINDINGS, PolicyError, bounded_finding, can
                               keys, private_dir, paid_capacity, rate_observation, relative, slug, text, usage_available,
                               usage_stop)
 from overnight_remote import Git, Operations, WorkspaceFetchTimeout, evidence_authority, require_authority
-from overnight_state import FINDING_FIELDS, Invocation, lock
+from overnight_state import FINDING_FIELDS, Invocation, lock, validate_aggregates
 from overnight_workspace import Workspace, permitted, safe_name
 
 
@@ -406,6 +406,13 @@ class Runner:
                 "page integers. Follow next_page for more. This works in the workspace tool, as a standalone "
                 "structured action, or in a batch. Use the latest shared_run_findings if this turn omits it. "
                 "Record concise findings as you work using the existing finding fields on the top-level action. "
+                "For shareable numeric aggregates, set aggregate_measurements on the top-level action to your current "
+                "list, most useful first, or null to leave it as recorded. Use a short safe resource label, a metric "
+                "identifier, a decimal value as a string, a unit, a three-letter currency or null, matching date or "
+                "UTC timestamp bounds, a receipt ID from this experiment when applicable, and concise limitations or "
+                "null. Use actual_measurement only for measured data with a confirmed receipt and window. Use "
+                "model_observation or estimate for other numbers. Model extraction is never independently verified. "
+                "Follow next_page or the narrative_continuations references if more detail is useful. "
                 "Preserve useful findings on blocked, partial and reverted work. Give the evidence receipt IDs, "
                 "observation windows, resource labels, amounts, units and currency where measured. Keep model "
                 "observations and estimates distinct from controller receipts. Record what was unsuccessful and "
@@ -433,7 +440,8 @@ class Runner:
             task["turns"] += 1
             self.store.update("UPDATE tasks SET turns=? WHERE run=? AND id=?", task["turns"], self.id, task["id"])
         self.tick()
-        rpc = self.codex.request("turn/start", self.codex.turn_args(task["thread"], content))
+        rpc = self.codex.request("turn/start", self.codex.turn_args(task["thread"], content,
+                                                                  shared_findings=self.share_findings))
         until = time.monotonic() + 15
         while rpc not in self.codex.responses:
             self.tick(safe_finish=True)
@@ -618,7 +626,8 @@ class Runner:
 
     @staticmethod
     def validate_action(action, *, local=False):
-        keys(action, ("action", *ACTION_FIELDS), () if local else ("batch", "completion_dispositions"))
+        keys(action, ("action", *ACTION_FIELDS),
+             () if local else ("batch", "completion_dispositions", "aggregate_measurements"))
         if action["action"] not in (LOCAL_ACTIONS if local else ACTIONS) or any(
                 action[name] is not None and not isinstance(action[name], str) for name in ACTION_FIELDS):
             raise PolicyError("Invalid controller action fields")
@@ -626,6 +635,8 @@ class Runner:
             slug(action["name"])
             if not action["query"] or len(action["query"]) > 8500 or contains_secret(action["query"]):
                 raise PolicyError("Evidence query must be bounded JSON without sensitive data")
+        if action.get("aggregate_measurements") is not None:
+            validate_aggregates(action["aggregate_measurements"])
         batch = action.get("batch")
         if action["action"] == "batch":
             if not isinstance(batch, list) or not 1 <= len(batch) <= 12 or len(canonical(batch)) > 192_000:
@@ -931,11 +942,16 @@ class Runner:
     @staticmethod
     def experiment_findings(action, experiment):
         prior = json.loads(experiment["detail"] or "{}")
+        if action.get("aggregate_measurements") is not None:
+            prior["aggregate_measurements"] = [
+                {**item, "limitations": bounded_finding(item["limitations"], 220) if item["limitations"] else None}
+                for item in action["aggregate_measurements"]
+            ]
         return {**prior, **{field: bounded_finding(action[field], 12_000)
                             for field in FINDING_FIELDS if action.get(field)}}
 
     def record_findings(self, action):
-        if any(action.get(field) for field in FINDING_FIELDS):
+        if action.get("aggregate_measurements") is not None or any(action.get(field) for field in FINDING_FIELDS):
             findings = self.experiment_findings(action, self.experiment())
             self.store.update("UPDATE experiments SET detail=? WHERE run=? AND task=? AND number=?",
                               canonical(findings), *self.workspace.identity)
