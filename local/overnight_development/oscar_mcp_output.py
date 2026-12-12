@@ -279,6 +279,56 @@ def diagnostics(value):
                   required=("entries",))
 
 
+
+def codex_turns(value):
+    """Bounded, newest-first diagnostics; never expose protocol text or thread/turn IDs."""
+    def nonnegative(raw):
+        if not 0 <= integer(raw) <= 2**53 - 1:
+            raise ResponseError()
+        return raw
+
+    def http_status(raw):
+        if not 100 <= integer(raw) <= 599:
+            raise ResponseError()
+        return raw
+
+    category = literal(
+        r"contextWindowExceeded|sessionBudgetExceeded|usageLimitExceeded|rateLimitExceeded|"
+        r"flexUnavailable|serverOverloaded|modelNotFound|policyCapacityUnavailable|cyberPolicy|"
+        r"misalignmentPolicyViolation|tooManyDenials|internalServerError|unauthorized|badRequest|"
+        r"threadRollbackFailed|sandboxError|other|httpConnectionFailed|responseStreamConnectionFailed|"
+        r"responseStreamDisconnected|responseTooManyFailedAttempts|activeTurnNotSteerable"
+    )
+    error_fields = {"category": nullable(category), "http_status": nullable(http_status)}
+    error = lambda item: record(item, {**error_fields, "will_retry": nullable(boolean),
+                                       "elapsed_ms": nonnegative})
+    durations = ("thread_rpc_ms", "turn_ack_ms", "first_output_ms", "first_token_ms",
+                 "reported_duration_ms", "elapsed_ms", "retry_wait_ms", "tool_processing_ms",
+                 "action_elapsed_ms", "interrupt_request_ms", "interrupt_ack_ms")
+    entry = lambda item: record(item, {
+        "task": ident, "turn_number": nonnegative,
+        "model": nullable(ident), "requested_effort": nullable(ident), "effective_effort": nullable(ident),
+        "effort_source": nullable(literal(r"thread_response|settings_notification")),
+        "thread_session": literal(r"start|resume"),
+        "turn_start": literal(r"unconfirmed|rejected|acknowledged"),
+        "first_output_event": literal(r"item/started|item/completed|item/tool/call"),
+        "terminal_status": literal(r"completed|interrupted|failed|inProgress|unknown"),
+        "terminal_error": lambda raw: record(raw, error_fields),
+        "error_count": nonnegative, "errors": lambda items: rows(items, error, 5),
+        "tool_requests": nonnegative,
+        "structured_output": literal(r"valid|invalid"),
+        "action": nullable(literal(r"list|search|read|write|edit|delete|check|shared_findings|evidence|"
+                                   r"batch|operation|retain|complete|revert|continue|block")),
+        "action_outcome": literal(r"finished|failed|interrupted"),
+        "interrupt_ack": literal(r"unobserved|rejected|acknowledged"),
+        **{field: nullable(nonnegative) for field in durations},
+    }, required=("task", "turn_number"))
+    result = record(value, {"entries": lambda items: rows(items, entry, 10),
+                            "more_in_journal": boolean},
+                    required=("entries", "more_in_journal"))
+    return result
+
+
 def deployment(value):
     def flag(raw):
         if integer(raw) not in (0, 1):
@@ -348,6 +398,7 @@ def project(method, value, run, proposal_id=None):
         if method == "report":
             fields = {**fields, **EVIDENCE, "authorised_at": timestamp, "proposal_created_at": nullable(timestamp),
                       "action_delivery": literal(r"direct|structured_only"), "reasoning_effort": nullable(ident),
+                      "codex_turns": codex_turns,
                       "pre_invocation_wait_seconds": nullable(number), "cumulative_active_seconds": nullable(number),
                       "cumulative_timing": ident, "tasks": lambda items: rows(items, task, 12),
                       "experiments": lambda items: rows(items, experiment, 12, latest=True)}
