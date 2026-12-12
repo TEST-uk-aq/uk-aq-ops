@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import select
 import signal
 import subprocess
@@ -13,7 +14,7 @@ import threading
 import time
 
 from overnight_isolation import SANDBOX, capture, egress_proxy, minimal_env, profile, terminate
-from overnight_policy import PolicyError, load_json, private_dir, private_file
+from overnight_policy import PolicyError, contains_secret, load_json, private_dir, private_file
 
 
 REQUIRED = {
@@ -100,6 +101,33 @@ class ProtocolError(RuntimeError):
     pass
 
 
+ERROR_CATEGORIES = frozenset((
+    "contextWindowExceeded", "sessionBudgetExceeded", "usageLimitExceeded", "rateLimitExceeded",
+    "flexUnavailable", "serverOverloaded", "modelNotFound", "policyCapacityUnavailable", "cyberPolicy",
+    "misalignmentPolicyViolation", "tooManyDenials", "internalServerError", "unauthorized", "badRequest",
+    "threadRollbackFailed", "sandboxError", "other", "httpConnectionFailed", "responseStreamConnectionFailed",
+    "responseStreamDisconnected", "responseTooManyFailedAttempts", "activeTurnNotSteerable",
+))
+HTTP_ERROR_CATEGORIES = frozenset(("httpConnectionFailed", "responseStreamConnectionFailed",
+                                   "responseStreamDisconnected", "responseTooManyFailedAttempts"))
+
+
+def protocol_label(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", value) and not contains_secret(value):
+        return value
+    return None
+
+
+def turn_error(value):
+    info = value.get("codexErrorInfo") if isinstance(value, dict) else None
+    detail = None
+    if isinstance(info, dict) and len(info) == 1:
+        info, detail = next(iter(info.items()))
+    category = info if isinstance(info, str) and info in ERROR_CATEGORIES else None
+    status = detail.get("httpStatusCode") if category in HTTP_ERROR_CATEGORIES and isinstance(detail, dict) else None
+    return {"category": category, "http_status": status if type(status) is int and 100 <= status <= 599 else None}
+
+
 def wire_text(content):
     return [{"type": "text", "text": content, "text_elements": []}]
 
@@ -132,6 +160,8 @@ class Codex:
         self.responses = {}
         self.events = deque()
         self.sequence = 0
+        self.reasoning_by_model = {}
+        self.settings = {}
 
     def __enter__(self):
         try:
@@ -273,40 +303,93 @@ class Codex:
                 self.send({"id": entry["id"], "error": {"code": -32601, "message": "Operator capability unavailable"}})
             else:
                 self.responses[entry["id"]] = entry
-        elif entry.get("method") in {"item/completed", "turn/completed", "account/rateLimits/updated",
-                                    "error", "thread/goal/updated"}:
+        elif entry.get("method") in {"item/started", "item/completed", "turn/completed", "account/rateLimits/updated",
+                                    "error", "thread/settings/updated", "thread/goal/updated"}:
             if len(self.events) >= 2048:
                 raise ProtocolError("Codex event backlog exceeded its limit")
             self.events.append(entry)
 
-    def thread(self, existing):
+    def thread(self, existing, *, effort=None):
         # No candidate paths appear in the app-server configuration or working directory.
         args = {"cwd": str(self.cwd), "approvalPolicy": "never", "sandbox": "read-only",
                 "config": {"features": {"apps": False, "plugins": False, "shell_tool": False, "hooks": False,
                                         "multi_agent": False, "code_mode": False, "code_mode_only": False,
                                         "code_mode_host": False}, "web_search": "disabled"}}
+        method = "thread/resume" if existing else "thread/start"
+        if model := self.config.get("codex_model"):
+            if "model" not in self.capabilities.get(method, ()):
+                raise PolicyError("Installed Codex cannot select the reviewed model")
+            args["model"] = model
+        if effort is not None:
+            if "effort" not in self.capabilities.get("turn/start", ()) or "model/list" not in self.capabilities:
+                raise PolicyError("Installed Codex cannot validate and set the reviewed reasoning effort")
+            args["config"]["model_reasoning_effort"] = effort
         if existing:
             args.update({"threadId": existing, "excludeTurns": True})
         else:
             args.update({"environments": [], "ephemeral": False})
-            if "dynamicTools" in self.capabilities.get("thread/start", ()):
+            if (self.config.get("action_delivery") != "structured_only"
+                    and "dynamicTools" in self.capabilities.get(method, ())):
                 args["dynamicTools"] = [TOOL_SPEC]
-        reply = self.call("thread/resume" if existing else "thread/start", args)
+        reply = self.call(method, args)
         if (reply.get("approvalPolicy") != "never" or reply.get("modelProvider") != "openai"
                 or reply.get("sandbox") != {"type": "readOnly", "networkAccess": False}
                 or reply.get("cwd") != str(self.cwd)):
             raise PolicyError("Codex returned a runtime profile outside controller policy")
+        resolved = protocol_label(reply.get("model"))
+        if model and model != resolved:
+            raise PolicyError("Codex did not resolve the reviewed model")
+        effective = protocol_label(reply.get("reasoningEffort"))
+        self.settings = {"model": resolved, "effective_effort": effective,
+                         "effort_source": "thread_response" if effective is not None else None}
         return reply["thread"]["id"]
+
+    def validate_effort(self, effort):
+        if effort is None:
+            return
+        model = self.settings["model"]
+        supported = self.reasoning_by_model.get(model)
+        if supported is None:
+            cursor = None
+            for _ in range(10):
+                args = {"limit": 100, "includeHidden": True}
+                if cursor is not None:
+                    args["cursor"] = cursor
+                reply = self.call("model/list", args)
+                if not isinstance(reply, dict) or not isinstance(reply.get("data"), list):
+                    break
+                entry = next((item for item in reply["data"] if isinstance(item, dict) and model
+                              and model in (item.get("model"), item.get("id"))), None)
+                if entry is not None:
+                    options = entry.get("supportedReasoningEfforts")
+                    if isinstance(options, list):
+                        supported = {item["reasoningEffort"] for item in options if isinstance(item, dict)
+                                     and protocol_label(item.get("reasoningEffort")) and item["reasoningEffort"] != "ultra"}
+                        self.reasoning_by_model[model] = supported
+                    break
+                cursor = reply.get("nextCursor")
+                if not isinstance(cursor, str) or not 0 < len(cursor) <= 4096:
+                    break
+        if supported is None:
+            raise PolicyError("Codex model catalogue could not confirm reasoning support for the selected model")
+        if effort not in supported:
+            levels = ", ".join(sorted(supported)) or "none advertised"
+            raise PolicyError(f"Requested reasoning effort {effort} is unsupported for {model} (supported: {levels})")
+        if self.settings["effective_effort"] not in (None, effort):
+            raise PolicyError("Codex thread reported a different reasoning effort from the reviewed setting")
 
     def tool_result(self, request_id, result, *, success=True):
         self.send({"id": request_id, "result": {"success": success,
                    "contentItems": [{"type": "inputText", "text": json.dumps(result, ensure_ascii=True)}]}})
 
-    def turn_args(self, thread, content, *, shared_findings=False):
-        return {"threadId": thread, "cwd": str(self.cwd), "input": wire_text(content),
+    def turn_args(self, thread, content, *, shared_findings=False, effort=None):
+        args = {"threadId": thread, "cwd": str(self.cwd), "input": wire_text(content),
                 "approvalPolicy": "never", "environments": [],
                 "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
                 "outputSchema": SHARED_OUTPUT_SCHEMA if shared_findings else OUTPUT_SCHEMA}
+        if effort is not None:
+            args["effort"] = effort
+        return args
 
     def __exit__(self, *_):
         self.close()

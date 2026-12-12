@@ -849,10 +849,18 @@ class Store:
     def report(self, run_id):
         run = self.run(run_id)
         proposal = self.one("SELECT id,created FROM proposals WHERE run=?", run_id)
+        settings = {}
+        for row in self.rows("SELECT message FROM events WHERE id IN (SELECT max(id) FROM events "
+                             "WHERE run=? AND kind IN ('codex_thread','codex_timing') AND json_valid(message) "
+                             "GROUP BY json_extract(message,'$.task'))", run_id):
+            detail = json.loads(row["message"])
+            settings[detail["task"]] = {key: detail.get(key) for key in ("model", "effective_effort", "effort_source")}
         tasks = self.rows("SELECT id,repo,spec,priority,status,thread,active_turn,turns,experiment,note,dispositions "
                           "FROM tasks WHERE run=? ORDER BY priority DESC,created", run_id)
         for task in tasks:
             task["spec"] = json.loads(task["spec"])
+            task["codex"] = {"requested_effort": task["spec"].get("reasoning_effort", run["manifest"].get("reasoning_effort")),
+                             **settings.get(task["id"], {})}
             recorded = json.loads(task.pop("dispositions") or "{}")
             task["completion_dispositions"] = {
                 name: recorded.get(name, {"status": "outstanding"})
@@ -945,7 +953,13 @@ class Store:
         usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? ORDER BY id DESC LIMIT 1", run_id)
         last_known_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND snapshot IS NOT NULL ORDER BY id DESC LIMIT 1", run_id)
         first_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND snapshot IS NOT NULL ORDER BY id LIMIT 1", run_id)
+        timings = self.rows("SELECT message FROM events WHERE run=? AND kind='codex_timing' AND json_valid(message) "
+                            "ORDER BY id DESC LIMIT ?", run_id, DIAGNOSTIC_LIMIT + 1)
         return {"id": run_id, "mode": run["manifest"]["mode"], "status": run["status"], "phase": run["phase"],
+                "action_delivery": run["config"].get("action_delivery", "direct"),
+                "reasoning_effort": run["manifest"].get("reasoning_effort"),
+                "codex_turns": {"entries": [json.loads(row["message"]) for row in timings[:DIAGNOSTIC_LIMIT]],
+                                "more_in_journal": len(timings) > DIAGNOSTIC_LIMIT},
                 "created_at": utc(run["created"]), "deadline": run["manifest"]["deadline"],
                 "authorised_at": utc(run["created"]), "proposal_created_at": utc(proposal["created"]) if proposal else None,
                 "proposal": proposal["id"] if proposal else None, **self.invocation_timing(run),
@@ -962,7 +976,8 @@ class Store:
                 "usage": json.loads(usage["snapshot"]) if usage and usage["snapshot"] else None,
                 "last_known_usage": json.loads(last_known_usage["snapshot"]) if last_known_usage else None,
                 "broker_diagnostics": self.diagnostics(run_id),
-                "evidence": self.rows("SELECT occurred,kind,message FROM events WHERE run=? ORDER BY id DESC LIMIT 100", run_id)}
+                "evidence": self.rows("SELECT occurred,kind,message FROM events WHERE run=? AND kind!='codex_timing' "
+                                      "ORDER BY id DESC LIMIT 100", run_id)}
 
 
 @contextmanager
@@ -1023,11 +1038,12 @@ class Invocation:
         self.store.update("UPDATE runs SET phase=? WHERE id=?", phase, self.run)
         self.log(f"Started {phase}")
 
-    def tick(self):
+    def tick(self, *, retry_wait_ms=None):
         now = time.monotonic()
         if self.phase and now - self.last >= 15:
             self.last = now
-            self.log(f"{self.phase} elapsed={self.elapsed()} ETA=unknown")
+            retry = f" · waiting after Codex retry notice for {retry_wait_ms / 1000:.1f}s" if retry_wait_ms is not None else ""
+            self.log(f"{self.phase} elapsed={self.elapsed()} ETA=unknown{retry}")
 
     def elapsed(self):
         elapsed = int(time.monotonic() - self.started)
@@ -1079,10 +1095,19 @@ def render_report(report):
     else:
         lines.append(f'- Cumulative active time — {cumulative:g} seconds ({report["cumulative_timing"]})')
     lines.extend(["", "## Objectives and tasks", ""])
+    if "action_delivery" in report:
+        lines.extend([f'- Action delivery — {report["action_delivery"]}',
+                      f'- Run reasoning effort — {report.get("reasoning_effort") or "Codex default"}', ""])
     for task in report["tasks"]:
         spec = task["spec"]
         lines += [f'- **{task["id"]}** · {task["status"]} · {task["repo"]} · {task["turns"]} turns',
                   f'  - Objective — {clean(spec["objective"])}', f'  - Completion — {clean(spec["completion"])}']
+        if codex := task.get("codex"):
+            effective = codex.get("effective_effort")
+            source = f' ({codex["effort_source"].replace("_", " ")})' if effective and codex.get("effort_source") else ""
+            lines.append(f'  - Codex model — {codex.get("model") or "unknown"}'
+                         f' · requested effort {codex["requested_effort"] or "Codex default"}'
+                         f' · reported effort {effective or "unknown"}{source}')
         if task["note"]:
             lines.append(f'  - Outcome — {task["note"]}')
         for name, item in task["completion_dispositions"].items():

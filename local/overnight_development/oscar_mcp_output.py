@@ -202,7 +202,8 @@ STATUS = {
 def objective(value):
     return record(value, {"id": ident, "repo": ident, "priority": integer, "template": nullable(ident),
                           "objective": prose, "completion": prose, "baseline": nullable(prose),
-                          "completion_criteria": lambda item: named(item, prose, 12)},
+                          "completion_criteria": lambda item: named(item, prose, 12),
+                          "reasoning_effort": nullable(ident)},
                   required=("id", "repo", "objective", "completion", "priority"))
 
 
@@ -211,6 +212,9 @@ def task(value):
                                               "evidence": prose}, required=("status",))
     return record(value, {"id": ident, "repo": ident, "priority": integer, "status": ident, "turns": integer,
                           "experiment": integer, "note": nullable(prose), "spec": objective,
+                          "codex": lambda item: record(item, {"requested_effort": nullable(ident),
+                                                              "effective_effort": nullable(ident),
+                                                              "effort_source": nullable(ident), "model": nullable(ident)}),
                           "completion_dispositions": lambda item: named(item, disposition, 12)},
                   required=("id", "repo", "status", "spec"))
 
@@ -309,6 +313,8 @@ def proposal(value):
                           "capabilities_sha256": literal(rf"{HEX}{{64}}"), "created_at": timestamp,
                           "authorised_run": nullable(literal(RUN)), "deadline": timestamp,
                           "mode": literal(r"local|overnight"), "usage": policy, "docs_revision": nullable(revision),
+                          "action_delivery": literal(r"direct|structured_only"),
+                          "codex_model": nullable(ident), "reasoning_effort": nullable(ident),
                           "shared_findings": sharing,
                           "objectives": lambda items: rows(items, objective, 12),
                           "budgets": lambda item: record(item, {
@@ -341,6 +347,7 @@ def project(method, value, run, proposal_id=None):
         fields = STATUS
         if method == "report":
             fields = {**fields, **EVIDENCE, "authorised_at": timestamp, "proposal_created_at": nullable(timestamp),
+                      "action_delivery": literal(r"direct|structured_only"), "reasoning_effort": nullable(ident),
                       "pre_invocation_wait_seconds": nullable(number), "cumulative_active_seconds": nullable(number),
                       "cumulative_timing": ident, "tasks": lambda items: rows(items, task, 12),
                       "experiments": lambda items: rows(items, experiment, 12, latest=True)}

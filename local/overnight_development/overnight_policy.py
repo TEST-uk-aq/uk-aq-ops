@@ -267,6 +267,14 @@ def slug(value):
     return value
 
 
+def reasoning_effort(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", value) or contains_secret(value):
+        raise PolicyError("Reasoning effort must be a supported lowercase Codex effort identifier")
+    if value == "ultra":
+        raise PolicyError("Ultra reasoning can delegate work outside controller turn admission")
+    return value
+
+
 def integer(value, low, high, field):
     if type(value) is not int or not low <= value <= high:
         raise PolicyError(f"{field} must be an integer from {low} to {high}")
@@ -377,9 +385,14 @@ def validate_tool_profiles(config, root, *, fill=False):
 
 def validate_config(config, root, *, fill_tool_hashes=False):
     keys(config, ("version", "codex_binary", "codex_home", "repositories_root", "test_owner", "docs_repo"),
-         ("git_credentials", "git_author", "authority", "docs_checkout", "tool_profiles", "tools_root"))
+         ("git_credentials", "git_author", "authority", "docs_checkout", "tool_profiles", "tools_root",
+          "action_delivery", "codex_model"))
     if type(config["version"]) is not int or config["version"] != 1:
         raise PolicyError("Unsupported controller configuration version")
+    if config.get("action_delivery", "direct") not in ("direct", "structured_only"):
+        raise PolicyError("Action delivery must be direct or structured_only")
+    if "codex_model" in config and contains_secret(slug(config["codex_model"])):
+        raise PolicyError("Invalid Codex model identifier")
     for field in ("codex_home", "repositories_root"):
         config[field] = str(outside_sync(Path(text(config[field], field))))
     runtime = Path(config["codex_home"])
@@ -453,11 +466,13 @@ def evidence_profile(spec):
 def validate_manifest(manifest, config, root):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
                     "max_tasks", "repos", "operations", "tasks", "exclusions"),
-         ("docs_revision", "templates", "shared_findings"))
+         ("docs_revision", "templates", "shared_findings", "reasoning_effort"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
     if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:
         raise PolicyError("Unsupported shared findings policy")
+    if "reasoning_effort" in manifest:
+        reasoning_effort(manifest["reasoning_effort"])
     if manifest["mode"] == "overnight" and (not config.get("docs_checkout") or not REVISION.fullmatch(manifest.get("docs_revision", ""))):
         raise PolicyError("Pin an authoritative TEST System Docs revision and configure its checkout")
     if deadline(manifest["deadline"]) <= time.time():
@@ -594,7 +609,9 @@ def validate_manifest(manifest, config, root):
 
 def validate_task(task, manifest, *, submitted=False):
     keys(task, ("id", "repo", "objective", "completion", "priority"),
-         ("template", "baseline", "required_operations", "completion_criteria"))
+         ("template", "baseline", "required_operations", "completion_criteria", "reasoning_effort"))
+    if "reasoning_effort" in task:
+        reasoning_effort(task["reasoning_effort"])
     slug(task["id"])
     if task["repo"] not in manifest["repos"]:
         raise PolicyError("Task is outside authorised repositories")
@@ -624,8 +641,11 @@ def validate_task(task, manifest, *, submitted=False):
         if (not template or template["repo"] != task["repo"] or task["objective"] != template["objective"]
                 or task["completion"] != template["completion"] or task.get("baseline") != template.get("baseline")
                 or required != template.get("required_operations", {})
-                or criteria != template.get("completion_criteria", {})):
+                or criteria != template.get("completion_criteria", {})
+                or task.get("reasoning_effort", template.get("reasoning_effort")) != template.get("reasoning_effort")):
             raise PolicyError("Submission must match an operator-authorised objective template")
+        if "reasoning_effort" in template:
+            task.setdefault("reasoning_effort", template["reasoning_effort"])
     return task
 
 

@@ -62,11 +62,15 @@ def catalogue_review(config, catalogue, root):
 def propose(store, config, catalogue, request):
     config = validate_config(deepcopy(config), store.root, fill_tool_hashes=True)
     catalogue = catalogue_review(config, deepcopy(catalogue), store.root)
-    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves"))
+    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort"))
     defaults = catalogue["defaults"]
     keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
-         ("docs_revision", "deadline", "deadline_local"))
+         ("docs_revision", "deadline", "deadline_local", "reasoning_effort"))
     manifest = {"version": 1, **deepcopy(defaults), "tasks": request["tasks"], "shared_findings": SHARED_FINDINGS}
+    if "reasoning_effort" in request:
+        manifest["reasoning_effort"] = request["reasoning_effort"]
+    elif manifest["mode"] == "overnight":
+        manifest.setdefault("reasoning_effort", "high")
     local_default = manifest.pop("deadline_local", None)
     manifest["deadline"] = request.get("deadline") or defaults.get("deadline")
     if not manifest["deadline"] and local_default:
@@ -124,9 +128,12 @@ def summary(store, ident):
     if not row:
         raise PolicyError("Unknown run proposal")
     manifest = json.loads(row["manifest"])
+    config = json.loads(row["config"])
     return {"proposal": ident, "sha256": row["sha256"], "capabilities_sha256": row["capabilities"],
             "created_at": utc(row["created"]), "authorised_run": row["run"],
             "deadline": manifest["deadline"], "mode": manifest["mode"],
+            "action_delivery": config.get("action_delivery", "direct"),
+            "codex_model": config.get("codex_model"), "reasoning_effort": manifest.get("reasoning_effort"),
             "shared_findings": {
                 "policy": manifest.get("shared_findings"),
                 "scope": SHARED_FINDINGS_SCOPE if manifest.get("shared_findings") else "Disabled for this legacy proposal."
