@@ -308,6 +308,7 @@ def codex_turns(value):
     entry = lambda item: record(item, {
         "task": ident, "turn_number": nonnegative,
         "model": nullable(ident), "requested_effort": nullable(ident), "effective_effort": nullable(ident),
+        "account_allowance_before": nullable(usage), "account_allowance_after": nullable(usage),
         "effort_source": nullable(literal(r"thread_response|settings_notification")),
         "thread_session": literal(r"start|resume"),
         "turn_start": literal(r"unconfirmed|rejected|acknowledged"),

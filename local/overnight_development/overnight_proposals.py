@@ -70,7 +70,7 @@ def propose(store, config, catalogue, request):
     if "reasoning_effort" in request:
         manifest["reasoning_effort"] = request["reasoning_effort"]
     elif manifest["mode"] == "overnight":
-        manifest.setdefault("reasoning_effort", "high")
+        manifest.setdefault("reasoning_effort", "medium")
     local_default = manifest.pop("deadline_local", None)
     manifest["deadline"] = request.get("deadline") or defaults.get("deadline")
     if not manifest["deadline"] and local_default:

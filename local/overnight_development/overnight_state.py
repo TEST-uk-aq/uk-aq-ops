@@ -993,7 +993,7 @@ def lock(path):
 def write_atomic(path, data):
     temp = path.with_name(path.name + "." + uuid4().hex + ".tmp")
     try:
-        with temp.open("xb") as handle:
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1097,7 +1097,8 @@ def render_report(report):
     lines.extend(["", "## Objectives and tasks", ""])
     if "action_delivery" in report:
         lines.extend([f'- Action delivery — {report["action_delivery"]}',
-                      f'- Run reasoning effort — {report.get("reasoning_effort") or "Codex default"}', ""])
+                      f'- Run reasoning effort — {report.get("reasoning_effort") or "Codex default"}',
+                      "- Allowance observations describe shared account balances. Concurrent usage and reporting delay can affect them.", ""])
     for task in report["tasks"]:
         spec = task["spec"]
         lines += [f'- **{task["id"]}** · {task["status"]} · {task["repo"]} · {task["turns"]} turns',

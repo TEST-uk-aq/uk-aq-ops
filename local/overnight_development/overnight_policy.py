@@ -383,10 +383,17 @@ def validate_tool_profiles(config, root, *, fill=False):
     return profiles
 
 
+def overnight_auth_home():
+    path = Path.home().resolve() / ".local/state/uk-aq-overnight-auth"
+    if outside_sync(path) != path:
+        raise PolicyError("Use the dedicated private overnight authentication directory")
+    return path
+
+
 def validate_config(config, root, *, fill_tool_hashes=False):
     keys(config, ("version", "codex_binary", "codex_home", "repositories_root", "test_owner", "docs_repo"),
          ("git_credentials", "git_author", "authority", "docs_checkout", "tool_profiles", "tools_root",
-          "action_delivery", "codex_model"))
+          "action_delivery", "codex_model", "codex_account_sha256"))
     if type(config["version"]) is not int or config["version"] != 1:
         raise PolicyError("Unsupported controller configuration version")
     if config.get("action_delivery", "direct") not in ("direct", "structured_only"):
@@ -401,6 +408,12 @@ def validate_config(config, root, *, fill_tool_hashes=False):
             or is_within(root, repos) or is_within(repos, root) or is_within(root, runtime)
             or runtime == root or runtime == (Path.home() / ".codex").resolve()):
         raise PolicyError("Use separate dedicated runtime, Codex and repository directories")
+    if "codex_account_sha256" in config:
+        if not re.fullmatch(r"[0-9a-f]{64}", text(config["codex_account_sha256"], "ChatGPT account pin")):
+            raise PolicyError("Provide the SHA-256 of the dedicated ChatGPT account email")
+        auth = overnight_auth_home()
+        if any(is_within(auth, path) or is_within(path, auth) for path in (root, runtime, repos)):
+            raise PolicyError("Keep overnight authentication separate from run and repository directories")
     binary = Path(text(config["codex_binary"], "codex_binary")).expanduser().resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK) or is_within(binary, runtime) or is_within(binary, repos):
         raise PolicyError("Use a trusted installed Codex binary outside the managed trees")
@@ -496,6 +509,8 @@ def validate_manifest(manifest, config, root):
             keys(rule, ("reserve", "buffer"))
             if any(type(v) not in {float, int} or not math.isfinite(v) or not 0 <= v <= 100 for v in rule.values()) or sum(rule.values()) > 100:
                 raise PolicyError("Each reserve and buffer must be a percentage and sum to at most 100")
+    if "codex_account_sha256" in config and usage["mode"] != "required":
+        raise PolicyError("Persistent overnight authentication requires included-only allowance monitoring")
     repos = manifest["repos"]
     if not isinstance(repos, dict) or not 1 <= len(repos) <= 15:
         raise PolicyError("Authorise between one and 15 repositories or local workspaces")

@@ -83,9 +83,7 @@ Use one AURN pollutant for connector `1` on `2026-11-27` UTC. AURN data for that
 
 Run the commands in the TEST Ops checkout with the selected TEST profile loaded. Use a durable work directory, a new independently synchronised preservation directory outside the normal backup mirror, and the normal session-preserving PostgreSQL route. Set `WORK`, `MIRROR_OBSERVATIONS` and `ARCHIVE_ROOT` to those paths. Review archive durability and the intended direct-key reader handling in the operator's maintenance record. PLAN provides the current origin/archived byte comparison, so recheck the candidate if the mirror checkpoint is stale.
 
-**Acceptance gate:** Keep the proposed APPLY pending until the operator has approved a narrow procedure for the normal Dropbox mirror. For a previously backed-up pollutant, the normal changed-day copy updates retained parents but leaves the old destination pollutant manifest. `pruneStaleParquetForUnit` then finds the old manifest referencing the retired Parquet and fails with `MANIFEST_BACKED_DESTINATION_DIVERGENCE`. The changed-day copy cannot verify or advance its processed state. It will fail the same way on repeat while the stale reference remains. A wholly absent source day may fall outside normal changed-day discovery entirely. The current approved retirement and backup contracts do not supply a mirror reconciliation procedure for those keys.
-
-For this retained-day pilot, the missing authority is an independently reviewed, exact-key mirror reconciliation after successful R2 VERIFY and before normal backup. It must pin the normal mirror target and exact obsolete destination manifest, prove the selected Parquet is preserved independently and excluded from the final R2 graph and the resulting mirror graph, and authorise quarantine or removal of that stale manifest under exclusion. Keep mirror readers excluded while its old parent still references the retired object. The normal changed-day backup can then copy the new retained parents, run its existing guarded Parquet prune and complete the checkpoint. Keep backup controls, protected objects and the independent archive intact. Broader absent-day and empty-ancestor mirror convergence needs its own explicit scope. The commands below prepare the pilot and describe the remainder contingent on that authority.
+The [approved mirror-convergence amendment](https://github.com/TEST-uk-aq/uk-aq-system-docs/blob/89ae9f4790cbfac040f859dcbef19cf7edfcb922/system_docs/backup_and_recovery/r2_history_dropbox_sync_contract.md#future-test-operator-directed-retirement-mirror-convergence-12-december-2026) authorises TEST implementation. Before selecting R2 APPLY, confirm the normal populated mirror holds a complete checkpoint for the exact reviewed R2 predecessor. If it is behind, bring it current through an approved ordinary backup before starting the retirement window. Prepare durable independent quarantine and journal directories outside the materialised mirror, its backup ownership and the retirement archive. Account for direct readers of R2 and consumers of the accepted Dropbox baseline throughout the window.
 
 ```sh
 repo=TEST-uk-aq/uk-aq-ops
@@ -150,7 +148,29 @@ jq -e '.report | (.blockers | length == 0) and (.selected_canonical | length == 
   "$WORK/plan/plan.json"
 ```
 
-Review exact keys, sibling preservation, archive proof and the existing execution prerequisites. Once the mirror reconciliation authority and its rollback evidence are approved, use the reviewed digest and explicit acceptance approval reference for the single supervised APPLY. Keep writer exclusion through independent VERIFY, strict baseline verification and backup convergence. A real failed execution follows the recovery table. Isolated fixtures supply interruption evidence for acceptance.
+Before authorising R2 APPLY, read the configured mirror and compare its checkpoint and actual object identities against the reviewed predecessor. This is a read-only preflight while the maintenance hold is in effect.
+
+```sh
+dropbox_remote=$(node --input-type=module -e '
+  import { configuredHistoryDropboxRoot } from "./scripts/backup_r2/lib/history_backup_targets.mjs";
+  console.log(configuredHistoryDropboxRoot());
+')
+rclone cat "$dropbox_remote/history/v3/observations/_manifests/manifest.json" > "$WORK/mirror-root-before.json"
+rclone cat "$dropbox_remote/history/_index_v3/observations_timeseries_latest.json" > "$WORK/mirror-latest-before.json"
+rclone cat "$dropbox_remote/_ops/checkpoints/r2_history_backup_state_v2/observation_generation=v3/root.json" > "$WORK/mirror-checkpoint-before.json"
+test "$(shasum -a 256 "$WORK/mirror-root-before.json" | awk '{print $1}')" = \
+  "$(jq -er '.report.predecessor.canonical_root.sha256' "$WORK/plan/plan.json")"
+test "$(shasum -a 256 "$WORK/mirror-latest-before.json" | awk '{print $1}')" = \
+  "$(jq -er '.report.predecessor.latest_global.sha256' "$WORK/plan/plan.json")"
+jq -e --arg root "$(jq -er .content_hash "$WORK/mirror-root-before.json")" \
+  --arg latest "$(jq -er '.report.predecessor.latest_global.sha256' "$WORK/plan/plan.json")" '
+  (.observations.processed_source_root_hash == $root) and
+  (.global_units.observations_timeseries_latest.processed_source_sha256 == $latest) and
+  .global_units.observations_timeseries_latest.verified
+' "$WORK/mirror-checkpoint-before.json"
+```
+
+Review exact keys, sibling preservation, archive proof and the existing execution prerequisites. Once the operator has confirmed the predecessor checkpoint and viable mirror cleanup procedure, use the reviewed digest and explicit acceptance approval reference for the single supervised R2 APPLY. Keep writer exclusion through independent VERIFY, strict baseline verification and backup convergence. A real failed execution follows the recovery table. Isolated fixtures supply interruption evidence for acceptance.
 
 ```sh
 node "$tool" apply --plan "$WORK/plan/plan.json" --approved-sha256 "$REVIEWED_SHA256" \
@@ -169,45 +189,62 @@ jq -e '.report | (.blockers | length == 0) and (.intended_puts | length == 0) an
   "$WORK/repeat-plan/plan.json"
 ```
 
-On an initially untracked target, separately approve and run `node "$state" accept-baseline --approved-sha256 "$REVIEWED_BASELINE_SHA" --settlement-evidence "$REVIEWED_MAINTENANCE_REF"` and coordinate tracking enablement for participating writers before they resume. A tracked strict trial uses the existing clean control and the read-only full strict proof. Verify the expected clean strict state with `node "$state" status` before proceeding.
+### Exact mirror cleanup and backup
 
-After the separately authorised mirror reconciliation, enable the normal backup workflow for the single supervised dispatch if it was fenced and keep scheduler dispatch and competing writers held. Confirm the accepted TEST workflow revision. Correlate the normal run and watch it complete.
+Use the completed R2 APPLY journal and the independent successful R2 VERIFY report produced above. Prepare `QUARANTINE_DIR` outside the normal mirror and the separate archive. Confirm that it is independently durable. The mirror PLAN proves the current R2 result again, authenticates the existing Dropbox checkpoint against the original reviewed predecessor, compares the affected Dropbox directories with final canonical authority, and records exact DELETE keys. Keep the normal backup disabled during this phase. Review `deletes`, `deferred`, `units` and preservation evidence, then separately approve the mirror digest and execution reference.
 
 ```sh
-# If the backup workflow was temporarily fenced, enable for this approved run.
-# gh workflow enable "$backup" -R "$repo"
-test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$APPROVED_BACKUP_SHA"
-backup_ref="retirement-test-$(date -u +%Y%m%dT%H%M%SZ)"
-gh workflow run "$backup" -R "$repo" --ref main -f caller_run_id="$backup_ref"
-gh run list -R "$repo" --workflow "$backup" --event workflow_dispatch --json databaseId,displayTitle \
-  | jq -r --arg ref "$backup_ref" '.[] | select(.displayTitle | contains($ref)) | .databaseId'
-# Use the correlated run ID from the preceding output.
-gh run watch "$BACKUP_RUN_ID" -R "$repo" --exit-status
-gh run view "$BACKUP_RUN_ID" -R "$repo" --json conclusion,headSha,displayTitle
+mirror_tool=scripts/operations/uk_aq_converge_retirement_mirror.mjs
+node "$mirror_tool" plan --retirement-journal "$R2_JOURNAL" --retirement-sha256 "$REVIEWED_SHA256" \
+  --retirement-verify "$R2_VERIFY_REPORT" --quarantine-dir "$QUARANTINE_DIR" --output-dir "$WORK/mirror-plan"
+node "$mirror_tool" apply --plan "$WORK/mirror-plan/mirror-plan.json" --approved-sha256 "$APPROVED_MIRROR_SHA" \
+  --retirement-verify "$R2_VERIFY_REPORT" --execution-approval "$MIRROR_APPROVAL_REF" --journal-dir "$JOURNAL_DIR"
+```
 
-gh run download "$BACKUP_RUN_ID" -R "$repo" -n uk-aq-r2-history-dropbox-backup-report -D "$WORK/backup-report"
+The mirror adapter uses the configured Dropbox rclone target and the original global operation lock. It binds exact Dropbox content hash, size and observed modification identity per key. It corroborates original archive files by SHA-256 and Dropbox content hash, and stores exact missing preservation bytes in separately named quarantine paths before removal. For retained days it removes obsolete connector or pollutant pointers. The existing guarded changed-day prune handles the approved archived stale Parquet after the current retained parent manifests are copied. For absent days and empty ancestors it removes each explicitly preserved key under the approved schedule. Unknown objects and conflicting archive evidence block the plan. A partially completed cleanup keeps its journal. After settling failed or uncertain requests, generate a new PLAN with `--settlement-evidence "$SETTLEMENT_REF"`, review the remaining exact keys with the original journal and approve that new digest. Save the completed journal reported by APPLY as `MIRROR_JOURNAL`.
+
+On an initially untracked target, separately approve and run `node "$state" accept-baseline --approved-sha256 "$REVIEWED_BASELINE_SHA" --settlement-evidence "$REVIEWED_MAINTENANCE_REF"` after mirror APPLY. Coordinate tracking enablement for participating writers before resumption. A tracked strict trial uses the existing clean control and the read-only full strict proof. Verify clean strict authority with `node "$state" status`.
+
+Run the existing locked inventory and backup pipeline once from the reviewed TEST checkout, using the completed mirror journal as explicit authority for checkpoint membership changes. Use the normal TEST rclone configuration and pack mode. The backup checks the current R2 root/latest and source inventory, verifies the retired destination keys remain absent and rechecks preservation of deferred Parquet. The checkpoint owner updates retired day membership after normal current-unit verification and removes absent month and year pointers. The canonical root and checkpoint publish last. Changes to fully retired month records leave no day-copy proof behind. Ordinary scheduled backup and forced-prune commands do not receive this retirement authority.
+
+```sh
+r2_remote=$(node --input-type=module -e '
+  import { HISTORY_R2_REMOTE, resolveHistoryBackupR2 } from "./scripts/backup_r2/lib/history_backup_targets.mjs";
+  console.log(`${HISTORY_R2_REMOTE}:${resolveHistoryBackupR2().bucket}`);
+')
+dropbox_remote=$(node --input-type=module -e '
+  import { configuredHistoryDropboxRoot } from "./scripts/backup_r2/lib/history_backup_targets.mjs";
+  console.log(configuredHistoryDropboxRoot());
+')
+node scripts/operations/uk_aq_with_observations_global_operation_lock.mjs \
+  --owner r2_history_dropbox_backup --run-id "retirement-mirror-$(date -u +%Y%m%dT%H%M%SZ)" -- \
+  node scripts/backup_r2/uk_aq_run_locked_history_backup.mjs \
+  --source-root "$r2_remote" --dest-root "$dropbox_remote" \
+  --timeseries-binding-backup-mode pack --allow-experimental-pack-only --max-days-per-run 0 \
+  --inventory-report-out "$WORK/mirror-inventory.json" --backup-report-out "$WORK/mirror-backup.json" \
+  --pack-publisher-report-out "$WORK/mirror-pack.json" \
+  --retirement-mirror-journal "$MIRROR_JOURNAL" --retirement-mirror-sha256 "$APPROVED_MIRROR_SHA"
+
 expected_root=$(jq -er '.report.expected.root_content_hash' "$WORK/plan/plan.json")
 expected_latest=$(jq -er '.report.expected.latest_sha256' "$WORK/plan/plan.json")
-jq -e --arg root "$expected_root" --arg latest "$expected_latest" '
-  .ok and .complete and (.observations.processed_source_root_hash == $root) and
+jq -e --arg root "$expected_root" --arg latest "$expected_latest" --arg approval "$APPROVED_MIRROR_SHA" '
+  .ok and .complete and (.observations.source_root_hash == $root) and
+  (.observations.processed_source_root_hash == $root) and
   (.latest_timeseries.processed_source_identity.sha256 == $latest) and
-  .latest_timeseries.processed_source_identity.verified
-' "$WORK/backup-report/r2_history_dropbox_backup_report.json"
-
-test ! -e "$source_dir/pollutant_code=$pollutant/manifest.json"
-if test -d "$source_dir/pollutant_code=$pollutant"; then
-  test -z "$(find "$source_dir/pollutant_code=$pollutant" -name '*.parquet' -print -quit)"
-fi
-jq -e --arg code "$pollutant" '.pollutant_manifests | length > 0 and all(.[]; .pollutant_code != $code)' \
-  "$source_dir/manifest.json"
+  .latest_timeseries.processed_source_identity.verified and (.retirement_checkpoint.approved_sha256 == $approval)
+' "$WORK/mirror-backup.json"
+node "$mirror_tool" verify --plan "$WORK/mirror-plan/mirror-plan.json" --approved-sha256 "$APPROVED_MIRROR_SHA" \
+  --output-dir "$WORK/mirror-verify"
 shasum -a 256 -c "$WORK/preservation.sha256"
 ```
 
-Wait for the local mirror to materialise the completed backup before checking its files. Confirm the retained sibling identities against the pre-operation evidence. Verify direct reader behaviour. After operator acceptance, release the existing scheduler and local/GCP holds and restore only workflow routes that were active before the window, using `gh workflow enable "$workflow" -R "$repo"` for each temporarily fenced hosted route. Continue in strict mode until any separately authorised incremental reactivation.
+Wait for any local mirror consumer to materialise the verified checkpoint, then confirm direct reader behaviour and evidence of preserved siblings, Core, binding objects and packs, and observation-run metadata. Resume only the routes active before the approved window, using `gh workflow enable "$workflow" -R "$repo"` for any temporarily fenced hosted routes and releasing the existing local, GCP and scheduler holds. Any future incremental-mode transition has separate authority.
+
+If normal backup fails, keep exclusion and compare the original and current checkpoint, mirror journal and backup diagnostics. The same completed mirror receipt can be supplied to a reviewed normal backup retry while the R2 identities still match. Mirror DELETE execution uses a fresh approved PLAN after partial or uncertain cleanup. Unknown source drift, a nonmatching previously accepted Dropbox root, unsupported key formats and a pre-existing malformed checkpoint need separate reconciliation.
 
 ## Subsequent LIVE procedure
 
-After TEST acceptance, review a dependency-closed promotion of the CLI, retirement library and shared transport support under a separate LIVE authorisation. Confirm the deployed writer inventory, current shared configuration, readers and exclusion on the future execution host. Reuse the same implementation with the independently selected LIVE profile. During the separately approved LIVE window, keep Sensor.Community connector 7 ingestion suspended and preserve its original Integrity sources, Core identities and timeseries bindings. Run a fresh all-dates, all-pollutants PLAN. The earlier counts of 126,223 archived Parquet files, 2,397 metadata files and 576 days, and 82,084 previously observed missing Parquet paths across 347 days in 2025, are review context. Use current inventory and archive proof for the actual digest. After separately approved APPLY, repeat independent VERIFY, full strict baseline validation and normal backup convergence before lifting exclusion.
+After TEST acceptance, review a dependency-closed promotion of the R2 and mirror retirement tools and the backup checkpoint integration under a separate LIVE authorisation. Confirm the deployed writer inventory, current shared configuration, readers and exclusion on the future execution host. Reuse the same implementation with the independently selected LIVE profile. During the separately approved LIVE window, keep Sensor.Community connector 7 ingestion suspended and preserve its original Integrity sources, Core identities and timeseries bindings. Run a fresh all-dates, all-pollutants PLAN. The earlier counts of 126,223 archived Parquet files, 2,397 metadata files and 576 days, and 82,084 previously observed missing Parquet paths across 347 days in 2025, are review context. Use current inventory and archive proof for the actual digest. After separately approved APPLY, repeat independent VERIFY, full strict baseline validation and normal backup convergence before lifting exclusion.
 
 ## Local structural checks
 
@@ -226,6 +263,15 @@ For recovery-only changes, use the focused selection:
 ```sh
 node --test --test-name-pattern='recovery|physical cleanup|strict baseline compatibility' \
   tests/uk_aq_connector_history_retirement.test.mjs
+```
+
+For mirror convergence, use the populated mirror fixtures and the existing ordinary backup and forced-prune regression checks:
+
+```sh
+node --test --test-name-pattern='mirror convergence' tests/uk_aq_connector_history_retirement.test.mjs
+node --test tests/hierarchical_backup_v2.test.mjs
+node --test --test-name-pattern='manifest.guided prune|manifest.backed|ordinary destination.only|forced prune' \
+  tests/uk_aq_r2_history_backup_inventory.test.mjs
 ```
 
 The recovery fixtures finish partial ancestor cleanup and missing-latest publication in both strict modes, test both outcomes of an uncertain clean transition, and reject unexplained or changed keys. The retirement tests use the production APPLY adapter with an isolated object transport and local archive and journal files. They exercise complete and partial scope selection, absent ancestors, missing selected files and indexes, orphans, membership discrepancies, preserved siblings, blocked formats, stale approval, strict admissions, lock loss, publication failures, partial cleanup and the existing full strict baseline verifier. Real R2 performance, PostgreSQL lock continuity and backup convergence require operational acceptance.

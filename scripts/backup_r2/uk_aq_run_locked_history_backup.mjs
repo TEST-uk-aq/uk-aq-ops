@@ -105,6 +105,8 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
       }
       else if (flag === "--inventory-report-out") args.inventoryReportOut = value;
       else if (flag === "--backup-report-out") args.backupReportOut = value;
+      else if (flag === "--retirement-mirror-journal") args.retirementMirrorJournal = value;
+      else if (flag === "--retirement-mirror-sha256") args.retirementMirrorSha256 = value;
       else if (flag === "--pack-publisher-report-out") {
         args.packPublisherReportOut = value;
       }
@@ -132,6 +134,12 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
   if (args.historyIndexVersion !== null) resolveObservationsTimeseriesLatestPath(args.historyIndexVersion);
   if (args.generation !== null && !["v2", "v3"].includes(args.generation)) {
     throw new Error("--generation must be exactly v2 or v3");
+  }
+  if (args.retirementMirrorJournal || args.retirementMirrorSha256) {
+    if (!args.retirementMirrorJournal || !/^[a-f0-9]{64}$/.test(args.retirementMirrorSha256 ?? "") || args.dryRun ||
+      args.forcePruneRecheck || args.timeseriesBindingPacksOnly || args.maxDaysPerRun !== "0") {
+      throw new Error("Retirement checkpoint convergence requires its completed journal and digest with a full normal backup");
+    }
   }
   assertExperimentalPackOnlyDestination({
     mode: args.timeseriesBindingBackupMode,
@@ -298,6 +306,8 @@ export function runLockedHistoryBackup({
     "--checkpoint-flush-seconds", args.checkpointFlushSeconds,
     "--force-prune-max-days-per-run", args.forcePruneMaxDaysPerRun,
     "--report-out", args.backupReportOut,
+    ...(args.retirementMirrorJournal ? ["--retirement-mirror-journal", args.retirementMirrorJournal,
+      "--retirement-mirror-sha256", args.retirementMirrorSha256] : []),
     ...(args.dryRun ? ["--dry-run"] : []),
     ...(args.forcePruneRecheck ? ["--force-prune-recheck"] : []),
     ...(args.allowExperimentalPackOnly ? ["--allow-experimental-pack-only"] : []),

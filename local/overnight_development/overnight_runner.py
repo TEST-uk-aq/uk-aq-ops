@@ -611,6 +611,11 @@ class Runner:
                 timing.data.update(action=kind if kind in ACTIONS else None, action_elapsed_ms=elapsed_ms(started),
                                    action_outcome=outcome)
 
+    def turn_allowance(self):
+        if self.observation and time.time() - self.observation["observed_epoch"] <= self.usage["max_age_seconds"]:
+            return self.observation
+        return None
+
     def process_task(self, task):
         while task.get("pending_action") or task["turns"] < self.run["manifest"]["turns_per_task"]:
             self.await_admission()
@@ -620,7 +625,8 @@ class Runner:
                     output = json.loads(task["pending_action"])
                 else:
                     timing = TurnTiming(task, {**self.codex.settings, **self.thread_timing,
-                                               "requested_effort": self.requested_effort})
+                                               "requested_effort": self.requested_effort,
+                                               "account_allowance_before": self.turn_allowance()})
                     self.turn_timing = timing
                     self.thread_timing = {}
                     self.last_turn = None
@@ -629,6 +635,7 @@ class Runner:
                     finally:
                         if "elapsed_ms" not in timing.data:
                             timing.finish()
+                        timing.data["account_allowance_after"] = self.turn_allowance()
                         self.turn_timing = None
                     if output is None:
                         continue
@@ -730,6 +737,11 @@ class Runner:
                                       "effort_source": "settings_notification" if effort is not None else None}
                             self.codex.settings.update(update)
                             timing.data.update(update)
+                        if (not interrupted and self.requested_effort is not None and effort is not None
+                                and effort != self.requested_effort):
+                            interrupted = ProtocolError("Codex reported reasoning outside the authorised setting")
+                            stop_at = time.monotonic() + 8
+                            self.interrupt(task, turn)
                     continue
                 if method == "error" and params.get("turnId") == turn:
                     timing.error(params)

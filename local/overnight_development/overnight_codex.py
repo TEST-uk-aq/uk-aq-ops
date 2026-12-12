@@ -1,6 +1,7 @@
 """Version-checked Codex JSON-RPC, with an inert working directory and private stdio."""
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,12 +10,15 @@ import re
 import select
 import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
 
 from overnight_isolation import SANDBOX, capture, egress_proxy, minimal_env, profile, terminate
-from overnight_policy import PolicyError, contains_secret, load_json, private_dir, private_file
+from overnight_policy import (PolicyError, contains_secret, load_json, overnight_auth_home,
+                              private_dir, private_file)
+from overnight_state import lock, write_atomic
 
 
 REQUIRED = {
@@ -149,7 +153,10 @@ def methods(path):
 
 
 class Codex:
-    def __init__(self, config, state_root, tick):
+    def __init__(self, config, state_root, tick, *, login_if_missing=False, reauthenticate=False):
+        self.login_if_missing = login_if_missing
+        self.reauthenticate = reauthenticate
+        self.auth_verified = False
         self.config = config
         self.tick = tick
         self.binary = Path(config["codex_binary"])
@@ -170,9 +177,57 @@ class Codex:
             self.close()
             raise
 
+    @contextmanager
+    def dedicated_auth(self, home, scratch, *, login_if_missing, reauthenticate):
+        # Serialize transfers and never retry from an older refresh token after a crash.
+        vault = private_dir(overnight_auth_home())
+        saved, leased = vault / "auth.json", home / "auth.json"
+        marker = vault / "active"
+        with lock(vault / "auth.lock"):
+            if marker.exists() or marker.is_symlink():
+                raise PolicyError("An interrupted overnight credential transfer needs operator recovery")
+            if leased.exists() or leased.is_symlink():
+                raise PolicyError("Persistent overnight authentication requires a fresh, credential-free run Codex home")
+            if not reauthenticate and (saved.exists() or saved.is_symlink()):
+                credential = private_file(saved)
+            elif not (login_if_missing or reauthenticate):
+                raise PolicyError("Dedicated overnight login is missing; use protocol --login-if-missing")
+            else:
+                if not sys.stdin.isatty() or not sys.stderr.isatty():
+                    raise PolicyError("Run the dedicated ChatGPT login preflight in an interactive terminal")
+                login_home = scratch / "login"
+                login_home.mkdir(mode=0o700)
+                env = {**minimal_env(scratch), "CODEX_HOME": str(login_home)}
+                result = subprocess.run([str(self.binary), "-c", 'cli_auth_credentials_store="file"', "login"],
+                                        cwd=self.cwd, env=env, stdout=sys.stderr, check=False)
+                if result.returncode:
+                    raise PolicyError("Dedicated ChatGPT login did not complete")
+                credential = private_file(login_home / "auth.json")
+            write_atomic(marker, str(home).encode())
+            try:
+                write_atomic(leased, credential.read_bytes())
+                yield
+            finally:
+                if self.auth_verified:
+                    write_atomic(saved, private_file(leased).read_bytes())
+                leased.unlink(missing_ok=True)
+                marker.unlink()
+
+    def verify_account(self, *, refresh):
+        account = self.call("account/read", {"refreshToken": refresh}) or {}
+        self.auth_verified = False
+        identity = account.get("account") or {}
+        if identity.get("type") != "chatgpt" or account.get("requiresOpenaiAuth") is not True:
+            raise PolicyError("The dedicated Codex profile must be signed in with ChatGPT")
+        if (pin := self.config.get("codex_account_sha256")) is not None:
+            email = identity.get("email")
+            if not isinstance(email, str) or hashlib.sha256(email.strip().lower().encode()).hexdigest() != pin:
+                self.auth_verified = False
+                raise PolicyError("ChatGPT sign-in does not match the pinned overnight account")
+        self.auth_verified = True
+
     def start(self):
         home = private_dir(Path(self.config["codex_home"]))
-        private_file(home / "auth.json")
         if (home / "config.toml").exists() or (home / "config.toml").is_symlink():
             raise PolicyError("Use a dedicated Codex home containing no config.toml; controller config is fixed")
         for name in ("plugins", "hooks", "agents", "AGENTS.md", "AGENTS.override.md"):
@@ -184,6 +239,10 @@ class Codex:
         scratch = Path(self.resources.enter_context(TemporaryDirectory(prefix="codex-", dir=self.root)))
         self.cwd = scratch / "workspace"
         self.cwd.mkdir(mode=0o700)
+        if "codex_account_sha256" in self.config:
+            self.resources.enter_context(self.dedicated_auth(
+                home, scratch, login_if_missing=self.login_if_missing, reauthenticate=self.reauthenticate))
+        private_file(home / "auth.json")
         env = minimal_env(scratch)
         env.update({"CODEX_HOME": str(home), "SSL_CERT_FILE": "/private/etc/ssl/cert.pem"})
         # Schema generation does not need account state or network.
@@ -220,9 +279,9 @@ class Codex:
                                                                                 "item/reasoning/textDelta",
                                                                                 "item/reasoning/summaryTextDelta"]}})
         self.send({"method": "initialized"})
-        account = self.call("account/read", {"refreshToken": False}) or {}
-        if (account.get("account") or {}).get("type") != "chatgpt" or not account.get("requiresOpenaiAuth"):
-            raise PolicyError("The dedicated Codex profile must be signed in with ChatGPT")
+        self.verify_account(refresh=False)
+        if "codex_account_sha256" in self.config:
+            self.verify_account(refresh=True)
         tools = self.call("mcpServerStatus/list", {}) or {}
         if tools.get("data") != [] or tools.get("nextCursor"):
             raise PolicyError("A connected MCP server was detectable in the isolated Codex profile")

@@ -57,7 +57,54 @@ The runner generates the installed app-server schema and checks required methods
 
 The controller asks for the named allowance bucket and identifies windows by their 300- and 10,080-minute durations. The stop trigger is reserve plus buffer in **percentage remaining**. A missing, expired, unknown or incomplete allowance observation pauses new work in required mode. An observed threshold or denied included usage latches a stop. Reporting can lag and in-flight work may overshoot. The controller keeps objectives and completion conditions in SQLite. On Codex 0.166.0, setting a native goal can start an automatic turn, so the controller disables that behaviour and admits every turn itself. The tested model routed registered dynamic tools through a separate code-mode host. The local process policy blocks that host. The fallback was demonstrated with two writes, a read, a search and a check in a single turn, followed by retention in the next. Both allowance windows have a starting and most recent observation in the report. A limit or explicit paid-credit signal closes the run. An allowance reset does not reopen it. An unavailable or ambiguous included allowance pauses new admission.
 
+## Persistent overnight sign-in
+
+Use a fresh private `codex_home` for each new run and keep that home for resumes of that run.
+Set `codex_account_sha256` in the private controller configuration to the SHA-256 of the dedicated
+ChatGPT login email after trimming whitespace and converting to lowercase. Obtain the pin without
+putting the email on the command line.
+
+```bash
+python3 -c 'import getpass, hashlib; print(hashlib.sha256(getpass.getpass("Dedicated ChatGPT email: ").strip().lower().encode()).hexdigest())'
+python3 "$od/overnight.py" --root "$state" protocol --config "$settings/config.json" \
+  --bucket codex --login-if-missing
+```
+
+Use the protocol command as the launcher's authentication and allowance preflight. It checks the
+dedicated account and requests a managed Codex token refresh without a model turn. The first sign-in
+uses Codex's interactive ChatGPT login and file credential storage. Later preflights reuse the
+credential stored in `~/.local/state/uk-aq-overnight-auth` across reviewed controller installations.
+A missing credential can prompt for login. A network, profile or account-pin error stops the preflight.
+Use `--reauthenticate` in place of `--login-if-missing` after confirming the account needs sign-in again.
+The controller still requires fresh positive included allowance at launch and enforces the authorised
+thresholds during the run.
+
+The private authentication store holds the current Codex-managed credential independently of the
+run's configuration, session history, SQLite state, logs and workspace. The controller takes an
+exclusive lock, makes the credential available to the sandboxed app-server in the run's own home,
+then saves any rotation and removes the run's credential copy when that app-server shuts down.
+Keep both directories outside source and synced storage. Do not initialise a persistent profile by
+copying a credential from a personal Codex home or a previous run.
+
+An interrupted transfer leaves an `active` marker and blocks automatic reuse of the potentially
+outdated vault copy. Before recovery, confirm the prior app-server and controller have exited.
+The marker identifies the private home holding the latest run credential. A trusted operator can
+recover that private file into the dedicated store, remove the run copy and marker, then rerun
+the preflight. If the credential is missing or its provenance is uncertain, discard the stale
+credential while offline and sign in to the dedicated account again. Keep this recovery local
+and out of logs, Oscar and repository operations.
+
 ## Propose and authorise a nightly run
+
+New overnight proposals default to Medium reasoning. Choose Low explicitly for routine inspection,
+documentation and straightforward reporting. Use Medium for general development and optimisation,
+and High for complex objectives. Set `reasoning_effort` in the reviewed run request, catalogue or
+objective. The objective value overrides the run setting. Authorised values apply to every turn
+and continuation for that objective. Existing authorised runs retain their stored settings.
+
+Local JSON and Oscar turn diagnostics pair requested and reported effort with the latest available
+fresh allowance readings at the start and end of each turn. A missing reading remains unknown.
+These are shared account balances and may include concurrent usage or delayed reporting.
 
 Copy `catalogue.example.json` and `request.example.json` into the private settings directory. Set repository checkout reviews, tool profiles and named operations in the operator-owned catalogue once. Add an optional default London wall deadline as `defaults.deadline_local`; a request can specify an explicit `deadline`. The request selects repository, Git and operation subsets, sets reserve percentages within the catalogue bounds and supplies the night's task text. The retained checks remain mandatory.
 

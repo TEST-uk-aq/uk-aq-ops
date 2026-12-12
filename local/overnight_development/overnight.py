@@ -162,6 +162,9 @@ def parser():
     protocol = commands.add_parser("protocol", help="check private app-server and read account metadata without a model turn")
     protocol.add_argument("--config", required=True, type=Path)
     protocol.add_argument("--bucket")
+    login = protocol.add_mutually_exclusive_group()
+    login.add_argument("--login-if-missing", action="store_true")
+    login.add_argument("--reauthenticate", action="store_true")
     return cli
 
 
@@ -240,8 +243,11 @@ def main():
             return 0
         if args.command == "protocol":
             config = validate_config(load_json(args.config), root)
+            if (args.login_if_missing or args.reauthenticate) and "codex_account_sha256" not in config:
+                raise PolicyError("Configure the dedicated ChatGPT account pin before interactive login")
             with lock(private_dir(Path(config["codex_home"])) / "overnight.lock"):
-                with Codex(config, root, lambda: None) as codex:
+                with Codex(config, root, lambda: None, login_if_missing=args.login_if_missing,
+                           reauthenticate=args.reauthenticate) as codex:
                     result = {"codex": codex.version, "transport": "private stdio", "account": "chatgpt",
                               "connected_mcp": 0, "goals": "thread/goal/set" in codex.capabilities}
                     if args.bucket:

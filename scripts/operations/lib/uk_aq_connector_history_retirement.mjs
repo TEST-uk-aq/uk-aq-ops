@@ -804,7 +804,7 @@ function retirementCoverage(deletes, removed, selectedLatest) {
   return { kind: "scopes", scopes: [...exact.values(), ...parents].sort((a, b) => compare(scopeId(a), scopeId(b))) };
 }
 
-async function inspectFinalGraph(origin, plan, { authority = null, proposedLatest = null } = {}) {
+export async function inspectFinalGraph(origin, plan, { authority = null, proposedLatest = null } = {}) {
   authority ??= await originAuthority(origin);
   const scheduled = plan.recovery?.verify_puts ?? plan.intended_puts;
   const latest = proposedLatest ? { key: latestKey, body: proposedLatest.body } : authority.latest;
@@ -841,7 +841,8 @@ async function inspectFinalGraph(origin, plan, { authority = null, proposedLates
   const { canonical_root, latest_global, control } = authority;
   const { committedAggregates, committedDays, committedConnectors } = hierarchy;
   return { authority: { canonical_root, latest_global, control }, finalPins,
-    committedAggregates, committedDays, committedConnectors };
+    committedAggregates, committedDays, committedConnectors,
+    retainedPollutants: entries, retainedParquet: hierarchy.references };
 }
 
 async function inspectFinalInventory(origin, plan, graph,
@@ -894,7 +895,7 @@ function matchesFinalControl(origin, plan, authority) {
     (changed || isDeepStrictEqual(authority.control.identity, plan.predecessor.control));
 }
 
-export async function verifyRetirement({ origin, envelope, approvedSha256 }) {
+export async function verifyRetirement({ origin, envelope, approvedSha256, onVerifiedGraph }) {
   return timed(origin, "verification_ms", async () => {
     const plan = authenticateRetirementPlan(envelope, approvedSha256);
     requireThat(isDeepStrictEqual(origin.target, plan.target), "Verification target differs from the reviewed plan");
@@ -918,19 +919,21 @@ export async function verifyRetirement({ origin, envelope, approvedSha256 }) {
       if (!publication) failures.push(`Publication control is incompatible with the reviewed operation: ${publicationAdmission(origin, authority)}`);
     } catch (error) { failures.push(error.message); }
     if (plan.blockers.length) failures.push("The reviewed plan contains outstanding blockers");
-    return { ok: !failures.length && logical && physical && preserved && publication, approved_sha256: approvedSha256,
+    const ok = !failures.length && logical && physical && preserved && publication;
+    if (ok) onVerifiedGraph?.(graph);
+    return { ok, approved_sha256: approvedSha256,
       target: origin.target, logical_absence: logical, physical_absence: physical,
       protected_inventory_preserved: preserved, publication_control_consistent: publication, outstanding, failures };
   });
 }
 
-async function readRecoveryJournal(filename, sourceSha256) {
+export async function readRecoveryJournal(filename, sourceSha256, { allowCompleted = false } = {}) {
   const stat = await lstat(filename);
   requireThat(stat.isFile() && stat.size > 0 && stat.size <= 768 * 1024 * 1024,
     "Recovery requires a regular, bounded original retirement journal");
   const contents = createHash("sha256");
   const stream = createReadStream(filename);
-  let lastByte, bytes = 0, pendingLine, header, plan, attempt;
+  let lastByte, bytes = 0, pendingLine, header, plan, attempt, completed = false, verifiedCleanup = false;
   const completedDeletes = new Set(), readbacks = new Map();
   const deletions = new Set(), publications = new Set();
   const consume = line => {
@@ -962,8 +965,13 @@ async function readRecoveryJournal(filename, sourceSha256) {
       }
       attempt = null;
     } else if (record.event === "verified_authority") {
+      if (record.before_cleanup === false) verifiedCleanup = true;
       for (const pin of [record.authority.canonical_root, record.authority.latest_global]) readbacks.set(pin.key, pin);
-    } else requireThat(record.event !== "completed", "Retirement journal already records completion; run independent VERIFY");
+    } else if (record.event === "completed") {
+      requireThat(allowCompleted && record.approved_sha256 === sourceSha256,
+        "Retirement journal already records completion; run independent VERIFY");
+      completed = true;
+    }
   };
   stream.on("data", chunk => {
     bytes += chunk.length;
@@ -981,7 +989,7 @@ async function readRecoveryJournal(filename, sourceSha256) {
   requireThat(header && stat.dev === after.dev && stat.ino === after.ino && stat.size === bytes && stat.size === after.size &&
     stat.mtimeMs === after.mtimeMs && stat.ctimeMs === after.ctimeMs, "Recovery journal is incomplete or changed while reading");
   const { lock: _lock, ...operation } = header.original_operation;
-  return { plan, operation, completedDeletes, readbacks, journalSha256: contents.digest("hex") };
+  return { plan, operation, completedDeletes, readbacks, completed, verifiedCleanup, journalSha256: contents.digest("hex") };
 }
 
 async function planRecovery({ origin, recovery, writerSha, writerWorktreeSha256 }) {
@@ -1062,7 +1070,7 @@ async function planRecovery({ origin, recovery, writerSha, writerWorktreeSha256 
   return { report, approvedSha256: digest(report), puts, recoveryControl: authority.control };
 }
 
-async function createJournal(directory, plan, approval, originalOperation) {
+export async function createJournal(directory, plan, approval, originalOperation) {
   const canonical = await realpath(directory);
   const archiveRelative = path.relative(plan.report.archive.root, canonical);
   requireThat(archiveRelative === ".." || archiveRelative.startsWith(`..${path.sep}`) || path.isAbsolute(archiveRelative),

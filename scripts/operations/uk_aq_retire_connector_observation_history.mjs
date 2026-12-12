@@ -84,7 +84,7 @@ export function parseRetirementArgs(argv) {
     }) };
 }
 
-async function safeOutput(output, archiveRoot) {
+export async function safeOutput(output, archiveRoot) {
   let existing = output;
   for (;;) {
     try { await lstat(existing); break; } catch (error) {
@@ -102,7 +102,7 @@ async function safeOutput(output, archiveRoot) {
   return destination;
 }
 
-async function saveJson(directory, name, value) {
+export async function saveJson(directory, name, value) {
   const output = path.join(directory, name);
   const temporary = path.join(directory, `.${name}.${randomUUID()}.pending`);
   const file = await open(temporary, "wx", 0o600);
@@ -116,20 +116,20 @@ async function saveJson(directory, name, value) {
   return output;
 }
 
-async function readPlan(filename) {
+export async function readPlan(filename) {
   const info = await lstat(filename);
   if (!info.isFile() || info.size > 512 * 1024 * 1024) throw new Error("Invalid plan file or plan exceeds byte budget");
   return JSON.parse(await readFile(filename, "utf8"));
 }
 
-function collectDiagnostics() {
+export function collectDiagnostics() {
   return { r2_list_requests: 0, r2_list_pages: 0, r2_get_requests: 0, r2_get_bytes: 0, r2_head_requests: 0,
     r2_put_requests: 0, r2_delete_requests: 0, r2_delete_keys: 0,
     archive_files_hashed: 0, archive_bytes_hashed: 0,
     planning_ms: 0, publication_ms: 0, cleanup_ms: 0, verification_ms: 0, global_lock_ms: 0 };
 }
 
-function createOrigin(r2, tracking, target, lock, diagnostics, mode) {
+export function createOrigin(r2, tracking, target, lock, diagnostics, mode) {
   const get = async key => {
     lock.assertHeld();
     diagnostics.r2_get_requests++;
