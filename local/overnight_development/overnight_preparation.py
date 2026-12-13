@@ -1,9 +1,12 @@
 """Operator-owned configuration and deterministic preparation of exact TEST proposals."""
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -15,9 +18,9 @@ from uuid import uuid4
 from overnight_codex import Codex
 from overnight_isolation import verify_isolation
 from overnight_policy import (
-    LOCAL_PINNED_BASELINE, PolicyError, REVISION, WINDOWS, allows_baseline_advance, canonical, clean, contains_secret, controller_fingerprint,
-    deadline, eligible_local_baselines, file_hash, fingerprint, integer, keys, overnight_auth_home, outside_sync,
-    private_dir, private_file, rate_observation, reasoning_effort, slug, text, usage_available, usage_stop,
+    LOCAL_PINNED_BASELINE, MANAGER_REVIEWED, PolicyError, REVISION, WINDOWS, allows_baseline_advance, canonical, clean, contains_secret, controller_fingerprint,
+    deadline, eligible_local_baselines, file_hash, fingerprint, integer, is_within, keys, overnight_auth_home, outside_sync,
+    private_dir, private_file, rate_observation, reasoning_effort, slug, start_epoch, text, usage_available, usage_stop,
     utc, validate_manifest,
 )
 from overnight_proposals import (
@@ -26,7 +29,7 @@ from overnight_proposals import (
 from overnight_remote import (
     GitTransport, capability_requirements, evidence_authority, require_authority, reviewed_checks, scoped_git_token,
 )
-from overnight_state import lock, unique_fields, write_atomic
+from overnight_state import lock, screen_shared_prose, unique_fields, validate_aggregates, write_atomic
 
 
 def private_path(value):
@@ -46,7 +49,7 @@ def private_parent(path):
         raise PolicyError("Keep operator configuration outside Git working trees")
 
 
-def read_object(path, *, private=True, limit=1_000_000):
+def read_object(path, *, private=True, limit=1_000_000, sha256=None):
     if private:
         path = private_file(private_path(str(path)))
         private_parent(path)
@@ -54,6 +57,8 @@ def read_object(path, *, private=True, limit=1_000_000):
         raw = handle.read(limit + 1)
     if len(raw) > limit:
         raise PolicyError("JSON exceeds its size limit")
+    if sha256 is not None and hashlib.sha256(raw).hexdigest() != sha256:
+        raise PolicyError("Reviewed historical handoff differs from its pinned digest")
 
     def finite(value):
         result = float(value)
@@ -74,13 +79,23 @@ class Operator:
     def __init__(self, path):
         self.path = private_path(str(path))
         data = read_object(self.path)
-        keys(data, ("version", "controller_config", "catalogue", "capability_review"), ("oscar",))
+        keys(data, ("version", "controller_config", "catalogue", "capability_review"), ("oscar", "historical_findings"))
         if type(data["version"]) is not int or data["version"] != 1:
             raise PolicyError("Unsupported operator configuration")
         self.config_path = private_path(data["controller_config"])
         self.catalogue_path = private_path(data["catalogue"])
         self.review_path = private_path(data["capability_review"])
         private_parent(self.review_path)
+        self.history = data.get("historical_findings", {})
+        if not isinstance(self.history, dict) or len(self.history) > 12:
+            raise PolicyError("Use up to 12 private reviewed historical handoffs")
+        for name, entry in self.history.items():
+            slug(name)
+            keys(entry, ("path", "sha256", "repositories"))
+            private_path(entry["path"])
+            if (not isinstance(entry["sha256"], str) or not re.fullmatch("[0-9a-f]{64}", entry["sha256"])
+                    or not names(entry["repositories"], 15, "historical repository")):
+                raise PolicyError("Pin each historical handoff digest and repository scope")
         self.oscar = data.get("oscar")
         if self.oscar is not None:
             keys(self.oscar, ("settings", "enable_proposals"), ("management_minutes", "previous_run", "launchd_label", "ready_port"))
@@ -148,19 +163,72 @@ def names(values, maximum, field):
     return values
 
 
+def reviewed_handoff(entry):
+    body = read_object(entry["path"], limit=12_000, sha256=entry["sha256"])
+    keys(body, ("schema", "environment", "source", "observed_at", "findings", "limitations", "evidence"),
+         ("source_run", "source_task", "source_repo", "experiment", "baseline", "candidate", "outcome", "measurements"))
+    if body["schema"] != "uk-aq-overnight-handoff.v1" or body["environment"] != "TEST":
+        raise PolicyError("Use a reviewed TEST historical handoff")
+    body["observed_at"] = datetime.fromtimestamp(start_epoch(body["observed_at"]), timezone.utc).isoformat()
+    for field in ("source_run", "source_task", "source_repo", "outcome"):
+        if field in body:
+            slug(body[field])
+            if contains_secret(body[field]):
+                raise PolicyError("Historical identifiers must be screened")
+    for field in ("baseline", "candidate"):
+        if field in body and not REVISION.fullmatch(body[field]):
+            raise PolicyError("Historical revisions must be exact Git revisions")
+    if "experiment" in body:
+        integer(body["experiment"], 1, 20, "historical experiment")
+    evidence = body["evidence"]
+    if not isinstance(evidence, dict) or len(evidence) > 12:
+        raise PolicyError("Use bounded historical evidence references")
+    for label, digest in evidence.items():
+        slug(label)
+        if contains_secret(label) or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise PolicyError("Historical evidence references require exact digests")
+    for field, maximum in (("findings", 12), ("limitations", 8)):
+        if not isinstance(body[field], list) or not 1 <= len(body[field]) <= maximum:
+            raise PolicyError("Supply bounded historical observations and limitations")
+    def checked_prose(value, maximum):
+        text(value, "historical handoff prose", maximum)
+        if screen_shared_prose(value) != value:
+            raise PolicyError("Historical handoff contains material excluded by shared findings screening")
+
+    checked_prose(body["source"], 500)
+    for value in body["findings"] + body["limitations"]:
+        checked_prose(value, 800)
+    validate_aggregates(body.get("measurements", []))
+    for measurement in body.get("measurements", []):
+        if measurement["receipt_id"] is not None:
+            raise PolicyError("Historical observations cannot cite current-run receipts")
+        if measurement["limitations"] is not None:
+            checked_prose(measurement["limitations"], 220)
+    return body
+
+
 def compile_request(catalogue, request, ident):
-    keys(request, ("objectives", "deadline", "reserves"), ("instructions", "reasoning_effort", "start_at"))
+    keys(request, ("objectives", "deadline", "reserves"),
+         ("instructions", "reasoning_effort", "start_at", "exhaustion_policy", "follow_up_templates"))
     text(request["deadline"], "London deadline", 40)
     keys(request["reserves"], tuple(WINDOWS))
     selections = request["objectives"]
     if not isinstance(selections, list) or not 1 <= len(selections) <= 100:
         raise PolicyError("Select at least one and at most 100 objectives")
+    follow_up = request.get("follow_up_templates", [])
+    if not isinstance(follow_up, list) or len(follow_up) > 24:
+        raise PolicyError("Select up to 24 reviewed follow-up templates")
     profiles = reviewed_objectives(catalogue)
-    tasks, repos, operations = [], {}, set()
+    tasks, templates, repos, operations = [], [], {}, set()
     common = text(request["instructions"], "run instructions", 2000) if "instructions" in request else None
     overnight = catalogue["defaults"]["mode"] == "overnight"
-    for selection in selections:
-        keys(selection, (), ("template", "free_form", "priority", "instructions", "reasoning_effort"))
+    entries = [(item, False) for item in selections] + [(item, True) for item in follow_up]
+    for selection, is_follow_up in entries:
+        fields = ("priority", "reasoning_effort", "historical_findings")
+        if is_follow_up:
+            keys(selection, ("template",), fields)
+        else:
+            keys(selection, (), (*fields, "template", "free_form", "instructions"))
         if ("template" in selection) == ("free_form" in selection):
             raise PolicyError("Select one reviewed template or describe one free-form objective")
         if "template" in selection:
@@ -196,16 +264,32 @@ def compile_request(catalogue, request, ident):
         specs["git"] = sorted(set(specs["git"]) | set(git))
         if overnight:
             specs["branch"] = "overnight/run-" + ident[:20]
+        task["evidence_operations"] = []
         for operation in names(profile.get("operations", []), 20, "operation"):
             approved = catalogue["operations"].get(operation)
             if not approved or approved["repo"] != repo:
                 raise PolicyError("Select a reviewed operation for this objective's repository")
             operations.add(operation)
-        tasks.append(task)
-    return {"repositories": repos, "tasks": tasks, "operations": sorted(operations),
+            if approved["class"] == "evidence":
+                task["evidence_operations"].append(operation)
+        task["historical_findings"] = names(selection.get("historical_findings", []), 2, "historical findings")
+        (templates if is_follow_up else tasks).append(task)
+    return {"repositories": repos, "tasks": tasks, "templates": templates, "operations": sorted(operations),
             **({"start_at": request["start_at"]} if "start_at" in request else {}),
             "deadline": request["deadline"], "reserves": request["reserves"],
             "reasoning_effort": request.get("reasoning_effort", catalogue["defaults"].get("reasoning_effort", "medium"))}
+
+
+def management_window(operator, manifest, now):
+    if manifest.get("exhaustion_policy") != MANAGER_REVIEWED:
+        return None
+    minutes = operator.oscar.get("management_minutes", 0) if operator.oscar else 0
+    planned = start_epoch(manifest["start_at"]) if "start_at" in manifest else now
+    start = max(now, planned)
+    until = deadline(manifest["deadline"])
+    if not minutes or minutes != manifest["management_minutes"] or until > start + minutes * 60:
+        raise PolicyError("The reviewed Oscar grant must cover the planned development window through the deadline")
+    return start, until
 
 
 @contextmanager
@@ -256,13 +340,13 @@ def record_invocation(root, action, *, failure_code=lambda _: 1):
             log(f"Finished {action} exit={code} elapsed={elapsed}s report={directory / 'report.json'}")
 
 
-def transport(store, config, until, *, check=lambda: None):
+def transport(store, config, until, *, check=lambda: None, cache_event=lambda _: None):
     def tick(**_):
         check()
         if time.time() >= until:
             raise PolicyError("Deadline has already passed")
 
-    return GitTransport(store.root, config, scoped_git_token(config), tick, store=store)
+    return GitTransport(store.root, config, scoped_git_token(config), tick, store=store, cache_event=cache_event)
 
 
 def repository_baseline(git, name, spec, *, allow_advance=False):
@@ -337,7 +421,33 @@ def prepare_run(store, operator, request):
         ident = uuid4().hex
         log["stage"] = "validating_request"
         compiled = compile_request(catalogue, request, ident)
-        manifest = compile_manifest(config, catalogue, compiled, store.root, provisional=needs_git)
+        options = {}
+        if "exhaustion_policy" in request:
+            if request["exhaustion_policy"] != MANAGER_REVIEWED:
+                raise PolicyError("Select manager_reviewed or omit the exhaustion policy")
+            minutes = operator.oscar.get("management_minutes", 0) if operator.oscar else 0
+            if not minutes:
+                raise PolicyError("The reviewed Oscar grant must cover the planned development window through the deadline")
+            options.update(exhaustion_policy=MANAGER_REVIEWED, management_minutes=minutes)
+        historical = {}
+        for task in compiled["tasks"] + compiled["templates"]:
+            for name in task["historical_findings"]:
+                entry = operator.history.get(name)
+                if not entry or task["repo"] not in entry["repositories"]:
+                    raise PolicyError("Select a reviewed historical handoff for this objective's repository")
+                if name not in historical:
+                    path = private_path(entry["path"])
+                    managed = (store.root, Path(config["repositories_root"]), Path(config["codex_home"]),
+                               overnight_auth_home())
+                    if any(is_within(path, directory) for directory in managed):
+                        raise PolicyError("Keep reviewed historical handoffs outside managed state and workspace paths")
+                    historical[name] = {"sha256": entry["sha256"], "repositories": [],
+                                        "findings": reviewed_handoff(entry)}
+                if task["repo"] not in historical[name]["repositories"]:
+                    historical[name]["repositories"].append(task["repo"])
+        manifest = compile_manifest(config, catalogue, compiled, store.root, provisional=needs_git,
+                                    prepared={**options, "historical_findings": historical})
+        management_window(operator, manifest, time.time())
         until = deadline(manifest["deadline"])
         if manifest["usage"]["mode"] != "required" or until > time.time() + 7 * 86400:
             raise PolicyError("Use included allowance monitoring and a deadline within seven days")
@@ -349,13 +459,13 @@ def prepare_run(store, operator, request):
         except FileNotFoundError:
             raise PolicyError("Dedicated overnight sign-in is missing. Run the local login preflight") from None
         verify_isolation(store.root)
-        baselines, observed_main = {}, {}
+        baselines, observed_main, cache_events = {}, {}, []
         allow_advance = eligible_local_baselines(manifest)
         if allow_advance:
             manifest["baseline_policy"] = LOCAL_PINNED_BASELINE
         if needs_git:
             log["stage"] = "synchronising_test_sources"
-            git = transport(store, config, until)
+            git = transport(store, config, until, cache_event=cache_events.append)
             for name, spec in manifest["repos"].items():
                 review = catalogue["repositories"][name].get("review")
                 if not review or not REVISION.fullmatch(review["revision"]):
@@ -391,6 +501,7 @@ def prepare_run(store, operator, request):
                      "start_at": manifest.get("start_at"), "capability_review": state,
                      "controller_sha256": source, "docs_revision": manifest.get("docs_revision"),
                      "baselines": baselines, "observed_main": observed_main}
+        preflight["git_cache"] = cache_events
         proposal = save_proposal(store, config, catalogue, manifest, ident=ident, preflight=preflight)
         log.update(stage="saved", proposal=ident, preflight=preflight)
         return proposal
@@ -455,14 +566,28 @@ def bind_oscar(store, operator, run_id, *, activate=True):
         store.run(previous)
         staged["previous_run"] = previous
     minutes = spec.get("management_minutes", 0)
+    manager_reviewed = run and run["manifest"].get("exhaustion_policy") == MANAGER_REVIEWED
+    if activate and manager_reviewed and minutes != run["manifest"]["management_minutes"]:
+        raise PolicyError("The local management settings differ from the approved proposal")
     if activate and minutes and run and run["deadline"] > time.time():
         # Anchor the grant to the first launch claim so a retry cannot extend it.
         receipt = store.one("SELECT occurred,message FROM events WHERE run=? AND kind='proposal_initial_launch'",
                             run_id)
         launched = receipt["occurred"]
-        until = min(run["deadline"], launched + 60 * minutes, json.loads(receipt["message"])["manage_until"])
+        recorded = json.loads(receipt["message"])
+        if manager_reviewed:
+            start, until = recorded["manage_from"], recorded["manage_until"]
+        else:
+            start = None
+            until = min(run["deadline"], launched + 60 * minutes, recorded["manage_until"])
         if until > time.time():
-            staged["management"] = {"run": run_id, "until_utc": utc(until).replace("+00:00", "Z")}
+            def instant(epoch):
+                return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+
+            staged["management"] = {"run": run_id, "until_utc": instant(until) if start is not None
+                                    else utc(until).replace("+00:00", "Z")}
+            if start is not None:
+                staged["management"]["from_utc"] = instant(start)
     path = private_path(spec["settings"])
     if path.exists() or path.is_symlink():
         private_file(path)
@@ -498,8 +623,9 @@ def bind_oscar(store, operator, run_id, *, activate=True):
     return "staged"
 
 
-def recheck_sources(store, config, manifest, until, *, progress=lambda _: None, check=None):
-    git = transport(store, config, until, **({"check": check} if check is not None else {}))
+def recheck_sources(store, config, manifest, until, *, progress=lambda _: None, check=None,
+                    cache_event=lambda _: None):
+    git = transport(store, config, until, check=check or (lambda: None), cache_event=cache_event)
     allow_advance = allows_baseline_advance(manifest)
     observed = {}
     for name, spec in manifest["repos"].items():
@@ -524,8 +650,9 @@ def approve_proposal(store, ident, digest, evidence):
         if manifest["mode"] == "overnight":
             with record_invocation(store.root, "authorise-proposal") as (log, _, progress):
                 log["proposal"] = ident
+                log["git_cache"] = []
                 log["observed_main"] = recheck_sources(store, config, manifest, deadline(manifest["deadline"]),
-                                                       progress=progress)
+                                                       progress=progress, cache_event=log["git_cache"].append)
                 result = authorise(store, ident, digest, evidence)
                 log.update(result)
                 return result
@@ -538,6 +665,7 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
         until = deadline(manifest["deadline"])
         if until <= time.time():
             raise PolicyError("Deadline has already passed")
+        window = management_window(operator, manifest, time.time())
         if row["run"]:
             run_id = row["run"]
             if store.one("SELECT 1 FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id):
@@ -549,7 +677,9 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
         scheduled = "start_at" in manifest
         with (nullcontext() if scheduled else lock(store.root / "controller.lock")):
             if manifest["mode"] == "overnight":
-                log["observed_main"] = recheck_sources(store, config, manifest, until, progress=progress)
+                log["git_cache"] = []
+                log["observed_main"] = recheck_sources(store, config, manifest, until, progress=progress,
+                                                       cache_event=log["git_cache"].append)
             fields = review_fields(config, row["capabilities"], manifest["controller_sha256"],
                                    needs_git=manifest["mode"] == "overnight")
             review_path = operator.review_path if requires_evidence(manifest) else None
@@ -569,15 +699,17 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
                 store.assert_open(run_id)
                 if scheduled:
                     store.set_scheduled_wait(run_id, "waiting_for_start_time")
-                store.event(run_id, "proposal_initial_launch",
-                            canonical({"proposal": ident, "manage_until": min(until, time.time() + minutes * 60)}))
+                grant = {"manage_from": window[0], "manage_until": window[1]} if window else {
+                    "manage_until": min(until, time.time() + minutes * 60)}
+                store.event(run_id, "proposal_initial_launch", canonical({"proposal": ident, **grant}))
         # The runner acquires controller.lock itself and repeats its normal admission checks.
         try:
             result = spawn(store, run_id, caffeinate=caffeinate)
         except OSError:
             with store.tx():
                 store.update("DELETE FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id)
-                store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=? AND status='scheduled'", run_id)
+                if store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=? AND status='scheduled'", run_id):
+                    store.close_wait(run_id, "scheduled", "launch_failed")
             raise
         store.event(run_id, "proposal_launched", str(result["launcher_pid"]))
         if scheduled:

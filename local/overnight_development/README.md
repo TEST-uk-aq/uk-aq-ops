@@ -96,6 +96,9 @@ and out of logs, Oscar and repository operations.
 
 ## Prepare and launch a reviewed run
 
+For manager-reviewed exhaustion, historical handoff and the 13 December daytime exercise, use the
+[version-specific installation and acceptance procedure](MANAGER_REVIEW.md).
+
 Run the controller directly from a reviewed private installation outside Dropbox and Git. Use a new install directory for this revision, copying the active `overnight*.py` files, `oscar_mcp.py` and `oscar_mcp_output.py` together. Keep the existing private controller state, dedicated repository root and overnight authentication vault. Use the existing scoped TEST Git credential path in the controller configuration.
 
 Create a private operator file from [operator.example.json](operator.example.json). Give it absolute paths to the existing controller configuration and reviewed capability catalogue, plus a path for the operator's capability review. The files should have mode `0600` and their immediate directories should have mode `0700`. Use `codex_account_sha256` in the controller configuration to bind the existing dedicated ChatGPT sign-in. If this is the first use of persistent sign-in, follow [persistent overnight sign-in](#persistent-overnight-sign-in) once. Reuse that account and the current scoped TEST Git credential for subsequent runs.

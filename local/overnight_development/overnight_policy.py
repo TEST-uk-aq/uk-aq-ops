@@ -256,6 +256,11 @@ def deadline(value):
     return matches[0]
 
 
+MANAGER_REVIEWED = "manager_reviewed"
+MANAGER_WAIT_REASON = "useful_authorised_work_exhausted"
+MANAGER_COMPLETED = "Manager confirmed useful authorised work exhausted"
+
+
 SCHEDULE_WAIT_REASONS = (
     "waiting_for_start_time", "waiting_for_controller", "waiting_for_included_allowance", "allowance_unavailable",
 )
@@ -511,7 +516,8 @@ def allows_baseline_advance(manifest):
 def validate_manifest(manifest, config, root, *, provisional=False):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
                     "max_tasks", "repos", "operations", "tasks", "exclusions"),
-         ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256", "start_at", "baseline_policy"))
+         ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256", "start_at", "baseline_policy",
+          "exhaustion_policy", "management_minutes", "historical_findings"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
     if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:
@@ -548,6 +554,12 @@ def validate_manifest(manifest, config, root, *, provisional=False):
             keys(rule, ("reserve", "buffer"))
             if any(type(v) not in {float, int} or not math.isfinite(v) or not 0 <= v <= 100 for v in rule.values()) or sum(rule.values()) > 100:
                 raise PolicyError("Each reserve and buffer must be a percentage and sum to at most 100")
+    if "exhaustion_policy" in manifest:
+        if manifest["exhaustion_policy"] != MANAGER_REVIEWED or usage["mode"] != "required":
+            raise PolicyError("Manager-reviewed exhaustion requires monitored included allowance")
+        integer(manifest.get("management_minutes"), 1, 1440, "Oscar management minutes")
+    elif "management_minutes" in manifest:
+        raise PolicyError("A pinned management duration requires manager-reviewed exhaustion")
     if "start_at" in manifest and usage["mode"] != "required":
         raise PolicyError("Scheduled startup requires monitored included allowance")
     if "codex_account_sha256" in config and usage["mode"] != "required":
@@ -663,6 +675,17 @@ def validate_manifest(manifest, config, root, *, provisional=False):
     templates = manifest.get("templates", [])
     if not isinstance(templates, list) or len(templates) > 100:
         raise PolicyError("Invalid authorised objective templates")
+    history = manifest.get("historical_findings", {})
+    if not isinstance(history, dict) or len(history) > 12:
+        raise PolicyError("Use up to 12 reviewed historical handoffs per proposal")
+    for name, handoff in history.items():
+        slug(name)
+        keys(handoff, ("sha256", "repositories", "findings"))
+        if (not isinstance(handoff["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", handoff["sha256"])
+                or not isinstance(handoff["repositories"], list) or not handoff["repositories"]
+                or any(repo not in repos for repo in handoff["repositories"])
+                or len(canonical(handoff["findings"]).encode()) > 7_000):
+            raise PolicyError("Invalid reviewed historical handoff")
     objectives = manifest["tasks"] + templates
     for task in objectives:
         validate_task(task, manifest)
@@ -673,7 +696,8 @@ def validate_manifest(manifest, config, root, *, provisional=False):
 
 def validate_task(task, manifest, *, submitted=False):
     keys(task, ("id", "repo", "objective", "completion", "priority"),
-         ("template", "baseline", "required_operations", "completion_criteria", "reasoning_effort"))
+         ("template", "baseline", "required_operations", "completion_criteria", "reasoning_effort",
+          "historical_findings", "evidence_operations"))
     if "reasoning_effort" in task:
         reasoning_effort(task["reasoning_effort"])
     slug(task["id"])
@@ -699,6 +723,23 @@ def validate_task(task, manifest, *, submitted=False):
                 or operation["class"] in {"inspect", "rollback", "evidence"}
                 or state == "accepted" and operation["class"] != "validate"):
             raise PolicyError("Task requires a receipt outside its authorised operation scope")
+    for field, maximum in (("historical_findings", 2), ("evidence_operations", 20)):
+        if field not in task:
+            continue
+        values = task[field]
+        if (not isinstance(values, list) or len(values) > maximum
+                or any(not isinstance(name, str) for name in values) or len(set(values)) != len(values)):
+            raise PolicyError(f"Invalid objective {field} selection")
+        for name in values:
+            slug(name)
+            if field == "historical_findings":
+                selected = manifest.get(field, {}).get(name)
+                permitted = selected and task["repo"] in selected["repositories"]
+            else:
+                selected = manifest["operations"].get(name)
+                permitted = selected and selected["repo"] == task["repo"] and selected["class"] == "evidence"
+            if not permitted:
+                raise PolicyError(f"Objective {field} is outside its authorised repository scope")
     if submitted:
         template = next((item for item in manifest["tasks"] + manifest.get("templates", [])
                          if item["id"] == task.get("template")), None)
@@ -706,10 +747,13 @@ def validate_task(task, manifest, *, submitted=False):
                 or task["completion"] != template["completion"] or task.get("baseline") != template.get("baseline")
                 or required != template.get("required_operations", {})
                 or criteria != template.get("completion_criteria", {})
+                or any(task.get(field, template.get(field)) != template.get(field)
+                       for field in ("historical_findings", "evidence_operations"))
                 or task.get("reasoning_effort", template.get("reasoning_effort")) != template.get("reasoning_effort")):
             raise PolicyError("Submission must match an operator-authorised objective template")
-        if "reasoning_effort" in template:
-            task.setdefault("reasoning_effort", template["reasoning_effort"])
+        for field in ("reasoning_effort", "historical_findings", "evidence_operations"):
+            if field in template:
+                task.setdefault(field, template[field])
     return task
 
 

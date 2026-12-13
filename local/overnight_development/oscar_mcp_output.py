@@ -4,7 +4,7 @@ import math
 import re
 import unicodedata
 
-from overnight_policy import CONTROL, SCHEDULE_WAIT_REASONS, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, redact, slug
+from overnight_policy import CONTROL, MANAGER_COMPLETED, MANAGER_WAIT_REASON, SCHEDULE_WAIT_REASONS, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, redact, slug
 
 
 OMITTED = "[omitted by MCP projection]"
@@ -27,6 +27,7 @@ SENSITIVE_EXCERPT = re.compile(
 STOP_REASONS = {
     "Operator or Oscar stop",
     "Useful authorised work exhausted",
+    MANAGER_COMPLETED,
     "Europe/London deadline reached",
     "Codex reported available paid usage credits; included-only operation required",
     "Codex reported that included allowance or spend control was reached",
@@ -162,7 +163,7 @@ def prose(value):
 
 def phase(value):
     value = string(value)
-    if value in SCHEDULE_WAIT_REASONS or value in {"verifying the local execution boundary", "starting isolated Codex stdio",
+    if value in SCHEDULE_WAIT_REASONS or value in {"awaiting manager review", "verifying the local execution boundary", "starting isolated Codex stdio",
                  "checking included allowance", "restarting the Codex app-server after a protocol failure"}:
         return value
     match = re.fullmatch(r"([^ ]+) (workspace and session|experiment \d{1,3} turn \d{1,3}|"
@@ -190,6 +191,34 @@ def usage(value):
                           "five_hour": window, "weekly": window})
 
 
+def management(value):
+    return record(value, {"run": literal(RUN), "policy": literal("autonomous|manager_reviewed"),
+                          "awaiting_manager": boolean, "reason": nullable(literal(MANAGER_WAIT_REASON)),
+                          "wait_id": nullable(integer), "entered_at": nullable(timestamp),
+                          "waiting_seconds": number, "remaining_task_capacity": integer,
+                          "templates": lambda items: rows(items, lambda item: record(
+                              item, {"id": ident, "repo": ident, "objective": prose, "priority": integer}), 12),
+                          "next_page": nullable(integer)}, required=("run", "awaiting_manager", "wait_id"))
+
+
+def steering(value):
+    return record(value, {"receipt": integer, "task": ident, "accepted_at": timestamp,
+                          "delivery": literal("queued|sending|delivered|uncertain|undelivered"),
+                          "delivered_via": nullable(literal("turn_start|turn_steer")),
+                          "delivered_at": nullable(timestamp)},
+                  required=("receipt", "delivery"))
+
+
+def cache_event(value):
+    return record(value, {"repo": ident, "operation": ident, "outcome": ident, "elapsed_ms": integer, "at": timestamp})
+
+
+def cache_summary(value):
+    return record(value, {"totals": lambda items: rows(items, lambda item: record(
+                              item, {"outcome": ident, "count": integer, "elapsed_ms": integer}), 12),
+                          "recent": lambda items: rows(items, cache_event, 12)})
+
+
 STATUS = {
     "id": literal(RUN), "mode": literal(r"local|overnight"), "status": ident, "phase": nullable(phase),
     "deadline": timestamp, "stop_reason": nullable(stop_reason), "start_at": nullable(timestamp),
@@ -197,6 +226,7 @@ STATUS = {
     "invocation_started_at": nullable(timestamp), "invocation_finished_at": nullable(timestamp),
     "invocation_duration_seconds": nullable(number), "invocation_timing": ident,
     "usage_mode": ident, "usage_observed_at": nullable(timestamp), "usage": nullable(usage),
+    "management": management,
 }
 
 
@@ -204,7 +234,9 @@ def objective(value):
     return record(value, {"id": ident, "repo": ident, "priority": integer, "template": nullable(ident),
                           "objective": prose, "completion": prose, "baseline": nullable(prose),
                           "completion_criteria": lambda item: named(item, prose, 12),
-                          "reasoning_effort": nullable(ident)},
+                          "reasoning_effort": nullable(ident),
+                          "historical_findings": lambda items: rows(items, ident, 2),
+                          "evidence_operations": lambda items: rows(items, ident, 20)},
                   required=("id", "repo", "objective", "completion", "priority"))
 
 
@@ -213,6 +245,8 @@ def task(value):
                                               "evidence": prose}, required=("status",))
     return record(value, {"id": ident, "repo": ident, "priority": integer, "status": ident, "turns": integer,
                           "experiment": integer, "note": nullable(prose), "spec": objective,
+                          "historical_findings_supplied": lambda items: rows(items, lambda item: record(
+                              item, {"id": ident, "sha256": literal(rf"{HEX}{{64}}")}), 2),
                           "codex": lambda item: record(item, {"requested_effort": nullable(ident),
                                                               "effective_effort": nullable(ident),
                                                               "effort_source": nullable(ident), "model": nullable(ident)}),
@@ -370,6 +404,12 @@ def proposal(value):
                           "baseline_policy": literal(r"strict|local_only_pinned"),
                           "codex_model": nullable(ident), "reasoning_effort": nullable(ident),
                           "shared_findings": sharing,
+                          "exhaustion_policy": literal("autonomous|manager_reviewed"),
+                          "management_minutes": nullable(integer),
+                          "follow_up_templates": lambda items: rows(items, objective, 12),
+                          "historical_findings": lambda items: named(items, lambda item: record(item, {
+                              "sha256": literal(rf"{HEX}{{64}}"),
+                              "repositories": lambda repos: rows(repos, ident, 15)}), 12),
                           "objectives": lambda items: rows(items, objective, 12),
                           "budgets": lambda item: record(item, {
                               "turns_per_task": integer, "experiments_per_task": integer, "max_tasks": integer}),
@@ -402,15 +442,28 @@ def project(method, value, run, proposal_id=None):
         if method == "report":
             fields = {**fields, **EVIDENCE, "authorised_at": timestamp, "proposal_created_at": nullable(timestamp),
                       "action_delivery": literal(r"direct|structured_only"), "reasoning_effort": nullable(ident),
-                      "codex_turns": codex_turns,
+                      "codex_turns": codex_turns, "git_cache": cache_summary,
+                      "steering": lambda items: rows(items, steering, 12),
+                      "manager_decisions": lambda items: rows(items, lambda item: record(item, {
+                          "action": ident, "by": literal("oscar|operator"), "task": ident, "template": ident,
+                          "wait_id": integer, "at": timestamp}), 12),
+                      "scheduled_wait_seconds": nullable(number), "recorded_development_seconds": nullable(number),
+                      "recorded_task_attempts": integer,
                       "pre_invocation_wait_seconds": nullable(number), "cumulative_active_seconds": nullable(number),
                       "cumulative_timing": ident, "tasks": lambda items: rows(items, task, 12),
                       "experiments": lambda items: rows(items, experiment, 12, latest=True)}
             required += ("tasks", "experiments", "evidence")
         output = record(value, fields, required=required)
-        if output["id"] != run:
+        if output["id"] != run or ("management" in output and output["management"]["run"] != run):
             raise ResponseError()
         return output
+    if method == "management":
+        output = management(value)
+        if output["run"] != run:
+            raise ResponseError()
+        return output
+    if method == "steering":
+        return steering(value)
     if method == "tasks":
         return rows(value, task, 24)
     if method == "experiments":
@@ -429,6 +482,7 @@ def project(method, value, run, proposal_id=None):
                                              "operations": lambda items: rows(items, ident, 20)}, required=("task",))
         return record(value, {"objectives": lambda items: named(items, profile, 12),
                               "next_page": nullable(integer), "reasoning_effort": ident,
+                              "historical_findings": lambda items: named(items, lambda repos: rows(repos, ident, 15), 12),
                               "repositories": lambda items: named(items, lambda repo: record(repo, {
                                   "git": lambda permissions: rows(permissions, ident, 5)}), 15),
                               "operations": lambda items: named(items, lambda op: record(op, {
@@ -443,6 +497,7 @@ def project(method, value, run, proposal_id=None):
             "capability_review": literal("current|operator_review_required|not_applicable"),
             "docs_revision": nullable(revision), "baselines": lambda item: named(item, revision, 15),
             "observed_main": lambda item: named(item, revision, 15),
+            "git_cache": lambda items: rows(items, cache_event, 24),
         }, required=("proposal", "status", "checked_at"))
         if output["proposal"] != proposal_id:
             raise ResponseError()
@@ -454,7 +509,10 @@ def project(method, value, run, proposal_id=None):
         if method in {"propose", "prepare_run"} and output["authorised_run"] is not None:
             raise ResponseError()
         return output
-    expected = "stopped" if method == "stop" else "accepted"
+    if method == "steer":
+        return record(value, {"status": literal("accepted"), "receipt": integer, "delivery": literal("queued")},
+                      required=("status", "receipt", "delivery"))
+    expected = {"stop": "stopped", "complete": "completed"}.get(method, "accepted")
     if obj(value) != {"status": expected}:
         raise ResponseError()
     return {"status": expected}

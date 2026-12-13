@@ -13,7 +13,7 @@ import time
 from uuid import uuid4
 
 from overnight_evidence import KINDS
-from overnight_policy import (CONTROL, REVISION, SCHEDULE_WAIT_REASONS, SHARED_FINDINGS, SLUG, PolicyError,
+from overnight_policy import (CONTROL, MANAGER_COMPLETED, MANAGER_REVIEWED, MANAGER_WAIT_REASON, REVISION, SCHEDULE_WAIT_REASONS, SHARED_FINDINGS, SLUG, PolicyError,
                               bounded_finding, bounded_json, candidate_digest, canonical, clean, contains_secret,
                               deadline, fingerprint,
                               integer, keys, slug, text, utc, validate_task)
@@ -494,9 +494,10 @@ class Store:
         return run
 
     def prepare(self, config, manifest, *, proposal=None):
-        if "start_at" in manifest and (proposal is None or not self.one(
+        if any(key in manifest for key in ("start_at", "exhaustion_policy", "historical_findings")) and (
+                proposal is None or not self.one(
                 "SELECT 1 FROM proposal_preflights WHERE proposal=?", proposal)):
-            raise PolicyError("Use exact proposal authorisation for scheduled initial startup")
+            raise PolicyError("Use exact prepared proposal authorisation for these run settings")
         created = time.time()
         run_id = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(created))}_overnight_{uuid4().hex[:8]}'
         (self.root / run_id).mkdir(mode=0o700)
@@ -798,56 +799,139 @@ class Store:
     def set_scheduled_wait(self, run_id, reason):
         if reason not in SCHEDULE_WAIT_REASONS:
             raise PolicyError("Unknown scheduled waiting reason")
-        self.update("UPDATE runs SET status='scheduled',phase=?,updated=? WHERE id=? "
-                    "AND stop_reason IS NULL AND paused=0 AND invocation IS NULL "
-                    "AND (status!='scheduled' OR phase IS NOT ?)", reason, time.time(), run_id, reason)
+        current = self.one("SELECT status FROM runs WHERE id=?", run_id)
+        if self.update("UPDATE runs SET status='scheduled',phase=?,updated=? WHERE id=? "
+                       "AND stop_reason IS NULL AND paused=0 AND invocation IS NULL "
+                       "AND (status!='scheduled' OR phase IS NOT ?)", reason, time.time(), run_id, reason):
+            # Callers hold the same writer transaction as the transition.
+            self.event(run_id, "scheduled_wait_started" if current["status"] != "scheduled"
+                       else "scheduled_wait_reason", reason)
+
+    def close_wait(self, run_id, status, reason):
+        if status in {"scheduled", "awaiting_manager"}:
+            kind = "scheduled" if status == "scheduled" else "manager"
+            self.event(run_id, f"{kind}_wait_ended", reason)
+
+    def latch_locked(self, run_id, run, reason):
+        if self.update("UPDATE runs SET stop_reason=?, phase=NULL,status='stopped',updated=? "
+                       "WHERE id=? AND stop_reason IS NULL", clean(reason, 500), time.time(), run_id):
+            self.close_wait(run_id, run["status"], reason)
+            self.event(run_id, "stop", reason)
 
     def latch(self, run_id, reason):
         with self.tx():
-            if self.update("UPDATE runs SET stop_reason=COALESCE(stop_reason,?),"
-                           "phase=CASE WHEN status='scheduled' THEN NULL ELSE phase END,status='stopped',updated=? "
-                           "WHERE id=? AND stop_reason IS NULL", clean(reason, 500), time.time(), run_id):
-                self.event(run_id, "stop", reason)
+            self.latch_locked(run_id, self.one("SELECT status FROM runs WHERE id=?", run_id), reason)
+
+    def has_pending_work(self, run_id):
+        return self.one("SELECT 1 FROM tasks WHERE run=? AND (active_turn IS NOT NULL OR "
+                        "status IN ('queued','paused','interrupted','running'))", run_id) is not None
 
     def exhaust_if_empty(self, run_id):
-        # Oscar can submit until the same writer transaction closes the queue.
+        # Submissions, completion and the stop latch share this writer transaction.
         with self.tx():
-            if self.one("SELECT 1 FROM tasks WHERE run=? AND status IN ('queued','paused','interrupted','running')",
-                        run_id):
-                return False
-            run = self.one("SELECT paused,stop_reason,deadline FROM runs WHERE id=?", run_id)
+            run = self.run(run_id)
             if run["paused"] or run["stop_reason"] or time.time() >= run["deadline"]:
-                return False
-            reason = "Useful authorised work exhausted"
-            self.update("UPDATE runs SET stop_reason=?,status='stopped',updated=? WHERE id=?",
-                        reason, time.time(), run_id)
-            self.event(run_id, "stop", reason)
-            return True
+                return None
+            if self.has_pending_work(run_id):
+                return None
+            if run["manifest"].get("exhaustion_policy") != MANAGER_REVIEWED:
+                self.latch_locked(run_id, run, "Useful authorised work exhausted")
+                return "stopped"
+            if run["status"] != "awaiting_manager":
+                self.update("UPDATE runs SET status='awaiting_manager',phase=NULL,updated=? WHERE id=?", time.time(), run_id)
+                self.event(run_id, "manager_wait_started", MANAGER_WAIT_REASON)
+            return "awaiting_manager"
 
-    def control(self, run_id, command, data):
-        scope = self.run(run_id)
-        if command == "stop":
-            self.latch(run_id, "Operator or Oscar stop")
-            return {"status": "stopped"}
+    def steering_receipts(self, run_id, receipt=None):
+        suffix, args = ("AND c.id=?", (receipt,)) if receipt is not None else ("", ())
+        rows = self.rows("SELECT c.id AS receipt,c.task,c.created,c.state,c.note,t.status AS task_status,r.stop_reason "
+                         "FROM controls c JOIN tasks t ON t.run=c.run AND t.id=c.task JOIN runs r ON r.id=c.run "
+                         f"WHERE c.run=? AND c.kind='steer' {suffix} ORDER BY c.id DESC LIMIT 20", run_id, *args)
+        result = []
+        for row in rows:
+            state = row["state"]
+            if state == "queued" and (row["stop_reason"] or
+                    row["task_status"] not in {"queued", "running", "paused", "interrupted"}):
+                state = "undelivered"
+            delivery = json.loads(row["note"]) if state == "delivered" and row["note"] else {}
+            result.append({"receipt": row["receipt"], "task": row["task"], "accepted_at": utc(row["created"]),
+                           "delivery": state, "delivered_via": delivery.get("via"),
+                           "delivered_at": delivery.get("at")})
+        if receipt is not None:
+            if not result:
+                raise PolicyError("Unknown steering receipt for this run")
+            return result[0]
+        return result
+
+    def steering_outcome(self, receipt, state, via=None):
+        note = canonical({"via": via, "at": utc()}) if via else None
+        self.update("UPDATE controls SET state=?,note=? WHERE id=? AND state='sending'", state, note, receipt)
+
+    def control(self, run_id, command, data, *, source="operator", grant=None, active_from=None):
         with self.tx():
-            run = self.one("SELECT stop_reason,deadline FROM runs WHERE id=?", run_id)
-            if run["stop_reason"] or time.time() >= run["deadline"]:
+            run = self.run(run_id)
+            now = time.time()
+            if source == "oscar":
+                if grant is not None and run["manifest"].get("exhaustion_policy") == MANAGER_REVIEWED:
+                    approved = self.one("SELECT message FROM events WHERE run=? AND kind='proposal_initial_launch'",
+                                        run_id)
+                    if approved:
+                        window = json.loads(approved["message"])
+                        active_from = max(active_from or 0, window["manage_from"])
+                        grant = min(grant, window["manage_until"])
+                    else:
+                        grant = None
+                if grant is None or now >= grant or (active_from is not None and now < active_from):
+                    raise PolicyError("Oscar management grant is unavailable or expired")
+            if command == "stop":
+                self.latch_locked(run_id, run, "Operator or Oscar stop")
+                if not run["stop_reason"]:
+                    self.event(run_id, "management_decision", canonical({"action": "stop", "by": source}))
+                return {"status": "stopped"}
+            if run["stop_reason"] or now >= run["deadline"]:
                 raise PolicyError("Run is permanently stopped or past deadline")
+            if command == "complete":
+                wait_id = integer(data["wait_id"], 1, 2**53 - 1, "manager wait ID")
+                wait = self.one("SELECT id FROM events WHERE run=? AND kind='manager_wait_started' ORDER BY id DESC LIMIT 1",
+                                run_id)
+                if (run["status"] != "awaiting_manager" or not wait or wait_id != wait["id"] or
+                        self.has_pending_work(run_id) or self.one(
+                            "SELECT 1 FROM operations WHERE run=? AND status='pending' UNION ALL "
+                            "SELECT 1 FROM git_journal WHERE run=? AND state='pending' LIMIT 1", run_id, run_id)):
+                    raise PolicyError("Completion requires the current manager wait and an empty work queue")
+                self.latch_locked(run_id, run, MANAGER_COMPLETED)
+                self.event(run_id, "management_decision",
+                           canonical({"action": "complete", "by": source, "wait_id": wait_id}))
+                return {"status": "completed"}
             if command == "pause":
-                self.update("UPDATE runs SET paused=1,phase=CASE WHEN status='scheduled' THEN NULL ELSE phase END,"
-                            "status='paused' WHERE id=?", run_id)
+                self.close_wait(run_id, run["status"], "pause")
+                self.update("UPDATE runs SET paused=1,phase=CASE WHEN status IN ('awaiting_manager','scheduled') "
+                            "THEN NULL ELSE phase END,status='paused' WHERE id=?", run_id)
                 self.event(run_id, "pause", "Operator or Oscar requested pause")
-            elif command == "resume":
+                self.event(run_id, "management_decision", canonical({"action": "pause", "by": source}))
+            elif command == "resume" and source == "operator":
                 self.update("UPDATE runs SET paused=0,status='ready' WHERE id=? AND paused=1", run_id)
                 self.event(run_id, "resume", "Operator requested resume")
             elif command == "submit":
-                task = validate_task(data, scope["manifest"], submitted=True)
-                if self.one("SELECT count(*) AS total FROM tasks WHERE run=?", run_id)["total"] >= scope["manifest"]["max_tasks"]:
+                manifest = run["manifest"]
+                if set(data) == {"id", "template", "priority"}:
+                    template = next((task for task in manifest.get("templates", []) + manifest["tasks"]
+                                     if task["id"] == data["template"]), None)
+                    if template is None:
+                        raise PolicyError("Submission must match an operator-authorised objective template")
+                    data = {**template, **data}
+                task = validate_task(data, manifest, submitted=True)
+                if self.one("SELECT count(*) AS total FROM tasks WHERE run=?", run_id)["total"] >= manifest["max_tasks"]:
                     raise PolicyError("Run task budget is exhausted")
                 if self.one("SELECT 1 FROM tasks WHERE run=? AND lower(id)=lower(?)", run_id, task["id"]):
                     raise PolicyError("Task id already exists")
                 self.insert_task(run_id, task)
+                if run["status"] == "awaiting_manager":
+                    self.close_wait(run_id, run["status"], "submit")
+                    self.update("UPDATE runs SET status='ready',phase=NULL,updated=? WHERE id=?", now, run_id)
                 self.event(run_id, "submit", f'Queued authorised objective as {task["id"]}')
+                self.event(run_id, "management_decision", canonical(
+                    {"action": "submit", "by": source, "task": task["id"], "template": task["template"]}))
             elif command in {"reprioritise", "steer"}:
                 task_id = slug(data["task"])
                 task = self.one("SELECT status FROM tasks WHERE run=? AND id=?", run_id, task_id)
@@ -863,11 +947,68 @@ class Store:
                                        run_id, task_id)["total"]
                     if pending >= 10:
                         raise PolicyError("Too many pending steering messages for this task")
-                    self.update("INSERT INTO controls (run,task,kind,message,created) VALUES (?,?,?,?,?)",
-                                run_id, task_id, "steer", message, time.time())
+                    cursor = self.db.execute("INSERT INTO controls (run,task,kind,message,created) VALUES (?,?,?,?,?)",
+                                             (run_id, task_id, "steer", message, time.time()))
+                    return {"status": "accepted", "receipt": cursor.lastrowid, "delivery": "queued"}
             else:
                 raise PolicyError("Unsupported control")
         return {"status": "accepted"}
+
+    def wait_timing(self, run, kind):
+        start = None
+        total = 0.0
+        rows = self.rows("SELECT id,kind,occurred FROM events WHERE run=? AND kind IN (?,?) ORDER BY id",
+                             run["id"], f"{kind}_wait_started", f"{kind}_wait_ended")
+        for row in rows:
+            if row["kind"].endswith("_started"):
+                start = row
+            elif start:
+                total += max(0, min(row["occurred"], run["deadline"]) - start["occurred"])
+                start = None
+        if start:
+            total += max(0, min(time.time(), run["deadline"]) - start["occurred"])
+        if not rows and kind == "scheduled" and run["manifest"].get("start_at"):
+            return None, None
+        return start, round(total, 3)
+
+    def management(self, run, page=1):
+        manifest = run["manifest"]
+        count = self.one("SELECT count(*) AS total FROM tasks WHERE run=?", run["id"])["total"]
+        capacity = max(0, manifest["max_tasks"] - count)
+        templates = manifest.get("templates", []) + manifest["tasks"]
+        if run["stop_reason"] or time.time() >= run["deadline"] or not capacity:
+            templates = []
+        offset = (page - 1) * 12
+        start, elapsed = self.wait_timing(run, "manager")
+        current = run["status"] == "awaiting_manager" and start
+        return {"run": run["id"], "policy": manifest.get("exhaustion_policy", "autonomous"),
+                "awaiting_manager": bool(current), "reason": MANAGER_WAIT_REASON if current else None,
+                "wait_id": current["id"] if current else None,
+                "entered_at": utc(current["occurred"]) if current else None,
+                "waiting_seconds": elapsed, "remaining_task_capacity": capacity,
+                "templates": [{key: task[key] for key in ("id", "repo", "objective", "priority")}
+                              for task in templates[offset:offset + 12]],
+                "next_page": page + 1 if offset + 12 < len(templates) else None}
+
+    def recorded_events(self, run_id, kind, limit=20):
+        return [{**json.loads(row["message"]), "at": utc(row["occurred"])}
+                for row in self.rows("SELECT occurred,message FROM events WHERE run=? AND kind=? AND json_valid(message) "
+                                     "ORDER BY id DESC LIMIT ?", run_id, kind, limit)]
+
+    def diagnostics_summary(self, run):
+        run_id = run["id"]
+        development = self.one("SELECT sum(json_extract(message,'$.elapsed_ms')) AS ms,count(*) AS attempts FROM events "
+                               "WHERE run=? AND kind='task_attempt_timing' AND json_valid(message)", run_id)
+        git_cache = self.rows("SELECT json_extract(message,'$.outcome') AS outcome,count(*) AS count,"
+                              "sum(json_extract(message,'$.elapsed_ms')) AS elapsed_ms FROM events "
+                              "WHERE run=? AND kind='git_cache_timing' AND json_valid(message) GROUP BY 1", run_id)
+        return {"management": self.management(run),
+                "scheduled_wait_seconds": self.wait_timing(run, "scheduled")[1],
+                "recorded_development_seconds": round(development["ms"] / 1000, 3) if development["attempts"] else None,
+                "recorded_task_attempts": development["attempts"],
+                "manager_decisions": self.recorded_events(run_id, "management_decision"),
+                "steering": self.steering_receipts(run_id),
+                "git_cache": {"totals": git_cache, "recent": self.recorded_events(run_id, "git_cache_timing")}}
 
     def report(self, run_id):
         run = self.run(run_id)
@@ -882,6 +1023,10 @@ class Store:
                           "FROM tasks WHERE run=? ORDER BY priority DESC,created", run_id)
         for task in tasks:
             task["spec"] = json.loads(task["spec"])
+            task["historical_findings_supplied"] = self.rows(
+                "SELECT DISTINCT json_extract(message,'$.handoff') AS id,json_extract(message,'$.sha256') AS sha256 "
+                "FROM events WHERE run=? AND kind='historical_finding_supplied' AND json_valid(message) "
+                "AND json_extract(message,'$.task')=? ORDER BY 1", run_id, task["id"])
             task["codex"] = {"requested_effort": task["spec"].get("reasoning_effort", run["manifest"].get("reasoning_effort")),
                              **settings.get(task["id"], {})}
             recorded = json.loads(task.pop("dispositions") or "{}")
@@ -987,7 +1132,7 @@ class Store:
                 "start_at": run["manifest"].get("start_at"),
                 "waiting_reason": run["phase"] if run["status"] == "scheduled" else None,
                 "authorised_at": utc(run["created"]), "proposal_created_at": utc(proposal["created"]) if proposal else None,
-                "proposal": proposal["id"] if proposal else None, **self.invocation_timing(run),
+                "proposal": proposal["id"] if proposal else None, **self.invocation_timing(run), **self.diagnostics_summary(run),
                 "stop_reason": run["stop_reason"], "invocation": run["invocation"],
                 "tasks": tasks, "experiments": experiments, "operations": ops,
                 "git": self.rows("SELECT repo,branch,baseline,head,pushed,pr,pr_url FROM git_state WHERE run=?", run_id),
@@ -1050,6 +1195,8 @@ class Invocation:
             with self.store.tx():
                 if scheduled:
                     self.store.assert_open(run)
+                    current = self.store.one("SELECT status FROM runs WHERE id=?", run)
+                    self.store.close_wait(run, current["status"], "admitted")
                     self.store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=?", run)
                 self.store.update("INSERT INTO invocations (directory,run,started) VALUES (?,?,?)",
                                   str(self.directory), run, started)
@@ -1100,7 +1247,7 @@ class Invocation:
             report["exit_code"] = code
             write_atomic(self.directory / "report.json", (json.dumps(report, indent=2) + "\n").encode())
             write_atomic(self.directory / "morning.md", render_report(report).encode())
-            self.log(f'Run status={report["status"]} exit={code} active_seconds={report["invocation_duration_seconds"]} '
+            self.log(f'Run status={report["status"]} exit={code} invocation_seconds={report["invocation_duration_seconds"]} '
                      f'report={self.directory / "report.json"}')
         except (OSError, sqlite3.Error) as exc:
             self.log(f"Unable to write final diagnostic report ({type(exc).__name__}), exit={code}")
@@ -1131,9 +1278,33 @@ def render_report(report):
         lines.append("- No invocation timing recorded.")
     cumulative = report["cumulative_active_seconds"]
     if cumulative is None:
-        lines.append(f'- Cumulative active time unknown · {report["recorded_active_seconds"]:g} seconds recorded')
+        lines.append(f'- Cumulative invocation time unknown · {report["recorded_active_seconds"]:g} seconds recorded')
     else:
-        lines.append(f'- Cumulative active time — {cumulative:g} seconds ({report["cumulative_timing"]})')
+        lines.append(f'- Cumulative invocation time — {cumulative:g} seconds ({report["cumulative_timing"]})')
+    if timing := report.get("management"):
+        lines.append(f'- Manager waiting — {timing["waiting_seconds"]:g} seconds')
+        if timing["awaiting_manager"]:
+            lines.append(f'- Awaiting manager review since {timing["entered_at"]} · wait {timing["wait_id"]} '
+                         f'· {timing["remaining_task_capacity"]} remaining task slots')
+    if (scheduled := report.get("scheduled_wait_seconds")) is not None and report.get("start_at"):
+        lines.append(f'- Scheduled waiting — {scheduled:g} seconds')
+    if (development := report.get("recorded_development_seconds")) is not None:
+        lines.append(f'- Recorded development — {development:g} seconds across '
+                     f'{report["recorded_task_attempts"]} task attempts')
+    if decisions := report.get("manager_decisions"):
+        lines.extend(["", "## Recent management decisions", ""])
+        for item in decisions:
+            task = f' · {item["task"]} from {item["template"]}' if item["action"] == "submit" else ""
+            lines.append(f'- {item["at"]} · {item["by"]} · {item["action"]}{task}')
+    if replies := report.get("steering"):
+        lines.extend(["", "## Recent steering receipts", ""])
+        for reply in replies:
+            via = f' via {reply["delivered_via"]}' if reply["delivered_via"] else ""
+            lines.append(f'- {reply["receipt"]} · {reply["task"]} · {reply["delivery"]}{via}')
+    if cache := report.get("git_cache", {}).get("totals"):
+        lines.extend(["", "## Measured Git cache operations", ""])
+        for item in cache:
+            lines.append(f'- {item["outcome"]} · {item["count"]} operations · {item["elapsed_ms"]} ms')
     lines.extend(["", "## Objectives and tasks", ""])
     if "action_delivery" in report:
         lines.extend([f'- Action delivery — {report["action_delivery"]}',
@@ -1143,6 +1314,8 @@ def render_report(report):
         spec = task["spec"]
         lines += [f'- **{task["id"]}** · {task["status"]} · {task["repo"]} · {task["turns"]} turns',
                   f'  - Objective — {clean(spec["objective"])}', f'  - Completion — {clean(spec["completion"])}']
+        for handoff in task.get("historical_findings_supplied", []):
+            lines.append(f'  - Historical handoff supplied — {handoff["id"]} · SHA-256 {handoff["sha256"]}')
         if codex := task.get("codex"):
             effective = codex.get("effective_effort")
             source = f' ({codex["effort_source"].replace("_", " ")})' if effective and codex.get("effort_source") else ""

@@ -1,6 +1,7 @@
 """Focused adapter boundary checks using private scratch state. No Codex turns."""
 import asyncio
-from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -8,12 +9,18 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier, Event
+import time
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import oscar_mcp as mcp
 from oscar_mcp_output import project
+from overnight_policy import PolicyError
+from overnight_preparation import management_window
+from overnight_proposals import save_proposal
+from overnight_state import Store
 
 
 def write_json(path, value):
@@ -112,7 +119,7 @@ class OscarBoundaryTest(unittest.IsolatedAsyncioTestCase):
         async with self.session() as invoke:
             tools = (await invoke("tools/list"))["result"]["tools"]
             self.assertEqual({item["name"] for item in tools},
-                             {"status", "tasks", "experiments", "evidence", "report", "proposal"})
+                             {"status", "management", "steering", "tasks", "experiments", "evidence", "report", "proposal"})
             self.assertTrue(all(item["inputSchema"]["additionalProperties"] is False for item in tools))
             self.assertEqual((await self.call(invoke, "status"))["id"], self.run)
             modern = await invoke("tools/call", {"name": "status", "arguments": {}, "_meta": {
@@ -136,7 +143,17 @@ class OscarBoundaryTest(unittest.IsolatedAsyncioTestCase):
             await self.call(invoke, "reprioritise", {"task": "first", "priority": 101}, rejected=True)
             await self.call(invoke, "steer", {"task": "first", "message": "m" * 2001}, rejected=True)
             await self.call(invoke, "reprioritise", {"task": "first", "priority": 17})
-            await self.call(invoke, "steer", {"task": "first", "message": "Review recorded timings."})
+            steering = await self.call(invoke, "steer", {"task": "first", "message": "Review recorded timings."})
+            receipt = await self.call(invoke, "steering", {"receipt": steering["receipt"]})
+            self.assertEqual(receipt["delivery"], "queued")
+            self.assertNotIn("message", receipt)
+            store = Store(self.state)
+            with closing(store.db):
+                store.update("UPDATE controls SET state='sending' WHERE id=?", steering["receipt"])
+                store.steering_outcome(steering["receipt"], "delivered", "turn_start")
+            receipt = await self.call(invoke, "steering", {"receipt": steering["receipt"]})
+            self.assertEqual((receipt["delivery"], receipt["delivered_via"]), ("delivered", "turn_start"))
+            self.assertTrue(receipt["delivered_at"])
             submitted = {**self.template, "id": "queued", "template": self.template["id"]}
             await self.call(invoke, "submit", {"task": {**submitted, "objective": "Expand the scope."}}, rejected=True)
             await self.call(invoke, "submit", {"task": submitted})
@@ -154,6 +171,113 @@ class OscarBoundaryTest(unittest.IsolatedAsyncioTestCase):
         write_json(self.settings, {**self.binding, "management": {"run": self.other, "until_utc": expires}})
         with self.assertRaises(ValueError):
             mcp.Binding.load(str(self.settings))
+
+    def manager_scratch(self, store):
+        config = json.loads(self.config.read_text())
+        manifest = json.loads(self.manifest.read_text())
+        manifest.update(exhaustion_policy="manager_reviewed", management_minutes=180)
+        proposal = save_proposal(store, config, {}, manifest, preflight={"status": "prepared"})
+        run = store.prepare(config, manifest, proposal=proposal["proposal"])
+        store.event(run, "proposal_initial_launch", json.dumps({
+            "manage_from": time.time() - 1, "manage_until": store.run(run)["deadline"]}))
+        store.update("UPDATE tasks SET status='completed' WHERE run=?", run)
+        self.assertEqual(store.exhaust_if_empty(run), "awaiting_manager")
+        return run, store.management(store.run(run))["wait_id"]
+
+    def test_manager_terminal_serialization_and_expiry(self):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            # Controllers and bridges open separate SQLite connections.
+            store = Store(self.state)
+            self.addCleanup(store.db.close)
+            run, wait = self.manager_scratch(store)
+            gate = Barrier(3)
+            grant = time.time() + 3600
+
+            def compete(command, data):
+                bridge = Store(self.state)
+                with closing(bridge.db):
+                    gate.wait(timeout=5)
+                    try:
+                        return bridge.control(run, command, data, source="oscar", grant=grant)["status"]
+                    except PolicyError:
+                        return "rejected"
+
+            submit = pool.submit(compete, "submit", {"id": "follow-up", "template": "template", "priority": 0})
+            complete = pool.submit(compete, "complete", {"wait_id": wait})
+            stop = pool.submit(compete, "stop", {})
+            self.assertEqual(stop.result(timeout=8), "stopped")
+            submitted, completed = submit.result(timeout=8), complete.result(timeout=8)
+            self.assertFalse(submitted == "accepted" and completed == "completed")
+            stopped = store.run(run)["stop_reason"]
+            self.assertTrue(stopped)
+            self.assertIsNone(store.exhaust_if_empty(run))
+            for command, args in (("resume", {}), ("complete", {"wait_id": wait}),
+                                  ("submit", {"id": "late", "template": "template", "priority": 0})):
+                with self.assertRaises(PolicyError):
+                    store.control(run, command, args)
+            store.control(run, "stop", {})
+            self.assertEqual(store.run(run)["stop_reason"], stopped)
+
+            run, wait = self.manager_scratch(store)
+            ready, attempt, entering = Event(), Event(), Event()
+
+            def expiring_manager():
+                bridge = Store(self.state)
+                with closing(bridge.db):
+                    ready.set()
+                    if not attempt.wait(5):
+                        raise TimeoutError()
+                    entering.set()
+                    return bridge.control(run, "complete", {"wait_id": wait}, source="oscar", grant=grant)
+
+            pending = pool.submit(expiring_manager)
+            self.assertTrue(ready.wait(5))
+            with patch("overnight_state.time.time", return_value=grant + 1) as clock:
+                with store.tx():
+                    clock.return_value = grant - 1
+                    attempt.set()
+                    self.assertTrue(entering.wait(5))
+                    clock.return_value = grant + 1
+                with self.assertRaisesRegex(PolicyError, "expired"):
+                    pending.result(timeout=8)
+            self.assertEqual(store.run(run)["status"], "awaiting_manager")
+            self.assertEqual(store.management(store.run(run))["wait_id"], wait)
+            self.assertEqual(store.control(run, "complete", {"wait_id": wait}), {"status": "completed"})
+
+    def test_scheduled_management_covers_development_window(self):
+        start = datetime.now(timezone.utc) + timedelta(days=2)
+        until = start + timedelta(hours=3)
+        policy = {"exhaustion_policy": "manager_reviewed", "management_minutes": 180,
+                  "start_at": start.isoformat(), "deadline": until.astimezone(ZoneInfo("Europe/London")).isoformat()}
+        operator = type("OperatorSettings", (), {"oscar": {"management_minutes": 180}})()
+        self.assertEqual(management_window(operator, policy, time.time()), (start.timestamp(), until.timestamp()))
+        operator.oscar["management_minutes"] = policy["management_minutes"] = 179
+        with self.assertRaisesRegex(PolicyError, "cover"):
+            management_window(operator, policy, time.time())
+
+    async def test_manager_wait_binding_and_stale_completion(self):
+        store = Store(self.state)
+        self.addCleanup(store.db.close)
+        run, wait = self.manager_scratch(store)
+        async with self.session(run=run) as invoke:
+            self.assertEqual((await self.call(invoke, "management"))["wait_id"], wait)
+            await self.call(invoke, "complete", {"wait_id": wait}, rejected=True)
+
+        expires = (datetime.now(timezone.utc) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with self.session(run=run, management={"run": run, "until_utc": expires}) as invoke:
+            await self.call(invoke, "submit", {"task": {"id": "follow-up", "template": "template", "priority": 1}})
+            self.assertEqual(store.run(run)["status"], "ready")
+            await self.call(invoke, "complete", {"wait_id": wait}, rejected=True)
+            store.update("UPDATE tasks SET status='completed' WHERE run=?", run)
+            self.assertEqual(store.exhaust_if_empty(run), "awaiting_manager")
+            fresh = (await self.call(invoke, "status"))["management"]["wait_id"]
+            self.assertNotEqual(fresh, wait)
+            await self.call(invoke, "complete", {"wait_id": wait}, rejected=True)
+            await self.call(invoke, "complete", {"wait_id": fresh})
+            self.assertEqual((await self.call(invoke, "status"))["status"], "stopped")
+            await self.call(invoke, "resume", rejected=True)
+            await self.call(invoke, "submit", {"task": {"id": "another", "template": "template", "priority": 1}},
+                            rejected=True)
 
     async def test_proposal_scope_and_restart(self):
         request = {"repositories": {"scratch": {}}, "tasks": [self.task]}

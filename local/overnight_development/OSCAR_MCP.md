@@ -11,6 +11,8 @@ The settings file requires `state` (an existing controller state directory), `ru
 | Tool | Arguments | Result or effect |
 | --- | --- | --- |
 | `status` | None | Run ID, status, phase, deadline, invocation timing and safe allowance readings |
+| `management` | Optional `page` | Wait ID, reason, entry time, accumulated wait and authorised submission capacity |
+| `steering` | Integer `receipt` | Queue and delivery status in the bound run |
 | `tasks` | None | Task identities, priorities, progress, authorised objectives and completion dispositions |
 | `experiments` | None | Recent experiments, timestamps, revisions, checks, screened findings and recorded acceptance |
 | `evidence` | None | Event kinds, broker diagnostic metadata, operation outcomes and Git identities |
@@ -18,14 +20,15 @@ The settings file requires `state` (an existing controller state directory), `ru
 | `proposal` | `id`, a 32-character lowercase hex ID returned by this binding | Bounded draft summary and authorisation status |
 | `propose` | `request` containing named `repositories` and `tasks`, with optional named `operations`, London `deadline` and `reserves` | Saves a draft for separate operator review and authorisation |
 | `reprioritise` | `task` ID and integer `priority` from −100 to 100 | Sets an existing task's priority |
-| `steer` | `task` ID and `message` up to 2,000 characters | Queues scope-bounded steering on an existing task |
-| `submit` | `task` with fresh `id`, `template` ID, `priority`, and the template's exact `repo`, `objective`, `completion` and any `baseline`, `completion_criteria` and `required_operations` | Queues an existing authorised template within the task budget |
+| `steer` | `task` ID and `message` up to 2,000 characters | Queues scope-bounded steering and returns a delivery receipt |
+| `submit` | `task` with fresh `id`, authorised `template` ID and `priority` | Queues the template and wakes a manager wait. The existing full exact-template form is also accepted |
+| `complete` | Current `wait_id` | Confirms exhaustion for the current manager wait when no work is pending |
 | `pause` | None | Requests a pause of the bound run |
 | `stop` | None | Permanently stops the bound run under controller stop rules |
 
 Identifiers are controller slugs of up to 80 characters. Proposal tasks have the same shape as submission tasks without `template`. A repository selection is an object with optional `branch`, `git` and `checks`. The catalogue and controller decide which selections are valid. `reserves` accepts optional `five_hour` and `weekly` percentage floors subject to existing catalogue minima and allowance policy. Turn, experiment and total task ceilings come from the catalogue. Use the operator CLI to review the complete draft and its fingerprint before considering any new run. The draft carries no execution grant.
 
-Read-only is the default. `enable_proposals: true` independently enables draft creation. A local `management` object with the same `run` and an `until_utc` ending in `Z` enables the five run controls, for up to 24 hours from adapter startup. Calls are gated again at invocation so an out-of-date ChatGPT catalogue cannot bypass expiry. Restart the tunnel after editing settings, and refresh the plugin catalogue when tool availability changes. Expired management automatically fails closed.
+Read-only is the default. `enable_proposals: true` independently enables draft creation. A local `management` object with the same `run` and an `until_utc` ending in `Z` enables run controls, for up to 24 hours from adapter startup. Calls are gated again at invocation so an out-of-date ChatGPT catalogue cannot bypass expiry. Restart the tunnel after editing settings, and refresh the plugin catalogue when tool availability changes. Expired management automatically fails closed.
 
 Draft lookups use a private local ledger next to the adapter settings. Each ledger binds at most 64 issued IDs to the state path and the exact controller configuration and catalogue paths and contents. A local operator can move a full ledger to a private archive after reviewing the drafts and stopping the adapter. Its old IDs then remain available through the operator CLI. A draft could be recorded by the controller just before a crash or a failed receipt write. Check the local outcome before repeating an uncertain write.
 
@@ -49,7 +52,7 @@ An optional `oscar` object in the operator file can look like this.
 }
 ```
 
-Set `management_minutes` above zero only after approving the existing five management controls for future launches. The grant applies to the exact launched run and expires at the earlier of the run deadline and the configured duration, up to 24 hours. A local retry retains that cap. Optionally add `previous_run` with an exact local run ID whose screened experiment findings you approve for sharing through this tunnel. Choose it explicitly after reviewing sensitivity. The adapter gets no history selector.
+Set `management_minutes` above zero only after approving the management controls for future launches. The grant applies to the exact launched run and expires at the earlier of the run deadline and the configured duration, up to 24 hours. A local retry retains that cap. For a manager-reviewed scheduled run, the approved grant spans its planned development window. See the [manager-reviewed setup](MANAGER_REVIEW.md#prepare-without-codex-and-enable-management). Optionally add `previous_run` with an exact local run ID whose screened experiment findings you approve for sharing through this tunnel. Choose it explicitly after reviewing sensitivity. The adapter gets no history selector.
 
 Run `odctl stage-oscar` for a proposals-only initial binding, or `odctl stage-oscar "$run"` to bind an exact existing run read-only while testing the setup. Point the existing reviewed tunnel command at this revision's private `oscar_mcp.py` and the new fixed settings path. Keep the previous tunnel profile and runtime for rollback. Use `--check-config`, then restart the separately approved existing tunnel and refresh the plugin's tool catalogue. The launcher reloads that same LaunchAgent after later binds when `launchd_label` is set. Set `ready_port` to the port of the existing loopback readiness listener to verify the reload. For a foreground tunnel, reconnect it to load the staged settings. A process with stale settings stops serving its old binding.
 

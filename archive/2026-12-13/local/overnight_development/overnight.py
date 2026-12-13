@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""UK AQ Overnight Development System operator and Oscar command interface."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+from uuid import uuid4
+
+from overnight_codex import Codex, ProtocolError
+from overnight_isolation import verify_isolation
+from overnight_policy import (PolicyError, clean, integer, keys, load_json, private_dir, rate_observation,
+                              slug, text, validate_config, validate_manifest)
+from overnight_runner import Runner
+from overnight_proposals import propose, summary as proposal_summary
+from overnight_preparation import (
+    Operator, approve_proposal, bind_launched, bind_oscar, capability_review, launch_run, objective_page, preflight,
+    prepare_run, read_object,
+    reviewed_objectives,
+)
+from overnight_state import Store, lock, render_report
+from overnight_remote import Operations
+
+
+def json_output(value):
+    print(json.dumps(value, indent=2, ensure_ascii=True), flush=True)
+
+
+def launcher(store, run_id, *, background, caffeinate):
+    run = store.run(run_id)
+    if run["stop_reason"]:
+        raise PolicyError(f'Run is permanently stopped: {run["stop_reason"]}')
+    if background:
+        json_output(spawn_background(store, run_id, caffeinate=caffeinate))
+        return 0
+    if not caffeinate:
+        return Runner(store, run_id).execute()
+    return subprocess.call(["/usr/bin/caffeinate", "-i", sys.executable, str(Path(__file__).resolve()),
+                            "--root", str(store.root), "start", run_id])
+
+
+def spawn_background(store, run_id, *, caffeinate):
+    command = [sys.executable, str(Path(__file__).resolve()), "--root", str(store.root), "start", run_id]
+    if caffeinate:
+        command = ["/usr/bin/caffeinate", "-i", *command]
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    output = store.root / run_id / f"{stamp}_launch_{uuid4().hex[:8]}.log"
+    with output.open("xb") as log:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    return {"run": run_id, "launcher_pid": proc.pid, "launch_log": str(output)}
+
+
+def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None):
+    """Attach a trusted bridge to this process's stdio. The bridge gets no operator verbs."""
+    if run_id:
+        store.run(run_id)
+    views = {"status", "tasks", "experiments", "evidence", "report"}
+    controls = {"submit": {"task"}, "reprioritise": {"task", "priority"}, "steer": {"task", "message"},
+                "pause": set(), "stop": set()}
+    while line := sys.stdin.buffer.readline(32769):
+        if len(line) > 32768 or not line.endswith(b"\n"):
+            print('{"ok":false,"error":"Request exceeds the protocol limit"}', flush=True)
+            return 1
+        request_id = None
+        try:
+            payload = json.loads(line)
+            keys(payload, ("method",), ("id", "params"))
+            request_id = payload.get("id")
+            if request_id is not None and type(request_id) not in {int, str}:
+                request_id = None
+                raise PolicyError("Invalid request ID")
+            method = payload["method"]
+            if not isinstance(method, str):
+                raise PolicyError("Invalid request method")
+            params = payload.get("params", {})
+            if not run_id:
+                if operator is not None and method == "objectives":
+                    keys(params, (), ("page",))
+                    page = integer(params.get("page", 1), 1, 9, "objective page")
+                    result = objective_page(operator.catalogue(), page)
+                elif operator is not None and method == "prepare_run":
+                    keys(params, ("request",))
+                    result = prepare_run(store, operator, params["request"])
+                elif operator is not None and method == "preflight":
+                    keys(params, ("id",))
+                    result = preflight(store, slug(params["id"]))
+                elif operator is None and method == "propose":
+                    keys(params, ("request",))
+                    result = propose(store, config, catalogue, params["request"])
+                elif method == "proposal":
+                    keys(params, ("id",))
+                    result = proposal_summary(store, slug(params["id"]))
+                else:
+                    raise PolicyError("Unsupported Oscar proposal action")
+            elif method == "previous_findings":
+                keys(params, (), ("page",))
+                page = integer(params.get("page", 1), 1, 1000, "findings page")
+                experiments = view(store, run_id, "experiments")
+                offset = (page - 1) * 12
+                end = max(0, len(experiments) - offset)
+                result = {"run": run_id, "experiments": list(reversed(experiments[max(0, end - 12):end])),
+                          "next_page": page + 1 if end > 12 else None, "total": len(experiments)}
+            elif method in views:
+                keys(params, ())
+                result = view(store, run_id, method)
+            elif method in controls:
+                keys(params, controls[method])
+                result = store.control(run_id, method, params["task"] if method == "submit" else params)
+            else:
+                raise PolicyError("Unsupported Oscar action")
+            response = {"id": request_id, "ok": True, "result": result}
+        except (PolicyError, ValueError, KeyError, TypeError, OSError, RecursionError, sqlite3.Error) as exc:
+            response = {"id": request_id, "ok": False, "error": clean(str(exc), 250)}
+        print(json.dumps(response, ensure_ascii=True), flush=True)
+    return 0
+
+
+def view(store, run_id, method):
+    result = store.report(run_id)
+    if method == "status":
+        return {key: result[key] for key in ("id", "mode", "status", "phase", "deadline", "stop_reason",
+                                             "invocation", "invocation_started_at", "invocation_finished_at",
+                                             "invocation_duration_seconds", "invocation_timing", "start_at", "waiting_reason",
+                                             "usage_mode", "usage_observed_at", "usage")}
+    if method == "evidence":
+        return {key: result[key] for key in ("evidence", "broker_diagnostics", "operations", "deployed", "git", "git_journal")}
+    return result if method == "report" else result[method]
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--root", type=Path, default=Path.home() / ".local/state/uk-aq-overnight")
+    cli.add_argument("--operator", type=Path, default=Path.home() / ".config/uk-aq-overnight/operator.json",
+                     help="private persistent configuration for the preparation workflow")
+    commands = cli.add_subparsers(dest="command", required=True)
+    commands.add_parser("objectives", help="list reusable reviewed objective templates")
+    commands.add_parser("oscar-prepare", help="restricted Oscar preparation JSON-lines interface")
+    prep = commands.add_parser("prepare-run", help="preflight and save an inert run request")
+    prep.add_argument("request", type=Path)
+    for name in ("preflight", "capability-review", "launch-run", "bind-oscar"):
+        sub = commands.add_parser(name)
+        sub.add_argument("id")
+        if name in {"launch-run", "bind-oscar"}:
+            sub.add_argument("--sha256", required=True)
+        if name == "launch-run":
+            sub.add_argument("--caffeinate", action="store_true")
+    bootstrap = commands.add_parser("stage-oscar", help="write the initial read-only Oscar settings")
+    bootstrap.add_argument("run", nargs="?")
+    prepare = commands.add_parser("prepare", help="authorise and persist a new run as the operator")
+    prepare.add_argument("--config", required=True, type=Path)
+    prepare.add_argument("--manifest", required=True, type=Path)
+    for command in ("propose", "oscar-propose"):
+        draft = commands.add_parser(command)
+        draft.add_argument("--config", required=True, type=Path)
+        draft.add_argument("--catalogue", required=True, type=Path)
+        if command == "propose":
+            draft.add_argument("--request", required=True, type=Path)
+    proposal = commands.add_parser("proposal")
+    proposal.add_argument("id")
+    approval = commands.add_parser("authorise")
+    approval.add_argument("id")
+    approval.add_argument("--sha256", required=True)
+    approval.add_argument("--capability-evidence", type=Path)
+    for name in ("start", "resume"):
+        sub = commands.add_parser(name, help=f"{name} a prepared run using its original scope")
+        sub.add_argument("run")
+        sub.add_argument("--background", action="store_true")
+        sub.add_argument("--caffeinate", action="store_true")
+    for name in ("status", "tasks", "experiments", "evidence", "report", "submit", "reprioritise", "steer",
+                 "pause", "stop", "oscar", "reconcile", "reconcile-git"):
+        sub = commands.add_parser(name)
+        sub.add_argument("run")
+        if name == "report":
+            sub.add_argument("--json", action="store_true")
+        elif name == "evidence":
+            detail = sub.add_mutually_exclusive_group()
+            detail.add_argument("--before", type=int, help="show broker diagnostics before this evidence ID")
+            detail.add_argument("--findings", nargs=2, metavar=("TASK", "EXPERIMENT"),
+                                help="show full stored redacted findings for one experiment")
+        elif name == "submit":
+            sub.add_argument("task", type=Path)
+        elif name == "reprioritise":
+            sub.add_argument("task")
+            sub.add_argument("priority", type=int)
+        elif name == "steer":
+            sub.add_argument("task")
+            sub.add_argument("message")
+        elif name == "reconcile-git":
+            sub.add_argument("journal")
+            result = sub.add_mutually_exclusive_group(required=True)
+            result.add_argument("--verified-no-effect", action="store_true")
+            result.add_argument("--confirmed-revision")
+            sub.add_argument("--evidence", required=True)
+        elif name == "reconcile":
+            sub.add_argument("operation")
+            sub.add_argument("--evidence", required=True)
+            sub.add_argument("--observed-revision")
+            sub.add_argument("--result", choices=["confirmed", "rejected", "needs_rollback"], required=True)
+    commands.add_parser("runs")
+    commands.add_parser("boundary", help="run the offline macOS isolation probe")
+    protocol = commands.add_parser("protocol", help="check private app-server and read account metadata without a model turn")
+    protocol.add_argument("--config", required=True, type=Path)
+    protocol.add_argument("--bucket")
+    login = protocol.add_mutually_exclusive_group()
+    login.add_argument("--login-if-missing", action="store_true")
+    login.add_argument("--reauthenticate", action="store_true")
+    return cli
+
+
+def reconcile(store, arguments):
+    from overnight_policy import REVISION
+    run = store.run(arguments.run)
+    with lock(store.root / "controller.lock"), store.tx():
+        op = store.one("SELECT * FROM operations WHERE run=? AND id=? AND class!='evidence' AND status IN ('pending','unknown','needs_rollback')",
+                       arguments.run, arguments.operation)
+        if op is None:
+            raise PolicyError("No unresolved operation matches this run")
+        latest = store.one("SELECT id FROM operations WHERE resource=? AND started>? AND "
+                           "(class IN ('deploy','rollback') OR status IN ('pending','unknown','needs_rollback')) "
+                           "ORDER BY started DESC LIMIT 1", op["resource"], op["started"])
+        if latest:
+            raise PolicyError("A newer deployment or unresolved operation controls this resource; reconcile it first")
+        evidence = clean(text(arguments.evidence, "operator evidence", 3000), 3000)
+        revision = arguments.observed_revision
+        if op["class"] in {"deploy", "rollback", "inspect"}:
+            if not revision or not REVISION.fullmatch(revision):
+                raise PolicyError("Report the exact revision independently observed in TEST")
+            if arguments.result == "needs_rollback" and (op["class"] != "deploy" or revision != op["candidate"] or not op["previous"]
+                                                         or op["previous"] == op["candidate"]):
+                raise PolicyError("Rollback needs the exact deployed candidate and a recorded previous revision")
+            if arguments.result == "confirmed" and op["class"] == "deploy" and revision != op["candidate"]:
+                raise PolicyError("The reported revision does not confirm this deployment candidate")
+            if arguments.result == "confirmed" and op["class"] == "rollback":
+                if not op["incident"] or revision != op["restores_revision"]:
+                    raise PolicyError("The reported revision does not confirm the journalled rollback")
+                if store.update("UPDATE operations SET status='rolled_back' WHERE id=? AND status='needs_rollback'",
+                                op["incident"]) != 1:
+                    raise PolicyError("The rollback incident no longer matches its journal")
+            Operations(store, run, lambda: None).set_deployed(op, revision, op["id"], 1)
+        elif arguments.result == "needs_rollback":
+            raise PolicyError("Record the incident against the deployment that would be restored")
+        elif arguments.result == "confirmed" and revision != op["candidate"]:
+            raise PolicyError("Candidate-specific reconciliation requires the exact observed candidate revision")
+        elif revision is not None and revision != op["candidate"]:
+            raise PolicyError("Reconciliation evidence refers to a different candidate")
+        store.update("UPDATE operations SET status=?,finished=?,evidence=? WHERE id=?",
+                     arguments.result, time.time(), json.dumps({"operator_evidence": evidence,
+                     "revision": revision, "accepted": False}), op["id"])
+        store.event(arguments.run, "reconciled", f'{arguments.operation} {arguments.result} from operator evidence')
+    return {"operation": arguments.operation, "status": arguments.result, "revision": revision}
+
+
+def reconcile_git(store, args):
+    with lock(store.root / "controller.lock"), store.tx():
+        row = store.one("SELECT id,repo,action,revision FROM git_journal WHERE run=? AND id=? AND state='pending'",
+                        args.run, args.journal)
+        if not row:
+            raise PolicyError("No pending Git operation matches this run")
+        if args.verified_no_effect and row["action"] in {"push", "pr"}:
+            status = "rejected"
+        elif args.confirmed_revision and row["action"] == "revert_publish" and row["revision"] == args.confirmed_revision:
+            status = "confirmed"
+            store.update("UPDATE git_state SET pushed=? WHERE run=? AND repo=?", row["revision"], args.run, row["repo"])
+        else:
+            raise PolicyError("Evidence does not resolve this journal type or exact revision")
+        evidence = clean(text(args.evidence, "provider evidence", 3000), 3000)
+        store.update("UPDATE git_journal SET state=?,resolved=?,evidence=? WHERE id=?",
+                     status, time.time(), evidence, args.journal)
+        store.event(args.run, "git_reconciled", f"{args.journal} reconciled from operator evidence as {status}")
+    return {"journal": args.journal, "state": status}
+
+
+def main():
+    os.umask(0o077)
+    args = parser().parse_args()
+    try:
+        root = private_dir(args.root)
+        if sys.platform != "darwin":
+            raise PolicyError("This controller requires macOS")
+        if args.command == "boundary":
+            json_output(verify_isolation(root))
+            return 0
+        if args.command == "protocol":
+            config = validate_config(load_json(args.config), root)
+            if (args.login_if_missing or args.reauthenticate) and "codex_account_sha256" not in config:
+                raise PolicyError("Configure the dedicated ChatGPT account pin before interactive login")
+            with lock(private_dir(Path(config["codex_home"])) / "overnight.lock"):
+                with Codex(config, root, lambda: None, login_if_missing=args.login_if_missing,
+                           reauthenticate=args.reauthenticate) as codex:
+                    result = {"codex": codex.version, "transport": "private stdio", "account": "chatgpt",
+                              "connected_mcp": 0, "goals": "thread/goal/set" in codex.capabilities}
+                    if args.bucket:
+                        result["usage"] = rate_observation(codex.call("account/rateLimits/read", timeout=12),
+                                                           slug(args.bucket), time.time())
+                    json_output(result)
+            return 0
+        store = Store(root)
+        if args.command == "objectives":
+            json_output(reviewed_objectives(Operator(args.operator).catalogue()))
+        elif args.command == "oscar-prepare":
+            return oscar(store, operator=Operator(args.operator))
+        elif args.command == "prepare-run":
+            json_output(prepare_run(store, Operator(args.operator), read_object(args.request, private=False, limit=32768)))
+        elif args.command == "preflight":
+            json_output(preflight(store, args.id))
+        elif args.command == "capability-review":
+            json_output(capability_review(store, args.id))
+        elif args.command == "launch-run":
+            json_output(launch_run(store, Operator(args.operator), args.id, args.sha256, spawn_background,
+                                   caffeinate=args.caffeinate))
+        elif args.command == "bind-oscar":
+            json_output(bind_launched(store, Operator(args.operator), args.id, args.sha256))
+        elif args.command == "stage-oscar":
+            json_output({"oscar_binding": bind_oscar(store, Operator(args.operator), args.run, activate=False)})
+        elif args.command == "prepare":
+            config = validate_config(load_json(args.config), root)
+            manifest = validate_manifest(load_json(args.manifest), config, root)
+            if any(op["class"] == "evidence" for op in manifest["operations"].values()):
+                raise PolicyError("Evidence capabilities require exact proposal authorisation")
+            run_id = store.prepare(config, manifest)
+            json_output({"run": run_id, "scope_sha256": store.run(run_id)["scope_hash"],
+                         "directory": str(root / run_id)})
+        elif args.command in {"propose", "oscar-propose"}:
+            config = load_json(args.config)
+            catalogue = load_json(args.catalogue)
+            if args.command == "oscar-propose":
+                return oscar(store, config=config, catalogue=catalogue)
+            json_output(propose(store, config, catalogue, load_json(args.request)))
+        elif args.command == "proposal":
+            json_output(proposal_summary(store, args.id))
+        elif args.command == "authorise":
+            json_output(approve_proposal(store, args.id, args.sha256, args.capability_evidence))
+        elif args.command == "runs":
+            json_output(store.rows("SELECT id,status,deadline,stop_reason,json_extract(manifest,'$.start_at') AS start_at,"
+                                   "CASE WHEN status='scheduled' THEN phase END AS waiting_reason "
+                                   "FROM runs ORDER BY created DESC LIMIT 100"))
+        elif args.command in {"start", "resume"}:
+            if args.command == "resume":
+                store.control(args.run, "resume", {})
+            return launcher(store, args.run, background=args.background, caffeinate=args.caffeinate)
+        elif args.command == "oscar":
+            return oscar(store, args.run)
+        elif args.command == "reconcile":
+            json_output(reconcile(store, args))
+        elif args.command == "reconcile-git":
+            json_output(reconcile_git(store, args))
+        elif args.command == "evidence" and args.before is not None:
+            json_output({"broker_diagnostics": store.diagnostics(args.run, args.before)})
+        elif args.command == "evidence" and args.findings:
+            task, experiment = args.findings
+            json_output(store.findings(args.run, slug(task), int(experiment)))
+        elif args.command in {"status", "tasks", "experiments", "evidence", "report"}:
+            result = view(store, args.run, args.command)
+            if args.command == "report" and not args.json:
+                print(render_report(result), end="")
+            else:
+                json_output(result)
+        else:
+            data = load_json(args.task, 32768) if args.command == "submit" else vars(args)
+            json_output(store.control(args.run, args.command, data))
+    except (PolicyError, ProtocolError, TypeError, KeyError, OSError, ValueError, RecursionError, sqlite3.Error) as exc:
+        print(f"Overnight controller error: {clean(exc, 500)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

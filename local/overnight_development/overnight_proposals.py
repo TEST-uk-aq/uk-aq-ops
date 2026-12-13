@@ -89,12 +89,15 @@ def propose(store, config, catalogue, request):
     return save_proposal(store, config, catalogue, manifest)
 
 
-def compile_manifest(config, catalogue, request, root, *, provisional=False):
-    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort", "start_at"))
+def compile_manifest(config, catalogue, request, root, *, provisional=False, prepared=None):
+    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort", "start_at",
+                                             *(("templates",) if prepared is not None else ())))
     defaults = catalogue["defaults"]
     keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
          ("docs_revision", "deadline", "deadline_local", "reasoning_effort"))
     manifest = {"version": 1, **deepcopy(defaults), "tasks": request["tasks"], "shared_findings": SHARED_FINDINGS}
+    if prepared is not None:
+        manifest.update(prepared, templates=request["templates"])
     if "start_at" in request:
         manifest["start_at"] = datetime.fromtimestamp(start_epoch(request["start_at"]), timezone.utc).isoformat()
     if "reasoning_effort" in request:
@@ -169,6 +172,10 @@ def summary(store, ident):
             "created_at": utc(row["created"]), "authorised_run": row["run"],
             "deadline": manifest["deadline"], "start_at": manifest.get("start_at"), "mode": manifest["mode"],
             "baseline_policy": manifest.get("baseline_policy", "strict"),
+            "exhaustion_policy": manifest.get("exhaustion_policy", "autonomous"),
+            "management_minutes": manifest.get("management_minutes"),
+            "follow_up_templates": manifest.get("templates", []),
+            "historical_findings": manifest.get("historical_findings", {}),
             "action_delivery": config.get("action_delivery", "direct"),
             "codex_model": config.get("codex_model"), "reasoning_effort": manifest.get("reasoning_effort"),
             "shared_findings": {

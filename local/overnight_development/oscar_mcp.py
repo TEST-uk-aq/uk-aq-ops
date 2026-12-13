@@ -87,8 +87,26 @@ class SubmissionSpec(TaskSpec):
     template: Name
 
 
+class TemplateSubmission(Arguments):
+    id: Name
+    template: Name
+    priority: Priority
+
+
 class Submit(Arguments):
-    task: SubmissionSpec
+    task: SubmissionSpec | TemplateSubmission
+
+
+class Complete(Arguments):
+    wait_id: Annotated[int, Field(ge=1, le=2**53 - 1)]
+
+
+class SteeringReceipt(Arguments):
+    receipt: Annotated[int, Field(ge=1, le=2**53 - 1)]
+
+
+class ManagementPage(Arguments):
+    page: Annotated[int, Field(ge=1, le=12)] = 1
 
 
 class Reprioritise(Arguments):
@@ -146,10 +164,18 @@ class ObjectiveSettings(Arguments):
     priority: Priority | None = None
     instructions: Steering | None = None
     reasoning_effort: Effort | None = None
+    historical_findings: Annotated[list[Name], Field(max_length=2)] | None = None
 
 
 class TemplateSelection(ObjectiveSettings):
     template: Name
+
+
+class FollowUpSelection(Arguments):
+    template: Name
+    priority: Priority | None = None
+    reasoning_effort: Effort | None = None
+    historical_findings: Annotated[list[Name], Field(max_length=2)] | None = None
 
 
 class FreeFormSelection(ObjectiveSettings):
@@ -168,6 +194,8 @@ class RunRequest(Arguments):
     start_at: Annotated[str, StringConstraints(min_length=16, max_length=40),
                         AfterValidator(scheduled_timestamp)] | None = None
     reserves: RunReserves
+    exhaustion_policy: Literal["manager_reviewed"] | None = None
+    follow_up_templates: Annotated[list[FollowUpSelection], Field(max_length=24)] | None = None
     reasoning_effort: Effort | None = None
 
 
@@ -210,6 +238,8 @@ class Tool:
 
 TOOLS = {
     "status": Tool(Arguments, "Read the bound TEST run status, planned start, waiting reason, deadline and allowance."),
+    "management": Tool(ManagementPage, "Read manager wait status and paged submission templates for the bound run."),
+    "steering": Tool(SteeringReceipt, "Look up a steering receipt in the bound run to check actual delivery."),
     "tasks": Tool(Arguments, "Read task progress, authorised objectives and completion dispositions for the bound run."),
     "experiments": Tool(Arguments, "Read recent experiment outcomes, timings, checks, revisions and screened findings."),
     "evidence": Tool(Arguments, "Read bounded diagnostic metadata, receipt outcomes and Git revisions for the bound run."),
@@ -219,8 +249,10 @@ TOOLS = {
     "reprioritise": Tool(Reprioritise, "Set an existing task's priority in the bound run, from -100 to 100.",
                          write=True, destructive=True),
     "steer": Tool(Steer, "Queue a bounded steering message within an existing task's authorised scope.", write=True),
-    "submit": Tool(Submit, "Queue a new task from an authorised template. Supply its exact reviewed task spec, "
-                   "the template ID, a new task ID and a priority.", write=True),
+    "submit": Tool(Submit, "Queue a new task from an authorised template ID, a new task ID and a priority. "
+                   "An accepted follow-up wakes a manager wait.", write=True),
+    "complete": Tool(Complete, "Confirm exhaustion for the exact current manager wait ID. "
+                     "Requests with pending work or stale wait IDs are rejected.", write=True, destructive=True),
     "pause": Tool(Arguments, "Request a pause of the bound TEST run. Only the local operator can resume it.",
                   write=True, destructive=True),
     "stop": Tool(Arguments, "Permanently stop the bound TEST run under the controller's safe stop rules.",
@@ -245,6 +277,12 @@ class AdapterError(ValueError):
 
 SAFE_REJECTIONS = {
     "Run is permanently stopped or past deadline",
+    "Oscar management grant is unavailable or expired",
+    "Completion requires the current manager wait and an empty work queue",
+    "Unknown steering receipt for this run",
+    "The reviewed Oscar grant must cover the planned development window through the deadline",
+    "Select a reviewed historical handoff for this objective's repository",
+    "Reviewed historical handoff differs from its pinned digest",
     "Task cannot be managed in its current state",
     "Run task budget is exhausted",
     "Task id already exists",
@@ -334,6 +372,7 @@ class Binding:
     operator: Path | None = None
     operator_hash: str | None = None
     previous_run: str | None = None
+    manage_from: datetime | None = None
 
     @classmethod
     def load(cls, path):
@@ -366,16 +405,24 @@ class Binding:
         enable_proposals = data.get("enable_proposals", False)
         if type(enable_proposals) is not bool:
             raise ValueError()
-        manage_until = None
+        manage_until = manage_from = None
         if "management" in data:
             management = data["management"]
-            keys(management, ("run", "until_utc"))
-            if run is None or management["run"] != run or not re.fullmatch(
-                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", management["until_utc"]
-            ):
+            keys(management, ("run", "until_utc"), ("from_utc",) if operator else ())
+            utc_pattern = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z"
+            if run is None or management["run"] != run or not re.fullmatch(utc_pattern, management["until_utc"]):
                 raise ValueError()
             manage_until = datetime.fromisoformat(management["until_utc"])
-            if manage_until > datetime.now(timezone.utc) + timedelta(hours=24):
+            if "from_utc" in management:
+                if not re.fullmatch(utc_pattern, management["from_utc"]):
+                    raise ValueError()
+                manage_from = datetime.fromisoformat(management["from_utc"])
+                now = datetime.now(timezone.utc)
+                if (manage_until <= manage_from or manage_from > now + timedelta(days=7)
+                        or not profile.oscar
+                        or manage_until > manage_from + timedelta(minutes=profile.oscar.get("management_minutes", 0))):
+                    raise ValueError()
+            elif manage_until > datetime.now(timezone.utc) + timedelta(hours=24):
                 raise ValueError()
         if operator and (not profile.oscar or Path(profile.oscar["settings"]).expanduser() != settings
                          or (enable_proposals and not profile.oscar["enable_proposals"])
@@ -384,18 +431,20 @@ class Binding:
             raise ValueError()
         return cls(root, run, config, catalogue, file_digest(config), file_digest(catalogue), settings,
                    enable_proposals, manage_until, hashlib.sha256(raw).hexdigest(), operator,
-                   file_digest(operator) if operator else None, previous)
+                   file_digest(operator) if operator else None, previous, manage_from)
 
-    def allows(self, tool):
+    def allows(self, tool, *, discover=False):
         if tool.history:
             return self.previous_run is not None
         if tool.proposal:
             if (tool.prepared and not self.operator) or (tool.legacy and self.operator):
                 return False
-            return self.enable_proposals if tool.write or tool.prepared else True
+            return self.enable_proposals if self.operator or tool.write or tool.prepared else True
         if self.run is None:
             return False
-        return not tool.write or (self.manage_until is not None and datetime.now(timezone.utc) < self.manage_until)
+        now = datetime.now(timezone.utc)
+        return not tool.write or (self.manage_until is not None and now < self.manage_until
+                                  and (discover or self.manage_from is None or now >= self.manage_from))
 
     def check_settings(self):
         if file_digest(self.settings) != self.settings_hash:
@@ -452,10 +501,15 @@ class Adapter:
             binding.check_settings()
             private_file(binding.root / "state.sqlite3")
             if tool.history:
-                return await self.controller(name, request, ("oscar", binding.previous_run), run=binding.previous_run)
+                return await self.controller(name, request, ("oscar", binding.previous_run, "--remote"), run=binding.previous_run)
             if tool.proposal:
                 return await self.proposal_call(name, request, getattr(params, "id", None))
-            return await self.controller(name, request, ("oscar", binding.run))
+            suffix = ["oscar", binding.run, "--remote"]
+            if tool.write and binding.manage_until:
+                suffix.extend(("--management-until", binding.manage_until.isoformat()))
+                if binding.manage_from:
+                    suffix.extend(("--management-from", binding.manage_from.isoformat()))
+            return await self.controller(name, request, suffix)
         finally:
             self.busy = False
 
@@ -535,7 +589,7 @@ class BoundedStdin:
 async def serve(adapter):
     async def list_tools(_context, _params):
         return types.ListToolsResult(tools=[tool.schema(name) for name, tool in TOOLS.items()
-                                            if adapter.binding.allows(tool)])
+                                            if adapter.binding.allows(tool, discover=True)])
 
     async def call_tool(_context, params):
         try:

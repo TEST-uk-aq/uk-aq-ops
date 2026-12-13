@@ -8,6 +8,7 @@ import os
 from tempfile import TemporaryDirectory
 from pathlib import Path
 import re
+import sqlite3
 import time
 from urllib import parse, request, error
 from uuid import uuid4
@@ -113,9 +114,10 @@ class PinnedBaselineConflict(PolicyError):
 
 
 class GitTransport:
-    def __init__(self, home, config, token, tick, *, store=None):
+    def __init__(self, home, config, token, tick, *, store=None, cache_event=lambda _: None):
         self.home, self.config, self.token, self.tick = home, config, token, tick
         self.store = store
+        self.cache_event = cache_event
         self.owner = config["test_owner"]
         self.root = Path(config["repositories_root"])
 
@@ -271,17 +273,25 @@ class GitTransport:
             else:
                 return
 
+    def record_cache(self, repo, operation, outcome, started):
+        self.cache_event({"repo": repo, "operation": operation, "outcome": outcome,
+                          "elapsed_ms": round((time.monotonic() - started) * 1000)})
+
     def cache_origin_ref(self, cache, repo, ref, revision, *, attempts=1, log=lambda _: None):
+        started, outcome = time.monotonic(), "hit"
         pinned = self.cached_ref(revision)
         if not self.has_commit(cache, revision):
+            outcome = "retained_reuse"
             self.reuse_retained_object(cache, repo, revision, log)
             if not self.has_commit(cache, revision):
+                outcome = "remote_fetch"
                 observed = "refs/uk-aq/observed/" + ref.removeprefix("refs/heads/")
                 self.fetch_objects(cache, self.url(repo), f"+{ref}:{observed}",
                                    remote=True, attempts=attempts, log=log)
                 if self.git(cache, "rev-parse", "--verify", observed) != revision or not self.has_commit(cache, revision):
                     raise PolicyError(f"TEST branch changed during synchronisation for {repo}. Prepare a fresh proposal")
         self.git(cache, "update-ref", pinned, revision)
+        self.record_cache(repo, "main" if ref == "refs/heads/main" else "candidate_ref", outcome, started)
         return pinned
 
     def cache_main(self, cache, repo, revision, *, attempts=1, log=lambda _: None):
@@ -318,12 +328,15 @@ class GitTransport:
             log(f"{repo}: could not reuse the retained object for the exact TEST revision")
 
     def cache_reviewed_commit(self, cache, repo, revision, *, log=lambda _: None):
+        started, outcome = time.monotonic(), "hit"
         pinned = self.cached_ref(revision)
         if not self.has_commit(cache, revision):
+            outcome = "remote_fetch"
             self.fetch_objects(cache, self.url(repo), f"{revision}:{pinned}", remote=True, log=log)
         if not self.has_commit(cache, revision):
             raise PolicyError(f"The exact reviewed TEST revision is unavailable for {repo}")
         self.git(cache, "update-ref", pinned, revision)
+        self.record_cache(repo, "reviewed_commit", outcome, started)
 
     def verify_agents(self, directory, repo, revision, spec):
         pins = {"AGENTS.md": spec["agents_sha256"], **spec.get("agents_files", {})}
@@ -356,7 +369,14 @@ class GitTransport:
 
 class Git(GitTransport):
     def __init__(self, store, run, tick, log=lambda _: None):
-        super().__init__(store.root / run["id"], run["config"], require_authority(run), tick, store=store)
+        def cache_event(event):
+            try:
+                store.event(run["id"], "git_cache_timing", canonical(event))
+            except sqlite3.Error:
+                log("Unable to persist Git cache timing diagnostic")
+
+        super().__init__(store.root / run["id"], run["config"], require_authority(run), tick, store=store,
+                         cache_event=cache_event)
         self.run, self.log = run, log
         self.allow_advance = allows_baseline_advance(run["manifest"])
         self.run_id = run["id"]
@@ -386,6 +406,7 @@ class Git(GitTransport):
         return {"path": name, "revision": revision, "text": redact(body)}
 
     def prepare(self, repo):
+        started = time.monotonic()
         spec = self.run["manifest"]["repos"].get(repo)
         if not spec or repo.casefold() == self.config["docs_repo"].casefold():
             raise PolicyError("Repository is outside this run's authorised workspace scope")
@@ -419,6 +440,7 @@ class Git(GitTransport):
             if self.git(directory, "symbolic-ref", "HEAD") != branch_ref:
                 raise PolicyError("Dedicated checkout is no longer on its authorised branch")
             self.verify_agents(directory, repo, row["head"], spec)
+            self.record_cache(repo, "workspace", "workspace_reuse", started)
             return directory
         if self.git(directory, "status", "--porcelain=v1", "--untracked-files=all"):
             raise PolicyError("Dedicated clone has existing changes requiring operator review")
@@ -447,13 +469,16 @@ class Git(GitTransport):
                 self.verify_agents(cache, repo, remote_head, spec)
                 checked_refs.append((cache_ref, remote_branch, remote_head))
             for cache_ref, destination, revision in checked_refs:
+                transfer_started, outcome = time.monotonic(), "workspace_hit"
                 if self.has_commit(directory, revision):
                     self.git(directory, "update-ref", destination, revision)
                 else:
+                    outcome = "local_transfer"
                     self.fetch_objects(directory, str(cache), f"+{cache_ref}:{destination}", remote=False,
                                        attempts=2, log=self.log)
                 if self.git(directory, "rev-parse", "--verify", destination) != revision:
                     raise PolicyError("Workspace copy differs from the authorised TEST revision")
+                self.record_cache(repo, "workspace_objects", outcome, transfer_started)
         main_revision = baseline
         head = remote_head or main_revision
         self.store.event(self.run_id, "git_cache",
@@ -947,7 +972,9 @@ class Operations:
 
     def evidence(self, workspace, name, raw_query):
         spec = self.run["manifest"]["operations"].get(name)
-        if not spec or spec["repo"] != workspace.task["repo"] or spec["class"] != "evidence":
+        task = json.loads(workspace.task["spec"])
+        if (not spec or spec["repo"] != workspace.task["repo"] or spec["class"] != "evidence"
+                or name not in task.get("evidence_operations", self.run["manifest"]["operations"])):
             raise PolicyError("Evidence operation is outside this objective's repository authority")
         if not isinstance(raw_query, str) or len(raw_query) > 8500 or contains_secret(raw_query):
             raise PolicyError("Evidence query must be bounded JSON without sensitive data")

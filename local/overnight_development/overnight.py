@@ -13,7 +13,7 @@ from uuid import uuid4
 from overnight_codex import Codex, ProtocolError
 from overnight_isolation import verify_isolation
 from overnight_policy import (PolicyError, clean, integer, keys, load_json, private_dir, rate_observation,
-                              slug, text, validate_config, validate_manifest)
+                              slug, start_epoch, text, validate_config, validate_manifest)
 from overnight_runner import Runner
 from overnight_proposals import propose, summary as proposal_summary
 from overnight_preparation import (
@@ -33,6 +33,9 @@ def launcher(store, run_id, *, background, caffeinate):
     run = store.run(run_id)
     if run["stop_reason"]:
         raise PolicyError(f'Run is permanently stopped: {run["stop_reason"]}')
+    if run["manifest"].get("exhaustion_policy") and not store.one(
+            "SELECT 1 FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id):
+        raise PolicyError("Use exact launch-run to start a manager-reviewed proposal")
     if background:
         json_output(spawn_background(store, run_id, caffeinate=caffeinate))
         return 0
@@ -54,13 +57,14 @@ def spawn_background(store, run_id, *, caffeinate):
     return {"run": run_id, "launcher_pid": proc.pid, "launch_log": str(output)}
 
 
-def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None):
+def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None, remote=False,
+          management_until=None, management_from=None):
     """Attach a trusted bridge to this process's stdio. The bridge gets no operator verbs."""
     if run_id:
         store.run(run_id)
     views = {"status", "tasks", "experiments", "evidence", "report"}
     controls = {"submit": {"task"}, "reprioritise": {"task", "priority"}, "steer": {"task", "message"},
-                "pause": set(), "stop": set()}
+                "pause": set(), "stop": set(), "complete": {"wait_id"}}
     while line := sys.stdin.buffer.readline(32769):
         if len(line) > 32768 or not line.endswith(b"\n"):
             print('{"ok":false,"error":"Request exceeds the protocol limit"}', flush=True)
@@ -78,10 +82,14 @@ def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None):
                 raise PolicyError("Invalid request method")
             params = payload.get("params", {})
             if not run_id:
+                if operator is not None and (not operator.oscar or not operator.oscar["enable_proposals"]):
+                    raise PolicyError("Oscar proposal preparation is disabled")
                 if operator is not None and method == "objectives":
                     keys(params, (), ("page",))
                     page = integer(params.get("page", 1), 1, 9, "objective page")
                     result = objective_page(operator.catalogue(), page)
+                    result["historical_findings"] = {name: entry["repositories"]
+                                                     for name, entry in operator.history.items()}
                 elif operator is not None and method == "prepare_run":
                     keys(params, ("request",))
                     result = prepare_run(store, operator, params["request"])
@@ -104,12 +112,21 @@ def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None):
                 end = max(0, len(experiments) - offset)
                 result = {"run": run_id, "experiments": list(reversed(experiments[max(0, end - 12):end])),
                           "next_page": page + 1 if end > 12 else None, "total": len(experiments)}
+            elif method == "management":
+                keys(params, (), ("page",))
+                result = store.management(store.run(run_id), integer(params.get("page", 1), 1, 12, "template page"))
+            elif method == "steering":
+                keys(params, ("receipt",))
+                receipt = integer(params["receipt"], 1, 2**53 - 1, "steering receipt")
+                result = store.steering_receipts(run_id, receipt)
             elif method in views:
                 keys(params, ())
                 result = view(store, run_id, method)
             elif method in controls:
                 keys(params, controls[method])
-                result = store.control(run_id, method, params["task"] if method == "submit" else params)
+                result = store.control(run_id, method, params["task"] if method == "submit" else params,
+                                       source="oscar" if remote else "operator", grant=management_until,
+                                       active_from=management_from)
             else:
                 raise PolicyError("Unsupported Oscar action")
             response = {"id": request_id, "ok": True, "result": result}
@@ -125,7 +142,7 @@ def view(store, run_id, method):
         return {key: result[key] for key in ("id", "mode", "status", "phase", "deadline", "stop_reason",
                                              "invocation", "invocation_started_at", "invocation_finished_at",
                                              "invocation_duration_seconds", "invocation_timing", "start_at", "waiting_reason",
-                                             "usage_mode", "usage_observed_at", "usage")}
+                                             "usage_mode", "usage_observed_at", "usage", "management")}
     if method == "evidence":
         return {key: result[key] for key in ("evidence", "broker_diagnostics", "operations", "deployed", "git", "git_journal")}
     return result if method == "report" else result[method]
@@ -171,7 +188,7 @@ def parser():
         sub.add_argument("--background", action="store_true")
         sub.add_argument("--caffeinate", action="store_true")
     for name in ("status", "tasks", "experiments", "evidence", "report", "submit", "reprioritise", "steer",
-                 "pause", "stop", "oscar", "reconcile", "reconcile-git"):
+                 "pause", "stop", "complete", "management", "steering", "oscar", "reconcile", "reconcile-git"):
         sub = commands.add_parser(name)
         sub.add_argument("run")
         if name == "report":
@@ -181,6 +198,16 @@ def parser():
             detail.add_argument("--before", type=int, help="show broker diagnostics before this evidence ID")
             detail.add_argument("--findings", nargs=2, metavar=("TASK", "EXPERIMENT"),
                                 help="show full stored redacted findings for one experiment")
+        elif name == "oscar":
+            sub.add_argument("--remote", action="store_true", help=argparse.SUPPRESS)
+            sub.add_argument("--management-until", type=start_epoch, help=argparse.SUPPRESS)
+            sub.add_argument("--management-from", type=start_epoch, help=argparse.SUPPRESS)
+        elif name == "management":
+            sub.add_argument("--page", type=int, default=1)
+        elif name == "steering":
+            sub.add_argument("receipt", type=int)
+        elif name == "complete":
+            sub.add_argument("wait_id", type=int)
         elif name == "submit":
             sub.add_argument("task", type=Path)
         elif name == "reprioritise":
@@ -343,7 +370,12 @@ def main():
                 store.control(args.run, "resume", {})
             return launcher(store, args.run, background=args.background, caffeinate=args.caffeinate)
         elif args.command == "oscar":
-            return oscar(store, args.run)
+            return oscar(store, args.run, remote=args.remote, management_until=args.management_until,
+                         management_from=args.management_from)
+        elif args.command == "management":
+            json_output(store.management(store.run(args.run), integer(args.page, 1, 12, "template page")))
+        elif args.command == "steering":
+            json_output(store.steering_receipts(args.run, integer(args.receipt, 1, 2**53 - 1, "steering receipt")))
         elif args.command == "reconcile":
             json_output(reconcile(store, args))
         elif args.command == "reconcile-git":
