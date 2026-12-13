@@ -1,0 +1,43 @@
+name = "uk-aq-latest-snapshot-do-pilot"
+main = "worker.mjs"
+compatibility_date = "2026-12-13"
+workers_dev = false
+preview_urls = false
+
+[triggers]
+crons = ["* * * * *"]
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+
+[vars]
+UK_AQ_LATEST_SNAPSHOT_PILOT_R2_PREFIX = "__PILOT_PREFIX__"
+UK_AQ_LATEST_SNAPSHOT_PILOT_PUBSUB_SUBSCRIPTION = "__PILOT_SUBSCRIPTION__"
+UK_AQ_LATEST_SNAPSHOT_CORE_METADATA_PREFIX = "__TEST_CORE_PREFIX__"
+
+[secrets]
+required = ["UK_AQ_LATEST_SNAPSHOT_PILOT_GCP_SERVICE_ACCOUNT_JSON"]
+
+[durable_objects]
+bindings = [{ name = "LATEST_SNAPSHOT_PILOT", class_name = "LatestSnapshotPilot" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LatestSnapshotPilot"]
+
+[[r2_buckets]]
+binding = "CORE_METADATA"
+bucket_name = "__CFLARE_R2_BUCKET__"
+
+[[r2_buckets]]
+binding = "PILOT_OUTPUT"
+bucket_name = "__UK_AQ_LATEST_SNAPSHOT_PILOT_R2_BUCKET__"
