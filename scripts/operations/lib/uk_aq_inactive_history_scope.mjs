@@ -46,10 +46,11 @@ const runManifest = /^_ops\/observations\/runs\/run_id=[^/]+\/run_manifest\.json
 const bindingArtifact = /^timeseries_binding\/(?:timeseries_id=\d+\.json|_manifests\/(?:root|_refresh_state|range=\d+-\d+)\.json)$/;
 const observationIndex = /^observations_timeseries\/(?:_aligned\/)?day_utc=\d{4}-\d{2}-\d{2}\/connector_id=\d+(?:\/pollutant_code=[a-z0-9_]+)?\/(?:manifest\.json|range=\d+-\d+\.json|timeseries_id=\d+\.json)$/;
 
-export function classify(scope, key) {
-  requireThat(safeKey(key, true) && key.startsWith(scope.base + "/"), `Unsafe or out-of-scope object: ${key}`);
+export function classify(scope, key, store) {
+  const bareMarker = (store === "r2" || store === "both") && key === scope.base;
+  requireThat(safeKey(key, true) && (bareMarker || key.startsWith(scope.base + "/")), `Unsafe or out-of-scope object: ${key}`);
   if (scope.name === "binding_packs" && protectedPackPath(key)) return "protected";
-  if (key.endsWith("/")) return "marker";
+  if (bareMarker || key.endsWith("/")) return "marker";
   const relative = key.slice(scope.base.length + 1);
   switch (scope.name) {
     case "history":
@@ -139,7 +140,8 @@ export async function loadEvidence(filename, selection) {
     const exact = rule.key !== undefined;
     const key = exact ? rule.key : rule.prefix;
     requireThat(typeof key === "string" && (exact ? rule.prefix === undefined : key.endsWith("/")) &&
-      classify(scope, key) !== "protected" && (!exact || classify(scope, key) === rule.class), `Invalid preservation boundary: ${rule.id}`);
+      classify(scope, key, rule.store) !== "protected" && (!exact || classify(scope, key, rule.store) === rule.class),
+    `Invalid preservation boundary: ${rule.id}`);
     requireThat(!["marker", "unknown"].includes(rule.class) || (exact && validText(rule.ownership_reference)),
       `Unknown objects and prefix markers require exact keys and reviewed ownership: ${rule.id}`);
     requireThat(rule.disposition !== "disposal_authorised" || validText(rule.disposal_approval),

@@ -20,8 +20,23 @@ const activeCheckpoint = active.backup_state_prefix + "/root.json";
 const legacyPack = timeseriesBindingBackupPackRootKey(packParent);
 
 export function r2Transport(r2, lock, progress) {
+  const head = async (key, required = false) => {
+    lock.assertHeld();
+    progress.r2_requests++;
+    const value = await r2HeadObject({ r2, key, accept_encoding_identity: true, assertHeld: lock.assertHeld });
+    lock.assertHeld();
+    if (value.exists === false && !required) return null;
+    requireThat(value.exists === true && Number.isSafeInteger(value.bytes) && value.bytes >= 0 && isStrongR2Etag(value.etag) &&
+      Number.isFinite(Date.parse(value.last_modified)), `Missing or invalid exact R2 object identity: ${key}`);
+    return { key, size: value.bytes, etag: value.etag, modified: value.last_modified };
+  };
   return {
     async *list(scope) {
+      // LIST covers the slash-delimited namespace without scanning similarly
+      // named siblings. The exact bare key is outside that LIST prefix.
+      await lock.assertOwned();
+      const marker = await head(scope.base);
+      if (marker) yield marker;
       const prefix = scope.base + "/";
       const tokens = new Set();
       let previous = null;
@@ -42,16 +57,7 @@ export function r2Transport(r2, lock, progress) {
         if (token) tokens.add(token);
       } while (token);
     },
-    async head(key, required = false) {
-      lock.assertHeld();
-      progress.r2_requests++;
-      const value = await r2HeadObject({ r2, key, accept_encoding_identity: true, assertHeld: lock.assertHeld });
-      lock.assertHeld();
-      if (!value.exists && !required) return null;
-      requireThat(value.exists && Number.isSafeInteger(value.bytes) && value.bytes >= 0 && isStrongR2Etag(value.etag) &&
-        Number.isFinite(Date.parse(value.last_modified)), `Missing or invalid retained R2 authority: ${key}`);
-      return { key, size: value.bytes, etag: value.etag, modified: value.last_modified };
-    },
+    head,
     async read(key, listing, max = bodyLimit) {
       lock.assertHeld();
       progress.r2_requests++;
@@ -179,6 +185,14 @@ export function dropboxTransport(destination, env, lock, progress) {
     `Dropbox returned an invalid file identity: ${expected ?? key}`);
     return { key, size: file.size, id: file.id, rev: file.rev, hash: file.content_hash };
   };
+  const folderIdentity = (folder, expected = null) => {
+    const key = folder?.path_lower?.slice(prefix.length);
+    requireThat(folder?.[".tag"] === "folder" && folder.path_lower?.startsWith(prefix) &&
+      safeKey(key) && key === key.toLowerCase() && (!expected || key === expected) &&
+      typeof folder.id === "string" && folder.id.startsWith("id:"),
+    `Dropbox returned an invalid directory identity: ${expected ?? key}`);
+    return { key, size: 0, id: folder.id, type: "directory" };
+  };
   const read = async (key, pin) => {
     const bearer = await access();
     const arg = JSON.stringify({ path: root + "/" + key }).replace(/[^\x20-\x7e]/g, c =>
@@ -247,15 +261,20 @@ export function dropboxTransport(destination, env, lock, progress) {
     },
     async *list(scope) {
       const shared = scope.name === "binding_packs";
+      if (!shared) {
+        await lock.assertOwned();
+        const folder = await rpc("files/get_metadata", { path: root + "/" + scope.base }, { allowMissing: true });
+        if (!folder) return;
+        yield folderIdentity(folder, scope.base);
+      }
       for await (const entry of listAt(scope.base, !shared)) {
         if (entry[".tag"] === "file") yield identity(entry);
         else {
-          requireThat(entry[".tag"] === "folder", "Unexpected non-file Dropbox listing entry");
+          const folder = folderIdentity(entry);
+          yield folder;
           if (shared) {
-            const base = entry.path_lower.slice(prefix.length);
-            for await (const child of listAt(base, true)) {
-              if (child[".tag"] === "file") yield identity(child);
-              else requireThat(child[".tag"] === "folder", "Unexpected non-file Dropbox listing entry");
+            for await (const child of listAt(folder.key, true)) {
+              yield child[".tag"] === "file" ? identity(child) : folderIdentity(child);
             }
           }
         }

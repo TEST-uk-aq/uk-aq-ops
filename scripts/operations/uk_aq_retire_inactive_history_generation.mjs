@@ -17,7 +17,7 @@ import {
 import { activePins, batchLimits, dropboxTransport, r2Transport, validateRetainedBackup } from "./lib/uk_aq_inactive_history_transport.mjs";
 import {
   assertAbsent, authenticateLegacyPacks, createSpool, inventory, inventorySummary, loadSchedule, openJournal,
-  readJournal, reconcile, recordOutcomes, remainingBatches, syncDir, writeSchedule,
+  readJournal, reconcile, recordOutcomes, remainingBatches, syncDir, writeRetainedDirectories, writeSchedule,
 } from "./lib/uk_aq_inactive_history_journal.mjs";
 
 const HELP = `Use the existing selected v3 environment profile and a durable private --work-dir.
@@ -90,7 +90,7 @@ async function save(directory, name, object) {
 
 function reporter(run, args, env) {
   const started = performance.now();
-  const counts = { inventoried_objects: 0, inventoried_bytes: 0, scheduled: 0, deleted: 0, remaining: 0,
+  const counts = { inventoried_objects: 0, inventoried_bytes: 0, inventoried_directories: 0, scheduled: 0, deleted: 0, remaining: 0,
     already_absent: 0, uncertain: 0, r2_requests: 0, dropbox_requests: 0 };
   const durations = {};
   let phase, phaseStart, phaseDeleted, logFailed = false;
@@ -140,6 +140,12 @@ function authenticate(envelope, type, sha256) {
 
 const schedulePath = (directory, store) => path.join(directory, store + "-schedule.jsonl");
 const journalPath = (directory, store) => path.join(directory, store + "-journal.jsonl");
+const retainedDirectoryPath = directory => path.join(directory, "dropbox-retained-directories.jsonl");
+
+async function reportRetainedDirectories(db, directory) {
+  const inventory = retainedDirectoryPath(directory);
+  return { ...await writeRetainedDirectories(db, inventory), inventory };
+}
 
 async function makePlan(state) {
   const { args, code, target, directory, evidence, transport, db, report, closePins, lock } = state;
@@ -162,14 +168,17 @@ async function makePlan(state) {
   const blocked = stores.some(store => summaries[store].blocked);
   const scheduled = stores.reduce((sum, store) => sum + (blocked ? 0 : schedules[store].objects), 0);
   Object.assign(report.counts, { scheduled, remaining: scheduled });
+  const directory_cleanup = await writeRetainedDirectories(db, retainedDirectoryPath(directory));
   const active_authority = await closePins();
   const approval = { type: approvalType, code, target, generation: active.version, selection: args.selection,
-    reason: args.reason, evidence_sha256: digest(evidence.evidence), schedules, blocked };
+    reason: args.reason, evidence_sha256: digest(evidence.evidence), schedules, directory_cleanup, blocked };
   await lock.assertOwned();
   const filename = await save(directory, "plan.json", { approval, approved_sha256: digest(approval), active_authority, summaries });
-  return { status: blocked ? "blocked" : scheduled ? "planned" : "verified_no_op",
+  const status = scheduled || directory_cleanup.directories ? "planned" : "verified_no_op";
+  return { status: blocked ? "blocked" : status,
     plan: filename, approved_sha256: digest(approval), preservation: path.join(directory, "preservation.json"),
-    schedules: stores.map(store => schedulePath(directory, store)), summaries, active_authority };
+    schedules: stores.map(store => schedulePath(directory, store)), summaries, active_authority,
+    directory_cleanup: { ...directory_cleanup, inventory: retainedDirectoryPath(directory) } };
 }
 
 async function loadSettlement(filename, originalSha, store, journalSha, job) {
@@ -210,6 +219,9 @@ async function loadOriginal(state) {
   requireThat(!approval.blocked && approval.generation === active.version && equal(approval.target, target) &&
     equal(approval.code, code) && digest(evidence.evidence) === approval.evidence_sha256,
   "Original plan is blocked or the reviewed target, code, or evidence has changed");
+  requireThat(approval.directory_cleanup?.mutation_authorised === false &&
+    await fileHash(retainedDirectoryPath(originalDirectory)) === approval.directory_cleanup.sha256,
+  "The reviewed Dropbox directory inventory is missing or changed");
   const revalidateDropboxBeforeR2 = args.stage === "r2" && args.mode !== "verify";
   await loadSchedule(db, args.stage, schedulePath(originalDirectory, args.stage), approval.schedules[args.stage],
     approval.selection, evidence);
@@ -316,11 +328,13 @@ async function apply(state, header, previous, r2VerifySha) {
     }
     await refreshInventory(state, store, "verify_physical_absence");
     assertAbsent(db, store);
+    const directory_cleanup = store === "dropbox" ? await reportRetainedDirectories(db, directory) : null;
     const active_authority = await closePins();
     await lock.assertOwned();
     await journal.append("completed", { sequence, active_authority, deleted: report.counts.deleted,
-      already_absent: report.counts.already_absent });
-    return { status: "applied", journal: filename, active_authority };
+      already_absent: report.counts.already_absent, directory_cleanup });
+    const status = directory_cleanup?.directories ? "applied_with_retained_directories" : "applied";
+    return { status, journal: filename, active_authority, directory_cleanup };
   } catch (error) {
     await journal.append("interrupted", { sequence, uncertain: report.counts.uncertain }).catch(() => {});
     throw error;
@@ -335,13 +349,15 @@ async function verify(state, previous, r2VerifySha) {
   await refreshInventory(state, store);
   assertAbsent(db, store);
   Object.assign(report.counts, reconcile(db, store, true));
+  const directory_cleanup = store === "dropbox" ? await reportRetainedDirectories(db, directory) : null;
   const active_authority = await closePins();
-  const status = approval.schedules[store].objects === 0 ? "verified_no_op" : "verified";
+  let status = approval.schedules[store].objects === 0 ? "verified_no_op" : "verified";
+  if (directory_cleanup?.directories) status = "verified_with_retained_directories";
   const receipt = { type: verifyType, status, stage: store, target, original_approved_sha256: args["approved-sha256"],
-    journal_sha256: previous?.sha256 ?? null, r2_verify_sha256: r2VerifySha, active_authority };
+    journal_sha256: previous?.sha256 ?? null, r2_verify_sha256: r2VerifySha, active_authority, directory_cleanup };
   await lock.assertOwned();
   const file = await save(directory, "verify.json", { approval: receipt, approved_sha256: digest(receipt) });
-  return { status, verification: file, verification_sha256: digest(receipt), active_authority };
+  return { status, verification: file, verification_sha256: digest(receipt), active_authority, directory_cleanup };
 }
 
 async function executeLocked(state) {
@@ -461,7 +477,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     exitCode = result.status === "blocked" ? 2 : 0;
     const summary = { status: result.status, directory, report: reportFile, plan: result.plan,
       approved_sha256: result.approved_sha256, recovery_plan: result.recovery_plan, journal: result.journal,
-      verification: result.verification, verification_sha256: result.verification_sha256 };
+      verification: result.verification, verification_sha256: result.verification_sha256,
+      directory_cleanup: result.directory_cleanup };
     report.output({ event: "result", ...summary, exit_code: exitCode });
     console.log(JSON.stringify(summary));
   } catch (error) {

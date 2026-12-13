@@ -47,6 +47,8 @@ jq -c --arg key "$legacy_key" 'select(.key == $key) | .identity' "$schedule" \
 
 Use `--backup-state` to select the generation-qualified v2 checkpoint tree, including any v2-only prune-audit objects inside it. The shared unqualified prune-audit path is used by normal backup and stays outside the schedule. Unqualified historical state and other ambiguous or shared paths stay outside this operation. Use `--legacy-binding-packs` to include legacy pack objects; generation-qualified pack subtrees, including the complete active v3 subtree, are excluded. Keep all archives outside the selected deletion targets. Dropbox's deleted-file recovery period carries no preservation authority.
 
+Review each R2 marker by its exact key. For example, `history/v2` and `history/v2/` are different keys and require separate marker rules when both exist. A marker at the optional shared binding pack boundary still requires exact per-target ownership evidence.
+
 ## Review, apply and verify
 
 The command prints a compact JSON result on stdout and reports progress and the run directory on stderr. Use the paths emitted by the command. An inventory with unresolved ownership or preservation returns exit status 2 and retains its candidate schedules. Resolve the findings and issue a fresh PLAN.
@@ -74,9 +76,13 @@ node "$retire" verify --work-dir "$work" --plan "$plan" --approved-sha256 "$plan
   --stage dropbox --r2-verify "$r2_verify" --r2-verify-sha256 "$r2_verify_sha"
 ```
 
-Each execution reference confirms the reviewed digest and target, current admission, durable preservation and exclusion of legacy operations. Review counts and bytes by namespace and object class in the plan, and retain both exact JSONL schedules locally. With an empty stage, proceed directly to independent VERIFY. A completely absent selection produces `verified_no_op` and needs no APPLY in either target.
+Each execution reference confirms the reviewed digest and target, current admission, durable preservation and exclusion of legacy operations. Review counts and bytes by namespace and object class in the plan, and retain both exact JSONL schedules and `dropbox-retained-directories.jsonl` locally. With an empty file/object schedule, proceed directly to independent VERIFY. A completely absent selection produces `verified_no_op` and needs no APPLY in either target.
 
-R2 uses strictly validated LIST pages of up to 1,000 objects and one multi-object delete per batch of up to 1,000 exact keys. Each batch requires full per-key acknowledgement. The selected inventory is listed before mutation and after deletion, and independent VERIFY lists again. Per-object HEAD is unnecessary for those objects. For Dropbox, the tool uses the existing backup OAuth configuration with the provider's paginated file listing and exact revision-guarded batch API. A batch carries up to 1,000 paths and typically costs one launch and one or more status requests. Only files are scheduled. Empty Dropbox directories can remain, and normal provider deleted-file retention applies. SQLite spools inventories to disk and streams schedules and journal replay. Reserve space for the original and recovery schedules, the journal and scratch inventories. Retain failure scratch data for diagnosis.
+R2 uses strictly validated LIST pages of up to 1,000 objects and one multi-object delete per batch of up to 1,000 exact keys. Each batch requires full per-key acknowledgement. Each inventory combines the slash-delimited LIST with one exact HEAD for the bare key of each selected namespace. The same inventory runs before mutation, during recovery, after deletion and during independent VERIFY.
+
+Dropbox uses the existing backup OAuth configuration with paginated inventory and exact revision-guarded file batches of up to 1,000 paths. The plan digest binds the separate directory inventory and records `directory_cleanup.mutation_authorised: false`. Dropbox folder deletion is recursive and rclone's Dropbox backend checks emptiness in a separate request before calling it. The tool leaves directories intact. The manifest lists observed paths and IDs, including dedicated v2 namespace roots, and excludes the shared pack parent and protected generation-qualified subtrees. APPLY and independent VERIFY write fresh directory manifests. When directories remain, the Dropbox statuses are `applied_with_retained_directories` and `verified_with_retained_directories`.
+
+SQLite spools inventories to disk and streams schedules and journal replay. Reserve space for the original and recovery schedules, directory inventories, journal and scratch inventories. Retain failure scratch data for diagnosis.
 
 ## Recover an interrupted stage
 

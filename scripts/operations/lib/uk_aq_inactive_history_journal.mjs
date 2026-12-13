@@ -21,7 +21,7 @@ export async function createSpool(filename) {
   const db = new DatabaseSync(filename);
   // Scratch only. The schedules and append-only journal own recovery.
   db.exec("PRAGMA cache_size=-16384; PRAGMA synchronous=OFF; PRAGMA temp_store=FILE");
-  for (const table of ["approved", "observed"]) db.exec(entries.replace("%table%", table));
+  for (const table of ["approved", "observed", "directories"]) db.exec(entries.replace("%table%", table));
   return db;
 }
 
@@ -41,25 +41,34 @@ function insertRows(db, table, rows) {
 
 export async function inventory({ db, store, transport, selection, evidence, progress, freshPlan }) {
   db.prepare("DELETE FROM observed WHERE store=?").run(store);
+  if (store === "dropbox") db.exec("DELETE FROM directories");
   for (const scope of selectedScopes(selection)) {
-    let rows = [];
+    const batches = { observed: [], directories: [] };
     for await (const identity of transport[store].list(scope)) {
       const { key, size } = identity;
-      const kind = classify(scope, key);
+      const directory = store === "dropbox" && identity.type === "directory";
+      const kind = directory ? "directory" : classify(scope, key, store);
       if (kind === "protected") continue;
-      const rule = freshPlan ? evidence.ruleFor(store, scope.name, kind, key) : null;
+      const rule = freshPlan && !directory ? evidence.ruleFor(store, scope.name, kind, key) : null;
       const ownership = rule?.key === key && rule.ownership_reference && rule.identity_sha256 === digest(identity)
         ? `reviewed:${rule.id}` : null;
+      const table = directory ? "directories" : "observed";
+      const rows = batches[table];
       rows.push({ store, key, namespace: scope.name, kind, identity, rule: rule?.id ?? null, ownership });
-      progress.inventoried_objects++;
-      progress.inventoried_bytes += size;
+      if (directory) progress.inventoried_directories++;
+      else {
+        progress.inventoried_objects++;
+        progress.inventoried_bytes += size;
+      }
       if (rows.length === spoolBatch) {
-        insertRows(db, "observed", rows);
-        rows = [];
+        insertRows(db, table, rows);
+        rows.length = 0;
         await yieldToEvents();
       }
     }
-    if (rows.length) insertRows(db, "observed", rows);
+    for (const [table, rows] of Object.entries(batches)) {
+      if (rows.length) insertRows(db, table, rows);
+    }
   }
 }
 
@@ -106,6 +115,17 @@ export async function writeSchedule(db, store, filename, recovery = false) {
   const query = recovery
     ? `SELECT a.* FROM approved a JOIN observed o USING(store,key) WHERE a.store=? ORDER BY a.key`
     : "SELECT * FROM observed WHERE store=? ORDER BY key";
+  const { sha256, count, bytes } = await writeRows(filename, db.prepare(query).iterate(store));
+  return { sha256, objects: count, bytes };
+}
+
+export async function writeRetainedDirectories(db, filename) {
+  const rows = db.prepare("SELECT * FROM directories ORDER BY key").iterate();
+  const { sha256, count } = await writeRows(filename, rows);
+  return { mutation_authorised: false, reason: "no_atomic_empty_directory_delete", sha256, directories: count };
+}
+
+async function writeRows(filename, rows) {
   const hash = createHash("sha256");
   const file = await open(filename, "wx", 0o600);
   let count = 0, bytes = 0, pending = [];
@@ -116,7 +136,7 @@ export async function writeSchedule(db, store, filename, recovery = false) {
     pending = [];
   };
   try {
-    for (const row of db.prepare(query).iterate(store)) {
+    for (const row of rows) {
       pending.push(JSON.stringify(scheduleRow(row)) + "\n");
       bytes += row.size;
       count++;
@@ -125,7 +145,7 @@ export async function writeSchedule(db, store, filename, recovery = false) {
     if (pending.length) await flush();
     await file.sync();
   } finally { await file.close(); }
-  return { sha256: hash.digest("hex"), objects: count, bytes };
+  return { sha256: hash.digest("hex"), count, bytes };
 }
 
 // Only complete newline-terminated records have authority. On an interrupted
@@ -164,7 +184,7 @@ export async function loadSchedule(db, store, filename, expected, selection, evi
   const file = await scanLines(filename, row => {
     const scope = scopes.get(row.namespace);
     requireThat(row.store === store && scope && row.identity?.key === row.key && Number.isSafeInteger(row.identity.size) &&
-      row.identity.size >= 0 && row.kind === classify(scope, row.key) && row.kind !== "protected" &&
+      row.identity.size >= 0 && row.kind === classify(scope, row.key, store) && row.kind !== "protected" &&
       row.rule && row.rule === evidence.ruleFor(store, row.namespace, row.kind, row.key)?.id &&
       (row.namespace !== "binding_packs" || row.ownership),
     `Invalid approved schedule row: ${row.key}`);
@@ -181,7 +201,14 @@ export async function loadSchedule(db, store, filename, expected, selection, evi
     `Approved ${store} schedule content does not match the reviewed digest`);
 }
 
+function assertNoDirectoryReplacement(db, store) {
+  if (store !== "dropbox") return;
+  const replacement = db.prepare("SELECT d.key FROM directories d JOIN approved a USING(store,key) LIMIT 1").get();
+  requireThat(!replacement, `Selected Dropbox file was replaced by a directory: ${replacement?.key}`);
+}
+
 export function reconcile(db, store, recovering) {
+  assertNoDirectoryReplacement(db, store);
   const drift = db.prepare(`SELECT o.key, CASE WHEN a.key IS NULL THEN 'new' WHEN a.state='deleted'
     THEN 'confirmed_deleted_but_present' ELSE 'changed' END AS issue
     FROM observed o LEFT JOIN approved a USING(store,key) WHERE o.store=?
@@ -197,6 +224,7 @@ export function reconcile(db, store, recovering) {
 }
 
 export function assertAbsent(db, store) {
+  assertNoDirectoryReplacement(db, store);
   const rows = db.prepare("SELECT key FROM observed WHERE store=? ORDER BY key LIMIT 20").all(store);
   requireThat(!rows.length, `Selected ${store} storage is still present: ${rows.map(row => row.key).join(", ")}`);
 }
