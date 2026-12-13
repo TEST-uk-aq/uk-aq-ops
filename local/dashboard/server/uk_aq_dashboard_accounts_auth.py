@@ -1,4 +1,4 @@
-"""Cryptographically verify Cloudflare Access for private local Accounts reads."""
+"""Cryptographically verify Cloudflare Access for private local dashboard reads."""
 
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def _get_jwks_client(issuer: str) -> Any:
         return _jwks_client
 
 
-def _verify_personal_access_jwt(assertion: str, issuer: str, audience: str) -> None:
+def _verify_personal_access_jwt(assertion: str, issuer: str, audience: str, *, exclusive_audience: bool = False) -> None:
     try:
         header = jwt.get_unverified_header(assertion)
     except (PyJWTError, TypeError, ValueError):
@@ -170,6 +170,9 @@ def _verify_personal_access_jwt(assertion: str, issuer: str, audience: str) -> N
     except (PyJWTError, TypeError, ValueError, OverflowError):
         raise _access_error("ACCESS_JWT_INVALID") from None
 
+    if exclusive_audience and claims["aud"] not in (audience, [audience]):
+        raise _access_error("ACCESS_JWT_INVALID")
+
     # Cloudflare's service-token application JWT has an empty subject and a
     # common_name; a personal identity token has a non-empty subject and the
     # identity-provider-verified email claim. Reject service shape explicitly.
@@ -190,7 +193,7 @@ def _verify_personal_access_jwt(assertion: str, issuer: str, audience: str) -> N
         raise _access_error("ACCESS_PERSONAL_IDENTITY_REQUIRED")
 
 
-def authorize_accounts_request(handler: Any) -> None:
+def authorize_accounts_request(handler: Any, *, exclusive_audience: bool = False) -> None:
     """Require a personal JWT for this local Access application on every call."""
     if jwt is None:
         raise _access_error("ACCESS_JWT_DEPENDENCY_MISSING", HTTPStatus.SERVICE_UNAVAILABLE)
@@ -211,4 +214,4 @@ def authorize_accounts_request(handler: Any) -> None:
     ):
         raise _access_error("ACCESS_ASSERTION_MISSING_OR_MALFORMED")
 
-    _verify_personal_access_jwt(assertion, issuer, audience)
+    _verify_personal_access_jwt(assertion, issuer, audience, exclusive_audience=exclusive_audience)

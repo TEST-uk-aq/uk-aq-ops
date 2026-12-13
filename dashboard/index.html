@@ -7,6 +7,7 @@
     <link rel="icon" type="image/png" href="assets/favicon.png" />
     <link rel="stylesheet" href="assets/media.css" />
     <link rel="stylesheet" href="assets/accounts.css" />
+    <link rel="stylesheet" href="assets/billing.css" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -1872,6 +1873,9 @@
           >
             Accounts &amp; Subscriptions
           </button>
+          <button class="mode-switch-btn" type="button" data-mode="billing" role="tab" aria-selected="false" hidden>
+            Billing
+          </button>
         </div>
       </header>
 
@@ -1914,11 +1918,15 @@
       >
         Accounts &amp; Subscriptions
       </button>
+      <button class="dashboard-page-switcher__button" type="button" data-mode="billing" aria-selected="false" hidden>
+        Billing
+      </button>
     </nav>
 
     <script src="assets/config.js"></script>
     <script src="assets/media.js"></script>
     <script src="assets/accounts.js"></script>
+    <script src="assets/billing.js"></script>
     <script>
       const DEFAULT_CONFIG = {
         envName: "local",
@@ -1992,6 +2000,8 @@
       const modeOperationsBottomBtn = document.getElementById("mode-operations-bottom");
       const modeMediaBottomBtn = document.getElementById("mode-media-bottom");
       const modeAccountsBottomBtn = document.getElementById("mode-accounts-bottom");
+      const localBilling = runtimeConfig.localBilling === true;
+      const billingModeButtons = document.querySelectorAll('button[data-mode="billing"]');
       const DASHBOARD_REFRESH_INGEST_STORAGE_KEY = "uk_aq_dashboard_refresh_ingest_seconds";
       const DASHBOARD_REFRESH_OPERATIONS_STORAGE_KEY = "uk_aq_dashboard_refresh_operations_seconds";
       const DAILY_TASK_RUNS_MODE_STORAGE_KEY = "ukAqDashboard.operations.dailyTaskRuns.mode";
@@ -2003,12 +2013,13 @@
         "finished_failed",
         "duration",
       ]);
-      const DASHBOARD_MODES = new Set(["ingest", "operations", "media", "accounts"]);
+      const DASHBOARD_MODES = new Set(["ingest", "operations", "media", "accounts", "billing"]);
       const DASHBOARD_MODE_PATHS = Object.freeze({
         ingest: "/ingest",
         operations: "/ops",
         media: "/media",
         accounts: "/accounts",
+        billing: "/billing",
       });
       const DASHBOARD_PATH_MODES = new Map(
         Object.entries(DASHBOARD_MODE_PATHS).map(([mode, path]) => [path, mode])
@@ -2065,6 +2076,7 @@
         operations: null,
         media: null,
         accounts: null,
+        billing: null,
       };
       const modeIsLoading = {
         ingest: false,
@@ -3050,7 +3062,7 @@
       function startRefreshTimer() {
         clearRefreshTimer();
         // Private subscriber data is refreshed explicitly within its own page.
-        if (activeMode === "accounts" || !isPageActive()) {
+        if (["accounts", "billing"].includes(activeMode) || !isPageActive()) {
           return;
         }
         const refreshSeconds = getActiveRefreshSeconds();
@@ -6948,6 +6960,11 @@
           modeMediaBottomBtn.classList.toggle("is-active", isActive);
           modeMediaBottomBtn.setAttribute("aria-selected", isActive ? "true" : "false");
         }
+        billingModeButtons.forEach((button) => {
+          button.hidden = !localBilling;
+          button.classList.toggle("is-active", activeMode === "billing");
+          button.setAttribute("aria-selected", String(activeMode === "billing"));
+        });
         if (modeAccountsBottomBtn) {
           const isActive = activeMode === "accounts";
           modeAccountsBottomBtn.classList.toggle("is-active", isActive);
@@ -7076,6 +7093,10 @@
         applyModeSwitchUi();
         showModeContainer(activeMode);
         clearOperationsDropboxPollTimer();
+        if (activeMode === "billing") {
+          window.UKAQBillingDashboard.mount(getModeContainer("billing"), localBilling);
+          return;
+        }
         if (activeMode === "accounts") {
           const accountsContainer = getModeContainer("accounts");
           if (accountsContainer && window.UKAQAccountsDashboard) {
@@ -7220,6 +7241,9 @@
         if (activeMode === "accounts" && window.UKAQAccountsDashboard) {
           window.UKAQAccountsDashboard.unmount();
         }
+        if (activeMode === "billing") {
+          window.UKAQBillingDashboard.unmount();
+        }
         activeMode = mode;
         startRefreshTimer();
         void loadCurrentMode({ forceRefresh: false, modeSwitch: true });
@@ -7258,9 +7282,11 @@
         modeAccountsBottomBtn.addEventListener("click", () => activateMode("accounts"));
       }
 
+      billingModeButtons.forEach((button) => button.addEventListener("click", () => activateMode("billing")));
+
       applyModeSwitchUi();
       startRefreshTimer();
-      if (isPageActive() || activeMode === "accounts") {
+      if (isPageActive() || ["accounts", "billing"].includes(activeMode)) {
         void loadCurrentMode({ forceRefresh: false });
       }
     </script>

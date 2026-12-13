@@ -4413,7 +4413,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        if urlparse(self.path).path == '/api/media/d1-usage':
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/billing" or parsed.path.startswith("/api/billing/"):
+            from uk_aq_dashboard_billing import serve_billing_request
+
+            serve_billing_request(self, parsed)
+            return False
+        if parsed.path == '/api/media/d1-usage':
             from uk_aq_dashboard_media_d1_usage import serve_d1_usage
             # Authenticate all methods before the optional bearer gate, Media
             # forwarding and compatibility/MySQL caches, including localhost.
@@ -4421,7 +4427,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return False
         from uk_aq_dashboard_accounts import is_accounts_path, serve_accounts_request
 
-        if is_accounts_path(urlparse(self.path).path):
+        if is_accounts_path(parsed.path):
             # Intercept every HTTP method before optional upstream bearer auth,
             # Media facade dispatch, MySQL products or existing cache handlers.
             serve_accounts_request(self, _postgrest_headers)
@@ -4459,6 +4465,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "/ops/": "/ops",
                 "/media/": "/media",
                 "/accounts/": "/accounts",
+                "/billing/": "/billing",
             }
             if parsed.path in dashboard_redirects:
                 location = dashboard_redirects[parsed.path]
@@ -4469,7 +4476,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 return
-            if parsed.path in ("/", "/index.html", "/ingest", "/ops", "/media", "/accounts"):
+            if parsed.path in ("/", "/index.html", "/ingest", "/ops", "/media", "/accounts", "/billing"):
                 self._serve_html()
                 return
             if parsed.path == "/favicon.ico":
@@ -4600,6 +4607,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(asset_path.read_bytes())
+        if safe_relative == "config.js":
+            # Advertise the delivery capability only from the local backend.
+            # Keep the shared on-disk asset and hosted generator portable.
+            self.wfile.write(b"\nwindow.UKAQ_OPS_CONFIG.localBilling = true;\n")
 
     def _serve_dashboard(self, parsed) -> None:
         dispatch_cursor: Optional[datetime] = None

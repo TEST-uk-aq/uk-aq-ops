@@ -1,0 +1,8 @@
+{
+  "socket": "/absolute/path/to/TEST-mysql.sock",
+  "database": "uk_aq_gcp_billing_test",
+  "user": "uk_aq_gcp_billing_test_dash_ro",
+  "billing_account_id": "REVIEW-TEST00-ACCT00",
+  "password": "",
+  "resource_identities": []
+}

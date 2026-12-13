@@ -48,5 +48,119 @@ Set both values only in this checkout's `.env`; do not put them in browser
 configuration, shared code, committed templates, or `UK_AQ_OPS_ADMIN_HOSTNAME`.
 That existing hostname remains the hosted dashboard setting. Until both values
 are valid, private Accounts requests fail closed with
-`ACCOUNTS_AUTH_NOT_CONFIGURED`. The local listener, remotely managed Tunnel,
-hosted dashboard, and other local APIs do not use these settings.
+`ACCOUNTS_AUTH_NOT_CONFIGURED`. The Billing API also uses these settings. The local listener, remotely
+managed Tunnel and hosted dashboard have their own configuration.
+
+## Install Billing on the local TEST dashboard
+
+Run these steps from the local checkout of `TEST-uk-aq/uk-aq-ops` on the Pro
+as the user who runs the installed TEST dashboard. Billing uses the existing
+dashboard venv, local listener and personal-admin Access application.
+
+1. Install the existing dashboard requirements and create an owner-only
+   configuration file outside this checkout and synced storage.
+
+   ```bash
+   .venv/bin/python3 -m pip install -r local/dashboard/server/requirements.txt
+   billing_config_dir="$HOME/.config/uk-aq/dashboard-test"
+   install -d -m 700 "$billing_config_dir"
+   billing_config="$billing_config_dir/billing-reader.json"
+   if [ ! -e "$billing_config" ]; then
+     install -m 600 local/dashboard/billing-reader.example.json "$billing_config"
+   fi
+   chmod 600 "$billing_config"
+   ```
+
+2. Use the existing admin account through the Pro's actual MySQL Unix socket.
+   Substitute that socket path and the existing administrator name. Create the
+   reader once and copy its generated password directly into the private JSON.
+   If the dedicated account exists, use its existing credential after verifying
+   its grants.
+
+   ```bash
+   billing_socket='/absolute/path/to/the/installed/mysql.sock'
+   billing_admin='existing_mysql_administrator'
+   mysql --protocol=SOCKET --socket="$billing_socket" --user="$billing_admin" --password
+   ```
+
+   ```sql
+   CREATE USER 'uk_aq_gcp_billing_test_dash_ro'@'localhost' IDENTIFIED BY RANDOM PASSWORD;
+   ```
+
+   Exit that session and apply the dedicated grants.
+
+   ```bash
+   mysql --protocol=SOCKET --socket="$billing_socket" --user="$billing_admin" --password \
+     < ../TEST-uk-aq-schema/schemas/local_mysql/gcp_billing_dashboard_reader_grants_test.sql
+   mysql --protocol=SOCKET --socket="$billing_socket" \
+     --user=uk_aq_gcp_billing_test_dash_ro --password \
+     --database=uk_aq_gcp_billing_test \
+     --execute='SELECT DATABASE(), CURRENT_USER(), CURRENT_ROLE(); SHOW GRANTS;'
+   ```
+
+   Expect the TEST database, the dedicated `@localhost` reader, `NONE` for
+   current roles, global `USAGE` and exactly four table-level `SELECT` grants.
+   The API checks the same grant set, including mandatory role assignments.
+
+3. Put the actual socket, TEST billing account ID and reader password in the
+   private JSON. Keep its database and user as shown in the example. Review
+   complete resource tuples in the local TEST copy before allowing them to
+   appear in Billing. To find initial Cloud Run candidates, connect as the
+   dedicated reader to `uk_aq_gcp_billing_test` and run the following query
+   with the configured TEST billing account ID.
+
+   ```sql
+   SELECT DISTINCT project_id, resource_name, resource_global_name
+   FROM resource_daily_costs
+   WHERE billing_account_id = 'REPLACE_WITH_TEST_BILLING_ACCOUNT_ID'
+     AND service_description = 'Cloud Run'
+     AND project_id IS NOT NULL AND resource_name IS NOT NULL
+     AND resource_global_name LIKE '//run.googleapis.com/%'
+   ORDER BY project_id, resource_global_name, resource_name
+   LIMIT 128;
+   ```
+
+   Include the reviewed ordinary Cloud Run tuples required for the release,
+   including Snapshot and Communities for acceptance. Copy exact project,
+   short-name and global-name values into objects with keys `project_id`,
+   `resource_name` and `resource_global_name` in the JSON's
+   `resource_identities` list. An empty list keeps resource identities
+   withheld and retains all amounts. This is the dashboard's own review file.
+   Save updated allowlists atomically with owner-only permissions.
+
+4. Set `UK_AQ_DASHBOARD_BILLING_READER_CONFIG` in this TEST checkout's
+   `.env` to the literal absolute path to `billing-reader.json`. The dotenv
+   loader takes paths literally. Confirm `UK_AQ_ENV_NAME=test` and the
+   existing `UK_AQ_LOCAL_ACCOUNTS_ACCESS_ISSUER` and
+   `UK_AQ_LOCAL_ACCOUNTS_ACCESS_AUD` point to the local TEST Access
+   application. Restart the installed TEST LaunchAgent.
+
+   ```bash
+   launchctl kickstart -k "gui/$(id -u)/uk.co.ukaq.dashboard.test"
+   launchctl print "gui/$(id -u)/uk.co.ukaq.dashboard.test"
+   ```
+
+   Expect the installed TEST dashboard service to be running. Open
+   `/billing` on the existing Access-protected local TEST hostname. The
+   report and Collection reload controls read the local billing copy.
+
+### Real TEST acceptance
+
+Check direct navigation, reload and browser Back/Forward. Exercise current and
+previous months, rolling and custom dates, all history and both date bases.
+Reconcile the chart, all table pages and CSV to the same local MySQL facts and
+representative existing read-only MCP totals. The CSV separates summary,
+breakdown and cost-type records, with exact integer micros. Compare reviewed
+Snapshot and Communities resources at SKU level for 1–3 and 4–10 December
+2026 using the custom baseline. Check account coverage, observed zero rows,
+missing facts and corrections where present. Verify both Collection sources,
+watermarks, run history and next expected schedule. Exercise direct unsigned,
+forged, expired, service-token and wrong-audience denial, hosted Billing
+unavailability and the four existing dashboard pages. Confirm the dashboard
+reads cause no BigQuery query or collector activity.
+
+For rollback, restore the original tracked dashboard files from the pre-change
+snapshot into the active paths, remove the Billing setting from the TEST
+`.env`, and restart the same TEST LaunchAgent. If the reader was created for
+this rollout, the administrator can retire it with
+`DROP USER 'uk_aq_gcp_billing_test_dash_ro'@'localhost';`.

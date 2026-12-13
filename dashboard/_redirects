@@ -3,3 +3,5 @@
 /media/ /media 301
 /accounts/ /accounts 301
 /accounts /index.html 200
+/billing/ /billing 301
+/billing /index.html 200
