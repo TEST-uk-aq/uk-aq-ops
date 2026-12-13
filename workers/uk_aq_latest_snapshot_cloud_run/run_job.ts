@@ -31,19 +31,19 @@ const R2_TRANSFER = {
   successful_put_body_bytes: 0,
 };
 
-function r2HeadObject(options: Parameters<typeof headR2Object>[0]) {
+function r2HeadObject(options: { r2: typeof R2_CONFIG; key: string; accept_encoding_identity?: boolean }) {
   R2_TRANSFER.head_calls += 1;
   return headR2Object(options);
 }
 
-async function r2GetObject(options: Parameters<typeof getR2Object>[0]) {
+async function r2GetObject(options: { r2: typeof R2_CONFIG; key: string; accept_encoding_identity?: boolean }) {
   R2_TRANSFER.get_calls += 1;
   const object = await getR2Object(options);
   R2_TRANSFER.successful_get_body_bytes += object.body.byteLength;
   return object;
 }
 
-async function r2PutObject(options: Parameters<typeof putR2Object>[0]) {
+async function r2PutObject(options: { r2: typeof R2_CONFIG; key: string; body: Uint8Array; content_type?: string }) {
   R2_TRANSFER.put_calls += 1;
   const result = await putR2Object(options);
   R2_TRANSFER.successful_put_body_bytes += result.bytes;
