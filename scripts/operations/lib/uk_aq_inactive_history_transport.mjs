@@ -1,0 +1,356 @@
+import { createHash } from "node:crypto";
+import path from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+
+import {
+  isStrongR2Etag, r2DeleteObjects, r2GetObjectBounded, r2HeadObject, r2ListObjectsV2,
+} from "../../../workers/shared/r2_sigv4.mjs";
+import { assertSelectedBackupState, validateHierarchicalStateRoot } from "../../backup_r2/lib/hierarchical_backup_v2.mjs";
+import { normalizeTimeseriesBindingPackRootState } from "../../backup_r2/lib/hierarchical_timeseries_binding_pack_sync_v1.mjs";
+import { observationPruneAuditMonthShardKey } from "../../backup_r2/lib/observation_prune_audit.mjs";
+import { timeseriesBindingBackupPackRootKey, validateTimeseriesBindingBackupPackRootV1 } from "../../backup_r2/lib/timeseries_binding_backup_pack_v1.mjs";
+import { active, inactive, hashBytes, packParent, protectedPackPath, requireThat, safeKey, shaPattern } from "./uk_aq_inactive_history_scope.mjs";
+
+export const batchLimits = { r2: 1000, dropbox: 1000 };
+const bodyLimit = 64 * 1024 * 1024;
+const rootKey = active.observations_root_key;
+const latestKey = active.observations_timeseries_latest_key;
+const activePack = timeseriesBindingBackupPackRootKey(active.timeseries_binding_pack_prefix);
+const activeCheckpoint = active.backup_state_prefix + "/root.json";
+const legacyPack = timeseriesBindingBackupPackRootKey(packParent);
+
+export function r2Transport(r2, lock, progress) {
+  return {
+    async *list(scope) {
+      const prefix = scope.base + "/";
+      const tokens = new Set();
+      let previous = null;
+      let token = null;
+      do {
+        await lock.assertOwned();
+        const page = await r2ListObjectsV2({ r2, prefix, continuation_token: token, require_valid_listing: true,
+          on_attempt() { lock.assertHeld(); progress.r2_requests++; } });
+        lock.assertHeld();
+        requireThat(!page.next_token || !tokens.has(page.next_token), `Repeated R2 continuation token: ${prefix}`);
+        for (const { key, size, etag, last_modified } of page.entries) {
+          const ordered = Buffer.from(key);
+          requireThat(!previous || Buffer.compare(previous, ordered) < 0, `Duplicate or out-of-order R2 key: ${key}`);
+          previous = ordered;
+          if (!protectedPackPath(key)) yield { key, size, etag: `"${etag}"`, modified: last_modified };
+        }
+        token = page.next_token;
+        if (token) tokens.add(token);
+      } while (token);
+    },
+    async head(key, required = false) {
+      lock.assertHeld();
+      progress.r2_requests++;
+      const value = await r2HeadObject({ r2, key, accept_encoding_identity: true, assertHeld: lock.assertHeld });
+      lock.assertHeld();
+      if (!value.exists && !required) return null;
+      requireThat(value.exists && Number.isSafeInteger(value.bytes) && value.bytes >= 0 && isStrongR2Etag(value.etag) &&
+        Number.isFinite(Date.parse(value.last_modified)), `Missing or invalid retained R2 authority: ${key}`);
+      return { key, size: value.bytes, etag: value.etag, modified: value.last_modified };
+    },
+    async read(key, listing, max = bodyLimit) {
+      lock.assertHeld();
+      progress.r2_requests++;
+      const obj = await r2GetObjectBounded({ r2, key, max_bytes: max, signal: lock.signal, accept_encoding_identity: true });
+      lock.assertHeld();
+      requireThat(obj.bytes === listing.size && obj.etag === listing.etag, `R2 object changed during evidence read: ${key}`);
+      return obj.body;
+    },
+    async remove(rows) {
+      progress.r2_requests++;
+      const result = await r2DeleteObjects({ r2, keys: rows.map(row => row.key), assertHeld: lock.assertHeld, max_attempts: 1 });
+      const outcomes = new Map();
+      const expected = new Set(rows.map(row => row.key));
+      const put = (key, status) => {
+        requireThat(expected.has(key) && !outcomes.has(key), "R2 batch returned an unexpected or duplicate key");
+        outcomes.set(key, status);
+      };
+      for (const key of result.deleted_keys) put(key, { status: "deleted" });
+      for (const error of result.errors) put(error.key, { status: "failed", code: error.code });
+      requireThat(outcomes.size === rows.length && result.deleted_count === result.deleted_keys.length,
+        "R2 batch did not account for every key");
+      return rows.map(row => outcomes.get(row.key));
+    },
+  };
+}
+
+function dropboxHash(body) {
+  const result = createHash("sha256");
+  const block = 4 * 1024 * 1024;
+  for (let offset = 0; offset < body.length; offset += block) {
+    result.update(createHash("sha256").update(body.subarray(offset, offset + block)).digest());
+  }
+  return result.digest("hex");
+}
+
+async function responseBody(response, limit) {
+  requireThat(response.body, "Dropbox response body is missing");
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) return Buffer.concat(chunks, size);
+      size += chunk.value.length;
+      requireThat(size <= limit, "Dropbox response exceeds the byte limit");
+      chunks.push(chunk.value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally { reader.releaseLock(); }
+}
+
+export function dropboxTransport(destination, env, lock, progress) {
+  // These are the same account credentials and default namespace used by the
+  // history backup workflow's configured rclone remote.
+  const [app, secret, refresh] = ["DROPBOX_APP_KEY", "DROPBOX_APP_SECRET", "DROPBOX_REFRESH_TOKEN"].map(name => {
+    requireThat(env[name]?.trim(), `Missing required Dropbox configuration: ${name}`);
+    return env[name].trim();
+  });
+  const root = "/" + destination.slice(destination.indexOf(":") + 1);
+  const prefix = root.toLowerCase() + "/";
+  let token, expiresAt;
+  const request = async (url, options, consume, dispatch = false) => {
+    lock.assertHeld();
+    progress.dropbox_requests++;
+    const signal = AbortSignal.any([lock.signal, AbortSignal.timeout(45_000)]);
+    const response = await fetch(url, { method: "POST", redirect: "error", signal, ...options });
+    const result = await consume(response);
+    if (!dispatch) lock.assertHeld();
+    return result;
+  };
+  const json = async (response, limit = 16 * 1024 * 1024) =>
+    JSON.parse((await responseBody(response, limit)).toString("utf8"));
+  const access = async () => {
+    if (token && Date.now() < expiresAt) return token;
+    const value = await request("https://api.dropbox.com/oauth2/token", {
+      headers: { authorization: "Basic " + Buffer.from(app + ":" + secret).toString("base64") },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refresh }),
+    }, async response => {
+      if (response.ok) return json(response, 64 * 1024);
+      await response.body?.cancel();
+      throw new Error(`Dropbox OAuth failed (HTTP ${response.status})`);
+    });
+    requireThat(typeof value.access_token === "string" && value.access_token && Number.isFinite(value.expires_in) &&
+      value.expires_in > 0, "Dropbox returned an invalid access token response");
+    token = value.access_token;
+    expiresAt = Date.now() + Math.max(1000, (value.expires_in - 60) * 1000);
+    return token;
+  };
+  const rpc = async (route, params, { allowMissing = false, dispatch = false } = {}) => {
+    for (let attempt = 1; ; attempt++) {
+      const bearer = await access();
+      const result = await request("https://api.dropboxapi.com/2/" + route, {
+        headers: { authorization: "Bearer " + bearer, "content-type": "application/json" },
+        body: JSON.stringify(params),
+      }, async response => {
+        const status = response.status;
+        if (response.ok || (status === 409 && (allowMissing || route === "files/delete_batch/check"))) return { status, value: await json(response) };
+        const retryAfter = Number(response.headers.get("retry-after"));
+        await response.body?.cancel();
+        return { status, retryAfter };
+      }, dispatch);
+      if (result.status === 200) return result.value;
+      const error = result.value?.error;
+      if (allowMissing && error?.[".tag"] === "path" && error.path?.[".tag"] === "not_found") return null;
+      if (route === "files/delete_batch/check" && result.status === 409 && error?.[".tag"] === "invalid_async_job_id") {
+        throw Object.assign(new Error("Dropbox no longer recognises the recorded delete job ID"), { code: "DROPBOX_JOB_UNAVAILABLE" });
+      }
+      if (!dispatch && attempt <= 3 && [401, 429, 500, 502, 503, 504].includes(result.status)) {
+        if (result.status === 401) token = null;
+        await pause(Math.min(30, Math.max(1, result.retryAfter || attempt)) * 1000, undefined, { signal: lock.signal });
+        continue;
+      }
+      throw new Error(`Dropbox ${route} failed (HTTP ${result.status})`);
+    }
+  };
+  const identity = (file, expected = null) => {
+    const key = file?.path_lower?.slice(prefix.length);
+    requireThat(file?.[".tag"] === "file" && typeof file.path_lower === "string" && file.path_lower.startsWith(prefix) &&
+      safeKey(key) && key === key.toLowerCase() && (!expected || key === expected.toLowerCase()) &&
+      typeof file.id === "string" && file.id.startsWith("id:") && /^[a-f0-9]{9,}$/.test(file.rev) &&
+      Number.isSafeInteger(file.size) && file.size >= 0 && shaPattern.test(file.content_hash),
+    `Dropbox returned an invalid file identity: ${expected ?? key}`);
+    return { key, size: file.size, id: file.id, rev: file.rev, hash: file.content_hash };
+  };
+  const read = async (key, pin) => {
+    const bearer = await access();
+    const arg = JSON.stringify({ path: root + "/" + key }).replace(/[^\x20-\x7e]/g, c =>
+      "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+    return request("https://content.dropboxapi.com/2/files/download", {
+      headers: { authorization: "Bearer " + bearer, "dropbox-api-arg": arg },
+    }, async response => {
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`Dropbox evidence read failed (HTTP ${response.status}): ${key}`);
+      }
+      const returned = identity(JSON.parse(response.headers.get("dropbox-api-result")), key);
+      requireThat(returned.id === pin.id && returned.rev === pin.rev && returned.size === pin.size &&
+        returned.hash === pin.hash && pin.size <= bodyLimit, `Dropbox changed during evidence read: ${key}`);
+      const body = await responseBody(response, bodyLimit);
+      requireThat(body.length === pin.size && dropboxHash(body) === pin.hash, `Dropbox evidence bytes failed verification: ${key}`);
+      return body;
+    });
+  };
+
+  const listAt = async function* (base, recursive) {
+    const tokens = new Set();
+    await lock.assertOwned();
+    let page = await rpc("files/list_folder", { path: root + "/" + base, recursive, include_deleted: false,
+      include_mounted_folders: true, limit: 2000 }, { allowMissing: true });
+    if (!page) return;
+    for (;;) {
+      const cursor = page?.cursor;
+      requireThat(Array.isArray(page?.entries) && typeof page.has_more === "boolean" &&
+        typeof cursor === "string" && cursor.length && !tokens.has(cursor), `Incomplete or repeated Dropbox listing page: ${base}`);
+      tokens.add(cursor);
+      for (const entry of page.entries) {
+        const key = entry.path_lower?.slice(prefix.length);
+        requireThat(entry.path_lower?.startsWith(prefix + base + "/") && safeKey(key) &&
+          (recursive || !key.slice(base.length + 1).includes("/")),
+        `Dropbox listing returned a path outside its requested scope: ${base}`);
+        if (!protectedPackPath(key)) yield entry;
+      }
+      if (!page.has_more) return;
+      await lock.assertOwned();
+      page = await rpc("files/list_folder/continue", { cursor });
+    }
+  };
+  const deleteOutcomes = (value, rows) => {
+    requireThat(value?.[".tag"] === "complete" && Array.isArray(value.entries) &&
+      value.entries.length === rows.length, "Dropbox batch job did not account for all scheduled files");
+    return value.entries.map((entry, index) => {
+      const row = rows[index];
+      if (entry?.[".tag"] === "failure") {
+        requireThat(typeof entry.failure?.[".tag"] === "string", "Dropbox returned malformed failure evidence");
+        return { status: "failed", code: entry.failure[".tag"] };
+      }
+      requireThat(entry?.[".tag"] === "success", "Dropbox returned an unknown deletion result");
+      const removed = identity(entry.success?.metadata, row.key);
+      requireThat(removed.id === row.id && removed.rev === row.rev && removed.size === row.size &&
+        removed.hash === row.hash, `Dropbox deletion acknowledgement changed identity: ${row.key}`);
+      return { status: "deleted" };
+    });
+  };
+  return {
+    async rootIdentity() {
+      const folder = await rpc("files/get_metadata", { path: root });
+      requireThat(folder?.[".tag"] === "folder" && folder.path_lower === root.toLowerCase() &&
+        typeof folder.id === "string" && folder.id.startsWith("id:"), "Invalid configured Dropbox mirror folder");
+      return { root: destination, folder_id: folder.id };
+    },
+    async *list(scope) {
+      const shared = scope.name === "binding_packs";
+      for await (const entry of listAt(scope.base, !shared)) {
+        if (entry[".tag"] === "file") yield identity(entry);
+        else {
+          requireThat(entry[".tag"] === "folder", "Unexpected non-file Dropbox listing entry");
+          if (shared) {
+            const base = entry.path_lower.slice(prefix.length);
+            for await (const child of listAt(base, true)) {
+              if (child[".tag"] === "file") yield identity(child);
+              else requireThat(child[".tag"] === "folder", "Unexpected non-file Dropbox listing entry");
+            }
+          }
+        }
+      }
+    },
+    async head(key, required = false) {
+      const file = await rpc("files/get_metadata", { path: root + "/" + key }, { allowMissing: true });
+      if (!file && !required) return null;
+      return identity(file, key);
+    },
+    read,
+    async poll(job, rows) {
+      const deadline = performance.now() + 120_000;
+      do {
+        await lock.assertOwned();
+        const value = await rpc("files/delete_batch/check", { async_job_id: job });
+        if (value?.[".tag"] === "in_progress") {
+          await pause(1000, undefined, { signal: lock.signal });
+          continue;
+        }
+        if (value?.[".tag"] === "failed") {
+          throw Object.assign(new Error("Dropbox reported a terminal batch failure"), { code: "DROPBOX_JOB_UNAVAILABLE" });
+        }
+        return deleteOutcomes(value, rows);
+      } while (performance.now() < deadline);
+      throw new Error("Dropbox delete batch is still pending; use recovery to check its recorded job ID");
+    },
+    async remove(rows, onJob) {
+      const value = await rpc("files/delete_batch", {
+        entries: rows.map(row => ({ path: root + "/" + row.key, parent_rev: row.rev })),
+      }, { dispatch: true });
+      if (value?.[".tag"] === "complete") return deleteOutcomes(value, rows);
+      const job = value?.async_job_id;
+      requireThat(value?.[".tag"] === "async_job_id" && typeof job === "string" && job.length > 0 && job.length <= 4096,
+        "Dropbox batch launch returned no usable job ID");
+      await onJob(job);
+      lock.assertHeld();
+      return this.poll(job, rows);
+    },
+  };
+}
+
+const r2Pins = [[rootKey, true], [latestKey, true], [active.observations_publication_state_key, false],
+  [active.backup_inventory_prefix + "/root.json", false],
+  [active.timeseries_binding_index_prefix + "/_manifests/root.json", false], [activePack, false]];
+const dropboxPins = [[activeCheckpoint, true], [rootKey, true], [latestKey, true], [activePack, false]];
+
+export async function activePins(transport) {
+  const gather = async (store, keys) => {
+    const values = [];
+    // Small fixed number of scoped requests. Dropbox token refresh stays serial.
+    for (const [key, required] of keys) values.push(await transport[store].head(key, required));
+    return values;
+  };
+  return { r2: await gather("r2", r2Pins), dropbox: await gather("dropbox", dropboxPins) };
+}
+
+export async function validateRetainedBackup({ dropbox, r2 }, pins, selection) {
+  const [checkpointPin, rootPin, latestPin, packPin] = pins.dropbox;
+  const backup = validateHierarchicalStateRoot(JSON.parse(await dropbox.read(activeCheckpoint, checkpointPin)),
+    active.backup_state_prefix, active);
+  assertSelectedBackupState(active, backup);
+  const root = JSON.parse(await dropbox.read(rootKey, rootPin));
+  const latest = backup.global_units.observations_timeseries_latest;
+  requireThat(shaPattern.test(root.content_hash) && root.content_hash === backup.observations.processed_source_root_hash &&
+    latest?.verified === true && latest.source_relative_path === latestKey && latest.byte_size === latestPin.size &&
+    latest.processed_source_sha256 === hashBytes(await dropbox.read(latestKey, latestPin)),
+  "Dropbox checkpoint does not authenticate its own completed v3 observations root and latest");
+  const binding = normalizeTimeseriesBindingPackRootState(backup);
+  if (binding.verified) {
+    requireThat(packPin && binding.pack_root_relative_path === activePack && binding.pack_root_size === packPin.size,
+      "The v3 checkpoint's verified pack root is missing or changed");
+    const bytes = await dropbox.read(activePack, packPin);
+    const pack = validateTimeseriesBindingBackupPackRootV1(JSON.parse(bytes), { packPrefix: active.timeseries_binding_pack_prefix });
+    requireThat(binding.processed_pack_root_sha256 === hashBytes(bytes) && pack.source_root_hash === binding.processed_source_root_hash &&
+      pack.source_prefix === active.timeseries_binding_index_prefix, "The v3 Dropbox pack root contradicts its checkpoint");
+  } else if (packPin && selection.binding_packs) {
+    const pack = validateTimeseriesBindingBackupPackRootV1(JSON.parse(await dropbox.read(activePack, packPin)),
+      { packPrefix: active.timeseries_binding_pack_prefix });
+    requireThat(pack.source_prefix === active.timeseries_binding_index_prefix, "Retained Dropbox pack root has unexpected generation ownership");
+  }
+  const r2Pack = pins.r2.at(-1);
+  if (r2Pack && selection.binding_packs) {
+    const pack = validateTimeseriesBindingBackupPackRootV1(JSON.parse(await r2.read(activePack, r2Pack)),
+      { packPrefix: active.timeseries_binding_pack_prefix });
+    requireThat(pack.source_prefix === active.timeseries_binding_index_prefix, "Retained R2 pack root has unexpected generation ownership");
+  }
+  return { backed_up_observations_root: root.content_hash, checkpoint: checkpointPin,
+    shared_prune_audit_prefix: path.posix.dirname(path.posix.dirname(observationPruneAuditMonthShardKey("2000", "01"))) };
+}
+
+export async function legacyPackOwnership(transport, root) {
+  if (!root) return null;
+  const bytes = await transport.read(legacyPack, root);
+  const pack = validateTimeseriesBindingBackupPackRootV1(JSON.parse(bytes), { packPrefix: packParent });
+  requireThat(pack.source_prefix === inactive.timeseries_binding_index_prefix, "Legacy binding pack root has ambiguous generation ownership");
+  return { root_sha256: hashBytes(bytes), children: new Map(pack.ranges.map(range => [range.pack_relative_path, range])) };
+}
