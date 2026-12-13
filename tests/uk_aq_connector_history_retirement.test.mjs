@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { main, parseRetirementArgs } from "../scripts/operations/uk_aq_retire_connector_observation_history.mjs";
+import { collectDiagnostics, createOrigin, main, parseRetirementArgs } from "../scripts/operations/uk_aq_retire_connector_observation_history.mjs";
 import {
   applyRetirement, authenticateRetirementPlan, buildRetirementPlan, generation, verifyRetirement,
 } from "../scripts/operations/lib/uk_aq_connector_history_retirement.mjs";
@@ -74,7 +74,7 @@ async function fixture(t, { canonical = partitions, latest = canonical, extra = 
   t.after(async () => rm(archiveRoot, { recursive: true, force: true }));
   const journalDirectory = await mkdtemp(path.join(os.tmpdir(), "retirement-journal-"));
   t.after(async () => rm(journalDirectory, { recursive: true, force: true }));
-  const objects = new Map(), writes = [], controlTransitions = [];
+  const objects = new Map(), writes = [], controlTransitions = [], reads = [];
   const hooks = {};
   let owned = true;
   const json = payload => Buffer.from(JSON.stringify(payload, null, 2));
@@ -137,11 +137,23 @@ async function fixture(t, { canonical = partitions, latest = canonical, extra = 
     target: { endpoint: "https://fixture.invalid", bucket: "memory", region: "auto" },
     tracking: false,
     getOptional,
-    async get(key) { return await getOptional(key) ?? Promise.reject(missing(key)); },
-    async *list(prefix) {
+    async get(key) {
+      reads.push({ get: key });
+      return await getOptional(key) ?? Promise.reject(missing(key));
+    },
+    async *list(prefix, delimiter) {
+      reads.push({ list: prefix, delimiter });
+      const common = new Set();
       for (const key of [...objects.keys()].filter(key => key.startsWith(prefix)).sort()) {
-        const object = objects.get(key);
-        yield { key, size: object.body.length, etag: object.etag.slice(1, -1), last_modified: object.last_modified };
+        const slash = delimiter ? key.indexOf(delimiter, prefix.length) : -1;
+        if (slash !== -1) {
+          const common_prefix = key.slice(0, slash + 1);
+          if (!common.has(common_prefix)) yield { common_prefix };
+          common.add(common_prefix);
+        } else {
+          const object = objects.get(key);
+          yield { key, size: object.body.length, etag: object.etag.slice(1, -1), last_modified: object.last_modified };
+        }
       }
     },
     async assertOwned() { assert.ok(owned, "original lock lost"); },
@@ -195,9 +207,32 @@ async function fixture(t, { canonical = partitions, latest = canonical, extra = 
     lockEvidence: { backend_pid: 123 }, ...options,
   });
   const journal = async envelope => (await readFile(journalPath(envelope), "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  return { archiveRoot, archive, origin, objects, set, state, writes, hooks, controlTransitions, build, verify, apply, journal, journalPath, recover,
+  return { archiveRoot, archive, origin, objects, set, state, writes, hooks, controlTransitions, reads, build, verify, apply, journal, journalPath, recover,
     loseLock: () => { owned = false; } };
 }
+
+test("R2 scoped listing validates delimiter pages and rejects contradictory counts", async t => {
+  const base = `${prefix}/day_utc=`;
+  const first = `${base}${janDay}/`;
+  const second = `${base}${otherDay}/`;
+  let invalid = false;
+  t.mock.method(globalThis, "fetch", async request => {
+    const params = new URL(request).searchParams;
+    assert.equal(params.get("prefix"), base);
+    assert.equal(params.get("delimiter"), "/");
+    const next = params.get("continuation-token") === "page2";
+    return new Response(`<ListBucketResult><Name>fixture</Name><Prefix>${base}</Prefix>
+      <KeyCount>${invalid ? 2 : 1}</KeyCount><IsTruncated>${!next}</IsTruncated>
+      <CommonPrefixes><Prefix>${next ? second : first}</Prefix></CommonPrefixes>
+      ${next ? "" : "<NextContinuationToken>page2</NextContinuationToken>"}</ListBucketResult>`);
+  });
+  const origin = createOrigin({ endpoint: "https://fixture.invalid", bucket: "fixture", region: "auto",
+    access_key_id: "fixture", secret_access_key: "fixture" }, false, {},
+  { assertOwned: async () => {}, assertHeld: () => {} }, collectDiagnostics(), "verify");
+  assert.deepEqual(await Array.fromAsync(origin.list(base, "/")), [{ common_prefix: first }, { common_prefix: second }]);
+  invalid = true;
+  await assert.rejects(Array.fromAsync(origin.list(base, "/")), /Invalid R2 admission listing/);
+});
 
 test("all dates and pollutants, last connector/day/month/year, and strict baseline compatibility", async t => {
   const f = await fixture(t);
@@ -229,13 +264,15 @@ test("inclusive dates and one pollutant preserve the same connector/day sibling"
   const plan = await f.build({ connector_id: 7, start_day: otherDay, end_day: otherDay, pollutants: ["pm25"] });
   assert.deepEqual(plan.report.blockers, []);
   assert.equal(plan.report.selected_canonical.length, 1);
+  assert.ok(plan.report.archive.objects.every(entry => entry.key.includes("/pollutant_code=pm25/")));
   assert.equal(plan.report.intended_puts[0].stage, "connector");
   assert.ok((await f.apply(plan)).ok);
   assert.ok((await f.verify(plan)).ok);
   assert.ok(f.objects.has(partitions[0].canonical_pollutant_manifest.key));
   assert.ok(f.objects.has(partitions[2].canonical_pollutant_manifest.key));
-  f.set(`${generation.core_prefix}/connectors.json`, "changed");
-  assert.equal((await f.verify(plan)).protected_inventory_preserved, false);
+  assert.ok(!f.reads.some(read => read.get?.includes(retainedDay) ||
+    (read.get?.startsWith(`${generation.observations_timeseries_index_prefix}/`) && !read.get.includes("pollutant_code=pm25")) ||
+    read.list?.startsWith(generation.core_prefix) || read.list?.includes(retainedDay)));
 });
 
 test("missing selected objects, index/canonical disagreement and physical orphans", async t => {
@@ -262,15 +299,13 @@ test("missing selected objects, index/canonical disagreement and physical orphan
   assert.ok((await f.verify(plan)).ok);
 });
 
-test("archive loss, retained corruption, empty generation, and invalid selector fail closed", async t => {
+test("archive loss, empty generation, and invalid selector fail closed", async t => {
   const f = await fixture(t);
   const key = partitions[1].file_intents[0].key;
   await rm(path.join(f.archiveRoot, key));
   const blocked = await f.build();
   assert.ok(blocked.report.archive.gaps.some(gap => gap.key === key));
   await assert.rejects(f.apply(blocked), /unresolved blockers/);
-  f.objects.delete(partitions[3].file_intents[0].key);
-  await assert.rejects(f.build(), /Retained canonical Parquet is missing/);
   const empty = await fixture(t, { canonical: [partitions[0]] });
   assert.ok((await empty.build()).report.blockers.some(blocker => blocker.reason === "empty_generation_not_supported"));
   for (const args of [
@@ -294,7 +329,8 @@ test("reviewed digest, approved target and revision, stale predecessor and expli
   await assert.rejects(f.apply(plan, { writerWorktreeSha256: "1".repeat(64) }), /target or writer revision differs/);
   await assert.rejects(f.apply(plan, { origin: { ...f.origin, target: { ...f.origin.target, bucket: "other" } } }),
     /target or writer revision differs/);
-  f.set(`${generation.timeseries_binding_index_prefix}/binding.json`, "intervening change");
+  const selected = plan.report.intended_deletes.find(entry => entry.kind === "exact_child");
+  f.objects.set(selected.key, { ...f.objects.get(selected.key), etag: '"different-selected-etag"' });
   await assert.rejects(f.apply(plan), /Stale approved plan/);
   assert.deepEqual(f.writes, []);
 });
@@ -367,10 +403,13 @@ test("immutable and unknown keys block deletion in both strict admission paths",
     `_exact_v2/timeseries_id=000000701/revision=${"a".repeat(64)}.json`);
   f.set(revision, "unreferenced revision");
   f.set(`${prefix}/day_utc=${janDay}/connector_id=7/pollutant_code=pm25/unfamiliar.json`, "unknown");
+  const alias = `${prefix}/day_utc=${janDay}/connector_id=07`;
+  f.set(`${alias}/manifest.json`, "ambiguous connector");
   const assertBlocked = async () => {
     const plan = await f.build();
     assert.ok(plan.report.blockers.some(item => item.key === revision && item.reason === "revisioned_index_key_unsupported"));
     assert.ok(plan.report.blockers.some(item => item.reason === "unsupported_selected_key"));
+    assert.ok(plan.report.blockers.some(item => item.key === `${alias}/` && item.reason === "unsupported_selected_connector_layout"));
     await assert.rejects(f.apply(plan), /unresolved blockers/);
   };
   await assertBlocked();
@@ -458,16 +497,17 @@ test("changed archive and ETag predecessor reject revalidation before the first 
   assert.deepEqual(f.writes, []);
 });
 
-test("protected inventory drift after publication blocks all physical cleanup", async t => {
+test("changed final retained references block physical cleanup", async t => {
   const f = await fixture(t);
   await f.state.acceptBaseline(null, await f.state.pin(), "b".repeat(64));
   f.origin.tracking = true;
   const plan = await f.build();
+  const changed = plan.report.intended_puts.find(entry => entry.stage === "day").key;
   f.hooks.afterPut = ({ key }) => {
-    if (key === latestKey) f.set(`${generation.timeseries_binding_pack_prefix}/pack.json`, "drifted pack");
+    if (key === latestKey) f.set(changed, "invalid changed parent");
   };
-  f.hooks.beforeDelete = () => assert.fail("cleanup must wait for protected inventory verification");
-  await assert.rejects(f.apply(plan), /protected inventory drift before cleanup/);
+  f.hooks.beforeDelete = () => assert.fail("cleanup must wait for scoped predecessor verification");
+  await assert.rejects(f.apply(plan), /JSON|manifest/i);
   assert.equal((await f.state.inspect()).value.state, "dirty");
   assert.equal((await f.journal(plan)).at(-1).stage, "pre_cleanup_verification");
 });
@@ -505,10 +545,10 @@ for (const tracking of [false, true]) {
         prior: await f.state.inspect(), settlement: "reviewed", scoped: true }), /canonical manifest outside the committed catalogue/);
     }
     const writes = f.writes.length;
-    const extraDay = buildHistoryV2DayManifestKey(prefix, "2026-04-05");
-    f.set(extraDay, f.objects.get(days[0].key).body);
-    await assert.rejects(f.recover(original), /protected inventory drift/);
-    f.objects.delete(extraDay);
+    const extra = `${prefix}/day_utc=2026-04-05/connector_id=7/pollutant_code=pm25/part-99999.parquet`;
+    f.set(extra, "unexpected selected object");
+    await assert.rejects(f.recover(original), /Unexpected scoped object/);
+    f.objects.delete(extra);
     const originalDay = f.objects.get(days[0].key);
     f.set(days[0].key, "different ancestor bytes");
     await assert.rejects(f.recover(original), /Scheduled cleanup identity changed/);
@@ -713,13 +753,19 @@ for (const allPollutants of [false, true]) {
     assert.deepEqual(plan.report.units.days, []);
     assert.ok(plan.report.deferred.length);
     assert.ok(plan.report.deletes.every(item => item.kind !== "parquet"));
+    const connectorBase = `${prefix}/day_utc=${otherDay}/connector_id=7`;
+    assert.deepEqual(Object.keys(plan.report.affected_listings), [allPollutants ? connectorBase : `${connectorBase}/pollutant_code=pm25`]);
+    if (!allPollutants) {
+      const annotated = await f.makePlan({ verification: { ...f.options.verification, diagnostics: { elapsed_ms: 999 } } });
+      assert.equal(annotated.approvedSha256, plan.approvedSha256);
+    }
     const obsolete = plan.report.deletes[0].key;
     const saved = f.mirrorObjects.get(obsolete);
     assert.throws(() => normalMirrorPrune(f, otherDay), { code: "MANIFEST_BACKED_DESTINATION_DIVERGENCE" });
     // The failed backup wrote new parents, so start the reviewed mirror action
     // from its still-accepted populated predecessor in a fresh fixture.
     const next = await mirrorFixture(t, plan.report.selection);
-    const extra = `${prefix}/day_utc=${otherDay}/connector_id=7/pollutant_code=extra/manifest.json`;
+    const extra = `${prefix}/day_utc=${otherDay}/connector_id=7/pollutant_code=${allPollutants ? "extra" : "pm25"}/extra.json`;
     next.setMirror(extra, saved);
     await assert.rejects(next.makePlan(), /Unexplained destination key/);
     next.mirrorObjects.delete(extra);
@@ -728,7 +774,7 @@ for (const allPollutants of [false, true]) {
     assert.ok(applied.ok);
     assert.equal((await readMirrorReceipt(applied.journal_path, reviewed.approvedSha256)).deletes.length, reviewed.report.deletes.length);
     assert.ok(!next.mirrorObjects.has(obsolete));
-    const extraParquet = `${prefix}/day_utc=${otherDay}/connector_id=7/pollutant_code=extra/part-00001.parquet`;
+    const extraParquet = `${prefix}/day_utc=${otherDay}/connector_id=7/pollutant_code=${allPollutants ? "extra" : "pm25"}/part-99999.parquet`;
     next.setMirror(extraParquet, Buffer.from("unexpected orphan after receipt"));
     await assert.rejects(verifyMirrorBeforeBackup(reviewed.report, next.mirror), /Unexpected destination payload before backup/);
     next.mirrorObjects.delete(extraParquet);
@@ -763,6 +809,7 @@ test("mirror convergence recovers partial exact cleanup and converges absent day
   assert.ok(result.ok);
   const plan = await readMirrorReceipt(result.journal_path, recovered.approvedSha256);
   assert.ok(!plan.deletes.some(entry => entry.key === first));
+  assert.ok(plan.settled_quarantine.some(entry => entry.key === first));
   for (const day of plan.units.days) assert.deepEqual(f.mirror.list(`${prefix}/day_utc=${day}`), []);
   normalMirrorPrune(f, otherDay);
   const stateRoot = JSON.parse(f.mirror.read(mirrorCheckpointKey));

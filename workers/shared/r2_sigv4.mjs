@@ -1017,7 +1017,9 @@ export async function r2ListObjectsV2({
     if (!/<ListBucketResult(?:\s[^>]*)?>/.test(xml) || !/<\/ListBucketResult>/.test(xml) || !truncated ||
         !returnedPrefix || decodeXmlEntities(returnedPrefix[1]) !== prefix ||
         !returnedBucket || decodeXmlEntities(returnedBucket[1]) !== r2.bucket ||
-        !keyCount || Number(keyCount[1]) !== parsed.entries.length || parsed.common_prefixes.length ||
+        !keyCount || Number(keyCount[1]) !== parsed.entries.length + parsed.common_prefixes.length ||
+        (!delimiter && parsed.common_prefixes.length) ||
+        (xml.match(/<CommonPrefixes>/g) || []).length !== parsed.common_prefixes.length ||
         (xml.match(/<IsTruncated>/g) || []).length !== 1 ||
         (xml.match(/<Contents>/g) || []).length !== parsed.entries.length ||
         (truncated[1] === 'true' && !parsed.next_token)) throw new Error(`Invalid R2 admission listing: ${prefix}`);

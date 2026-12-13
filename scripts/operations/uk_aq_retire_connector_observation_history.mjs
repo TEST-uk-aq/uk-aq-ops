@@ -125,11 +125,49 @@ export async function readPlan(filename) {
 export function collectDiagnostics() {
   return { r2_list_requests: 0, r2_list_pages: 0, r2_get_requests: 0, r2_get_bytes: 0, r2_head_requests: 0,
     r2_put_requests: 0, r2_delete_requests: 0, r2_delete_keys: 0,
-    archive_files_hashed: 0, archive_bytes_hashed: 0,
-    planning_ms: 0, publication_ms: 0, cleanup_ms: 0, verification_ms: 0, global_lock_ms: 0 };
+    dropbox_requests: 0, dropbox_read_bytes: 0, archive_files_hashed: 0, archive_bytes_hashed: 0,
+    planning_ms: 0, publication_ms: 0, cleanup_ms: 0, verification_ms: 0, global_lock_ms: 0, phases: {} };
 }
 
-export function createOrigin(r2, tracking, target, lock, diagnostics, mode) {
+export function startProgress(diagnostics, mode) {
+  const started = performance.now();
+  const counters = Object.keys(diagnostics).filter(key => /_(requests|pages|bytes|hashed|keys)$/.test(key));
+  const totals = { scopes_processed: 0, paths_processed: 0, keys_processed: 0 };
+  let stageName, stageStarted, before;
+  const elapsed = start => Math.round(performance.now() - start);
+  const report = () => {
+    const requests = counters.filter(key => key.endsWith("_requests")).reduce((sum, key) => sum + diagnostics[key], 0);
+    console.error(JSON.stringify({ operation: mode, stage: stageName, ...totals, requests, elapsed_ms: elapsed(started) }));
+  };
+  const closeStage = () => {
+    if (!stageName) return;
+    const phase = diagnostics.phases[stageName];
+    phase.elapsed_ms += elapsed(stageStarted);
+    for (const key of counters) phase[key] = (phase[key] ?? 0) + diagnostics[key] - before[key];
+  };
+  const stage = name => {
+    if (name === stageName) return;
+    closeStage();
+    stageName = name;
+    stageStarted = performance.now();
+    before = Object.fromEntries(counters.map(key => [key, diagnostics[key]]));
+    diagnostics.phases[name] ??= { elapsed_ms: 0, scopes_processed: 0, paths_processed: 0, keys_processed: 0 };
+    report();
+  };
+  const timer = setInterval(report, 15_000);
+  timer.unref();
+  stage("waiting_for_lock");
+  return { stage, advance(field, amount = 1) {
+    totals[field] += amount;
+    diagnostics.phases[stageName][field] += amount;
+  }, stop() {
+    clearInterval(timer);
+    closeStage();
+    diagnostics.elapsed_ms = elapsed(started);
+  } };
+}
+
+export function createOrigin(r2, tracking, target, lock, diagnostics, mode, progress) {
   const get = async key => {
     lock.assertHeld();
     diagnostics.r2_get_requests++;
@@ -141,17 +179,17 @@ export function createOrigin(r2, tracking, target, lock, diagnostics, mode) {
     return result;
   };
   return {
-    get, target, tracking, diagnostics, assertOwned: () => lock.assertOwned(),
+    get, target, tracking, diagnostics, progress, assertOwned: () => lock.assertOwned(),
+    async head(key) {
+      lock.assertHeld();
+      diagnostics.r2_head_requests++;
+      return r2HeadObject({ r2, key, accept_encoding_identity: true, assertHeld: lock.assertHeld });
+    },
     ...(mode === "apply" ? {
       async putConditional(request) {
         lock.assertHeld();
         diagnostics.r2_put_requests++;
         return await r2PutObjectConditional({ ...request, r2 });
-      },
-      async head(key) {
-        lock.assertHeld();
-        diagnostics.r2_head_requests++;
-        return await r2HeadObject({ r2, key, accept_encoding_identity: true, assertHeld: lock.assertHeld });
       },
       async deleteObjects(keys) {
         lock.assertHeld();
@@ -166,20 +204,22 @@ export function createOrigin(r2, tracking, target, lock, diagnostics, mode) {
         throw error;
       }
     },
-    async *list(prefix) {
+    async *list(prefix, delimiter) {
       let token = null;
       const visited = new Set();
       do {
         await lock.assertOwned();
-        const page = await r2ListObjectsV2({ r2, prefix, continuation_token: token, require_valid_listing: true,
+        const page = await r2ListObjectsV2({ r2, prefix, delimiter, continuation_token: token, require_valid_listing: true,
           on_attempt: () => { diagnostics.r2_list_requests++; } });
         lock.assertHeld();
-        if (page.entries.length > 1000 || Boolean(page.next_token) !== page.is_truncated ||
-            (page.is_truncated && !page.entries.length) || visited.has(page.next_token) || visited.size >= 30_000) {
+        const items = [...page.entries, ...page.common_prefixes.map(common_prefix => ({ common_prefix }))];
+        if (items.length > 1000 || Boolean(page.next_token) !== page.is_truncated ||
+            (page.is_truncated && !items.length) || visited.has(page.next_token) || visited.size >= 30_000) {
           throw new Error(`Invalid R2 listing pagination: ${prefix}`);
         }
         diagnostics.r2_list_pages++;
-        yield* page.entries;
+        yield* items.sort((left, right) => Buffer.compare(
+          Buffer.from(left.key ?? left.common_prefix), Buffer.from(right.key ?? right.common_prefix)));
         token = page.next_token;
         if (token) visited.add(token);
       } while (token);
@@ -224,6 +264,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const revision = args.mode === "verify" ? null : writerRevision();
   let lockStarted;
   let result;
+  const progress = startProgress(diagnostics, args.recovery ? "retirement_recovery_plan" : `retirement_${args.mode}`);
   try {
     result = await withHistoryWriterClient(env.SUPABASE_DB_URL || env.DATABASE_URL, async client => {
       try {
@@ -231,7 +272,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           diagnosticEnvironment: args.label ?? env.UK_AQ_ENV_NAME }, async (lockIdentity, lock) => {
           lockStarted = performance.now();
           const session = await lock.assertOwned();
-          const origin = createOrigin(r2, tracking, target, lock, diagnostics, args.mode);
+          const origin = createOrigin(r2, tracking, target, lock, diagnostics, args.mode, progress);
           if (args.mode === "verify") return verifyRetirement({ origin, envelope, approvedSha256: args.approvedSha256 });
           if (args.mode === "apply") {
             const operationIdentity = v3PublicationOperation({ owner, runId, writerGitSha: revision.writerSha,
@@ -247,13 +288,18 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
       }
     }, { applicationName: owner });
   } catch (error) {
-    if (!output) throw error;
+    progress.stop();
     diagnostics.peak_rss_kib = process.resourceUsage().maxRSS;
+    if (!output) {
+      console.error(JSON.stringify({ mode: args.mode, diagnostics }));
+      throw error;
+    }
     const evidence = await saveJson(output, `${args.mode}-failure-${runId}.json`, {
       ok: false, mode: args.mode, target, finding: error.message, diagnostics,
     });
     throw new Error(`${error.message} (evidence: ${evidence})`, { cause: error });
   }
+  progress.stop();
   diagnostics.peak_rss_kib = process.resourceUsage().maxRSS;
   result.diagnostics = diagnostics;
   output ??= await safeOutput(args.output, result.report.archive.root);

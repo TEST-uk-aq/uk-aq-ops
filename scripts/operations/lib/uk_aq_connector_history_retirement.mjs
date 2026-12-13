@@ -13,6 +13,7 @@ import {
 } from "../../../workers/shared/uk_aq_r2_history_canonical.mjs";
 import {
   buildR2HistoryV2ObservationsMonthManifest, buildR2HistoryV2ObservationsYearManifest,
+  buildR2HistoryV2ObservationsMonthManifestKey, buildR2HistoryV2ObservationsYearManifestKey,
   buildR2HistoryV2ObservationsRootManifest, serializeR2HistoryV2ObservationsAggregateManifest,
   validateR2HistoryV2ObservationsAggregateManifest,
 } from "../../../workers/shared/uk_aq_r2_observations_manifest_hierarchy.mjs";
@@ -24,7 +25,7 @@ import {
   parseV3Latest, publicationObjectIdentity,
 } from "../../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import {
-  crossCheckExactV3RegistryCatalogue, inspectExactV3PollutantManifestCatalogueEntry,
+  inspectExactV3PollutantManifestCatalogueEntry,
 } from "../../backup_r2/uk_aq_plan_sos_light_v3_observation_metadata.mjs";
 
 export const generation = getObservationHistoryGeneration("v3");
@@ -135,161 +136,168 @@ function registerFileReferences(manifest, scope, refs) {
   }
 }
 
-function manifestEntry(object) {
-  const entry = inspectExactV3PollutantManifestCatalogueEntry({ manifestKey: object.key, manifestObject: object });
-  return {
-    key: entry.key, scope: entry.scope, scope_id: entry.scope_id, summary: entry.summary,
-    canonical_source: { ...entry.identity, manifest_hash: entry.manifest.manifest_hash,
-      row_count: entry.summary.row_count, observation_content_hash: entry.manifest.observation_content_hash },
-  };
+function referencesFor(parent, field, id, keyFor) {
+  const refs = childRefs(parent, field, id);
+  for (const ref of refs) {
+    requireThat(ref.manifest_key === keyFor(ref[id]) && sha.test(ref.manifest_hash),
+      `Invalid committed child reference: ${ref.manifest_key}`);
+  }
+  return refs;
 }
 
-// Follow only committed references. Keep full child bodies for a day at a time.
-async function readHierarchy(origin, selection, writerSha, rootObject) {
-  const entries = new Map(), references = new Map(), removed = new Map(), selectedFiles = new Map();
-  const changes = [], committedDays = new Set(), committedConnectors = new Set(), committedAggregates = new Set();
+// Aggregate references contain all the information their builders need. Day and
+// connector builders also need child schema/timestamp fields absent from their refs.
+async function readHierarchy(origin, selection, writerSha, rootObject, days, { rebuild = false } = {}) {
+  const removed = new Map(), selectedFiles = new Map(), selectedEntries = new Map();
+  const changes = [], retainedReferences = [], committed = new Set(), readPins = new Map(), parentRefs = new Map();
+  const read = async key => {
+    const object = key === rootKey ? rootObject : await origin.get(key);
+    committed.add(key);
+    readPins.set(key, publicationObjectIdentity(object, key));
+    return object;
+  };
   const readAggregate = async (ref, level, fields) => {
-    const object = level === "root" ? rootObject : await origin.get(ref.manifest_key);
+    const object = await read(ref.manifest_key);
     const value = validateR2HistoryV2ObservationsAggregateManifest(JSON.parse(object.body), { basePrefix: canonicalRoot });
     requireThat(value.kind === `uk_aq_observations_${level}_manifest` &&
       Object.entries(fields).every(([key, expected]) => value[key] === expected) &&
       serializeR2HistoryV2ObservationsAggregateManifest(value, { basePrefix: canonicalRoot }).equals(object.body),
     `Invalid committed ${level} manifest: ${object.key}`);
     assertReference(ref, value);
-    committedAggregates.add(object.key);
+    parentRefs.set(object.key, value.children);
     return { object, value };
   };
-  const changed = (object, payload, stage) => {
-    const body = payload === null ? null : stage === "connector" || stage === "day"
-      ? Buffer.from(JSON.stringify(payload, null, 2))
-      : serializeR2HistoryV2ObservationsAggregateManifest(payload, { basePrefix: canonicalRoot });
-    if (!body || !body.equals(object.body)) {
-      changes.push({ key: object.key, stage, before: publicationObjectIdentity(object, object.key), body });
-    }
-    return payload;
+  const record = (object, previous, result, stage, changedKeys) => {
+    const body = result === null ? null : stage === "connector" || stage === "day"
+      ? Buffer.from(JSON.stringify(result, null, 2))
+      : serializeR2HistoryV2ObservationsAggregateManifest(result, { basePrefix: canonicalRoot });
+    const retained = previous.filter(ref => !changedKeys.has(ref.manifest_key));
+    const previousKeys = new Set(previous.map(ref => ref.manifest_key));
+    const newChildren = new Map((result?.child_manifests ?? result?.children ?? []).map(ref => [ref.manifest_key, ref]));
+    requireThat(retained.every(ref => isDeepStrictEqual(ref, newChildren.get(ref.manifest_key))) &&
+      [...newChildren.keys()].every(key => previousKeys.has(key)),
+    `Rebuilt authority changes an unrelated reference: ${object.key}`);
+    retainedReferences.push({ key: object.key, changed_children: [...changedKeys].sort(compare),
+      count: retained.length, sha256: digest(retained) });
+    changes.push({ key: object.key, stage, before: readPins.get(object.key), body });
+    return result;
+  };
+  const readChild = async (ref, kind, fields) => {
+    const object = await read(ref.manifest_key);
+    const value = canonicalManifest(object, kind, fields);
+    assertReference(ref, value);
+    return { object, value };
   };
   const backupTimestamp = manifests => manifests.map(item => item.backed_up_at_utc).filter(Boolean).sort(compare).at(-1) ?? null;
   const readDay = async ref => {
-    const dayUtc = ref.day_utc;
-    const object = await origin.get(ref.manifest_key);
-    const day = canonicalManifest(object, "day", { day_utc: dayUtc });
-    assertReference(ref, day);
-    committedDays.add(object.key);
-    const retained = [];
-    let retire = false;
-    for (const child of childRefs(day, "connector_manifests", "connector_id")) {
-      const connectorId = child.connector_id;
-      const key = buildHistoryV2ConnectorManifestKey(canonicalRoot, dayUtc, connectorId);
-      requireThat(key === child.manifest_key, `Invalid committed connector key: ${child.manifest_key}`);
-      const connectorObject = await origin.get(key);
-      const connector = canonicalManifest(connectorObject, "connector", { day_utc: dayUtc, connector_id: connectorId });
-      assertReference(child, connector);
-      committedConnectors.add(key);
-      const pollutants = [];
-      let removeFromConnector = false;
-      for (const ref of childRefs(connector, "pollutant_manifests", "pollutant_code")) {
-        const pollutantKey = buildHistoryV2PollutantManifestKey(canonicalRoot, dayUtc, connectorId, ref.pollutant_code);
-        requireThat(pollutantKey === ref.manifest_key, `Invalid committed pollutant key: ${ref.manifest_key}`);
-        const pollutantObject = await origin.get(pollutantKey);
-        const manifest = canonicalManifest(pollutantObject, "pollutant", {
-          day_utc: dayUtc, connector_id: connectorId, pollutant_code: ref.pollutant_code,
-        });
-        assertReference(ref, manifest);
-        const entry = manifestEntry(pollutantObject);
-        requireThat(entries.size < 75_000, "Canonical scope budget exceeded");
-        requireThat(!entries.has(entry.scope_id), `Duplicate committed scope: ${pollutantKey}`);
-        entries.set(entry.scope_id, entry);
-        const fileRefs = new Map();
-        registerFileReferences(manifest, entry.scope, fileRefs);
-        if (selected(selection, entry.scope)) {
-          removeFromConnector = true;
-          removed.set(entry.scope_id, { scope: entry.scope, manifest: publicationObjectIdentity(pollutantObject, pollutantKey),
-            manifest_hash: manifest.manifest_hash, row_count: manifest.row_count, total_bytes: manifest.total_bytes });
-          for (const [fileKey, detail] of fileRefs) selectedFiles.set(fileKey, detail);
-        } else {
-          pollutants.push(manifest);
-          for (const [fileKey, detail] of fileRefs) {
-            requireThat(references.size < 2_500_000, "Retained Parquet identity budget exceeded");
-            references.set(fileKey, detail.byte_size);
-          }
-        }
+    const day_utc = ref.day_utc;
+    const { object, value: day } = await readChild(ref, "day", { day_utc });
+    origin.progress?.advance("scopes_processed");
+    const connectors = referencesFor(day, "connector_manifests", "connector_id",
+      id => buildHistoryV2ConnectorManifestKey(canonicalRoot, day_utc, id));
+    parentRefs.set(object.key, connectors);
+    const child = connectors.find(item => item.connector_id === selection.connector_id);
+    if (!child) return ref;
+    const connector_id = selection.connector_id;
+    const { object: connectorObject, value: connector } = await readChild(child, "connector", { day_utc, connector_id });
+    const pollutants = referencesFor(connector, "pollutant_manifests", "pollutant_code",
+      code => buildHistoryV2PollutantManifestKey(canonicalRoot, day_utc, connector_id, code));
+    parentRefs.set(connectorObject.key, pollutants);
+    const retired = pollutants.filter(item => selected(selection, { ...item, day_utc, connector_id }));
+    for (const pollutantRef of retired) {
+      const scope = { day_utc, connector_id, pollutant_code: pollutantRef.pollutant_code };
+      const id = scopeId(scope);
+      requireThat(!removed.has(id) && removed.size < 75_000, `Duplicate selected scope or scope budget exceeded: ${id}`);
+      if (!rebuild) {
+        removed.set(id, { scope });
+        continue;
       }
-      if (!removeFromConnector) retained.push(connector);
-      else {
-        retire = true;
-        const updated = changed(connectorObject, pollutants.length ? buildHistoryV2ConnectorManifest({
-          domain: "observations", dayUtc, connectorId, manifestKey: key, pollutantManifests: pollutants,
-          writerGitSha: writerSha, backedUpAtUtc: backupTimestamp(pollutants),
-        }) : null, "connector");
-        if (updated) retained.push(updated);
+      const pollutantObject = await read(pollutantRef.manifest_key);
+      const { manifest, summary } = inspectExactV3PollutantManifestCatalogueEntry({
+        manifestKey: pollutantObject.key, manifestObject: pollutantObject,
+      });
+      assertReference(pollutantRef, manifest);
+      selectedEntries.set(id, summary);
+      registerFileReferences(manifest, scope, selectedFiles);
+      removed.set(id, { scope, manifest: readPins.get(pollutantObject.key), manifest_hash: manifest.manifest_hash,
+        row_count: manifest.row_count, total_bytes: manifest.total_bytes });
+    }
+    if (!rebuild || !retired.length) return ref;
+    const retiredKeys = new Set(retired.map(item => item.manifest_key));
+    const retainedPollutants = [];
+    for (const sibling of pollutants) {
+      if (!retiredKeys.has(sibling.manifest_key)) {
+        retainedPollutants.push((await readChild(sibling, "pollutant", { day_utc, connector_id,
+          pollutant_code: sibling.pollutant_code })).value);
       }
     }
-    if (!retire) return ref;
-    const updated = changed(object, retained.length ? buildHistoryV2DayManifest({
-      domain: "observations", dayUtc, manifestKey: object.key, connectorManifests: retained,
-      writerGitSha: writerSha, backedUpAtUtc: backupTimestamp(retained),
-    }) : null, "day");
-    return updated && { day_utc: dayUtc, manifest_key: object.key, manifest_hash: updated.manifest_hash };
+    const updatedConnector = record(connectorObject, pollutants, retainedPollutants.length ? buildHistoryV2ConnectorManifest({
+      domain: "observations", dayUtc: day_utc, connectorId: connector_id, manifestKey: connectorObject.key,
+      pollutantManifests: retainedPollutants, writerGitSha: writerSha, backedUpAtUtc: backupTimestamp(retainedPollutants),
+    }) : null, "connector", retiredKeys);
+    const retainedConnectors = updatedConnector ? [updatedConnector] : [];
+    for (const sibling of connectors) {
+      if (sibling !== child) retainedConnectors.push((await readChild(sibling, "connector", {
+        day_utc, connector_id: sibling.connector_id,
+      })).value);
+    }
+    const updatedDay = record(object, connectors, retainedConnectors.length ? buildHistoryV2DayManifest({
+      domain: "observations", dayUtc: day_utc, manifestKey: object.key, connectorManifests: retainedConnectors,
+      writerGitSha: writerSha, backedUpAtUtc: backupTimestamp(retainedConnectors),
+    }) : null, "day", new Set([connectorObject.key]));
+    return updatedDay && { ...ref, manifest_hash: updatedDay.manifest_hash };
   };
+  const months = new Map();
+  for (const day of days) {
+    const year = Number(day.slice(0, 4)), month = day.slice(5, 7);
+    if (!months.has(year)) months.set(year, new Map());
+    const periods = months.get(year);
+    if (!periods.has(month)) periods.set(month, new Set());
+    periods.get(month).add(day);
+  }
   const root = await readAggregate({ manifest_key: rootKey }, "root", {});
-  const finalYears = [];
+  const finalYears = [], changedYears = new Set();
   for (const yearRef of root.value.children) {
     const { year } = yearRef;
+    if (!months.has(year)) { finalYears.push(yearRef); continue; }
     const yearManifest = await readAggregate(yearRef, "year", { year });
-    const finalMonths = [];
+    const finalMonths = [], changedMonths = new Set();
     for (const monthRef of yearManifest.value.children) {
       const { month } = monthRef;
+      const candidates = months.get(year).get(month);
+      if (!candidates) { finalMonths.push({ ...monthRef, year }); continue; }
       const monthManifest = await readAggregate(monthRef, "month", { year, month });
-      const finalDays = [];
-      const monthDays = monthManifest.value.children;
-      for (let offset = 0; offset < monthDays.length; offset += 4) {
-        const days = await Promise.all(monthDays.slice(offset, offset + 4).map(readDay));
-        finalDays.push(...days.filter(Boolean));
+      const finalDays = [], changedDays = new Set();
+      for (const dayRef of monthManifest.value.children) {
+        const result = candidates.has(dayRef.day_utc) ? await readDay(dayRef) : dayRef;
+        if (result !== dayRef) changedDays.add(dayRef.manifest_key);
+        if (result) finalDays.push(result);
       }
-      const updated = changed(monthManifest.object, finalDays.length ? buildR2HistoryV2ObservationsMonthManifest({
-        basePrefix: canonicalRoot, year, month, dayManifests: finalDays,
-      }) : null, "month");
+      if (!changedDays.size) { finalMonths.push({ ...monthRef, year }); continue; }
+      const updated = record(monthManifest.object, monthManifest.value.children, finalDays.length ?
+        buildR2HistoryV2ObservationsMonthManifest({ basePrefix: canonicalRoot, year, month, dayManifests: finalDays }) : null,
+      "month", changedDays);
+      changedMonths.add(monthRef.manifest_key);
       if (updated) finalMonths.push({ ...monthRef, year, content_hash: updated.content_hash });
     }
-    const updated = changed(yearManifest.object, finalMonths.length ? buildR2HistoryV2ObservationsYearManifest({
-      basePrefix: canonicalRoot, year, monthManifests: finalMonths,
-    }) : null, "year");
+    if (!changedMonths.size) { finalYears.push(yearRef); continue; }
+    const updated = record(yearManifest.object, yearManifest.value.children, finalMonths.length ?
+      buildR2HistoryV2ObservationsYearManifest({ basePrefix: canonicalRoot, year, monthManifests: finalMonths }) : null,
+    "year", changedMonths);
+    changedYears.add(yearRef.manifest_key);
     if (updated) finalYears.push({ ...yearRef, content_hash: updated.content_hash });
   }
-  const finalRoot = finalYears.length ? changed(root.object, buildR2HistoryV2ObservationsRootManifest({
-    basePrefix: canonicalRoot, yearManifests: finalYears,
-  }), "root") : null;
-  const scopedOrder = ([left], [right]) => compare(left, right);
-  return { root: identity(root.object), finalRoot, entries: new Map([...entries].sort(scopedOrder)),
-    removed: new Map([...removed].sort(scopedOrder)), references, selectedFiles, changes, committedDays, committedConnectors, committedAggregates };
+  const finalRoot = !changedYears.size ? root.value : finalYears.length ?
+    record(root.object, root.value.children, buildR2HistoryV2ObservationsRootManifest({
+      basePrefix: canonicalRoot, yearManifests: finalYears,
+    }), "root", changedYears) : null;
+  return { finalRoot, removed, selectedEntries, selectedFiles, changes, committed, readPins,
+    parentRefs, retainedReferences: retainedReferences.sort(byKey) };
 }
 
 function assertIndexScope(payload, key, scope) {
   requireThat(payload.key === key && payload.index_generation === "v3" && payload.domain === "observations"
     && scopeId(payload) === scopeId(scope), `Index scope identity differs: ${key}`);
-}
-
-async function verifyRetainedIndexes(origin, entries, roots) {
-  const catalogue = { entries: [...entries.values()], by_scope: entries };
-  crossCheckExactV3RegistryCatalogue({ registryRoots: roots, finalCatalogue: catalogue,
-    delta: { affected_scope_ids: new Set(), removed_scope_ids: new Set() } });
-  for (let offset = 0; offset < roots.length; offset += 8) {
-    await Promise.all(roots.slice(offset, offset + 8).map(async reference => {
-      const scopedObject = await origin.get(reference.key);
-      const scoped = assertScopedRootDescriptor(scopedObject, reference);
-      assertIndexScope(scoped, reference.key, reference);
-      requireThat(scoped.schema_version === 1, `Retained scope is outside the current strict schema-1 baseline: ${reference.key}`);
-      const alignedKey = `${indexRoot}/_aligned/${scopePath(reference)}/manifest.json`;
-      const aligned = await origin.get(alignedKey);
-      const payload = JSON.parse(aligned.body);
-      assertIndexScope(payload, alignedKey, reference);
-      requireThat(payload.schema_version === 1 && payload.kind === "observation_timeseries_aligned_source_manifest" &&
-        isDeepStrictEqual(identity(aligned), scoped.source_aligned_scoped_manifest) &&
-        aligned.body.equals(Buffer.from(encodeObservationHistoryIndexV3Json(payload))) &&
-        isDeepStrictEqual(payload.canonical_source_manifest, entries.get(scopeId(reference)).canonical_source),
-      `Retained aligned source does not authenticate its canonical scope: ${alignedKey}`);
-    }));
-  }
 }
 
 function addIndexReference(references, scope, descriptor, kind) {
@@ -361,14 +369,22 @@ async function listArchiveDirectory(directory) {
   return entries.sort((left, right) => compare(left.name, right.name));
 }
 
-async function readArchive(archiveRoot, selection, diagnostics) {
+async function readArchive(archiveRoot, selection, origin, neededConnectors = null) {
+  const { diagnostics } = origin;
   const root = await realpath(archiveRoot);
   const locations = ["", "history/v3/observations", "history/v2/observations", "observations"];
   const candidates = [];
   for (const location of locations) {
     const directory = path.join(root, location);
-    const entries = await listArchiveDirectory(directory);
-    const days = entries.filter(entry => /^day_utc=/.test(entry.name));
+    const days = selection.all_dates ? (await listArchiveDirectory(directory)).filter(entry => /^day_utc=/.test(entry.name))
+      : (await Promise.all(daysInRange(selection).map(async day => {
+        const name = `day_utc=${day}`;
+        const info = await lstat(path.join(directory, name)).catch(error => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        });
+        return info && { name, isDirectory: () => info.isDirectory() };
+      }))).filter(Boolean);
     if (days.length) {
       requireThat(await realpath(directory) === directory, `Archive layout crosses a symbolic link: ${directory}`);
       candidates.push({ directory, days });
@@ -376,7 +392,7 @@ async function readArchive(archiveRoot, selection, diagnostics) {
   }
   requireThat(candidates.length <= 1, "Multiple observation layouts found in the archive");
   const objects = new Map(), scopes = new Map(), gaps = [];
-  const archiveReferences = new Map();
+  const archiveReferences = new Map(), connectorFiles = new Map();
   async function record(directory, entry, key, kind) {
     const filename = path.join(directory, entry.name);
     requireThat(entry.isFile() && !entry.isSymbolicLink(), `Archive entry is not a regular file: ${filename}`);
@@ -384,9 +400,16 @@ async function readArchive(archiveRoot, selection, diagnostics) {
     requireThat(before.isFile() && before.size > 0 && before.size <= 256 * 1024 * 1024 &&
       objects.size < 500_000, `Archive evidence budget exceeded: ${filename}`);
     const hash = createHash("sha256"), md5 = createHash("md5");
-    for await (const chunk of createReadStream(filename, { flags: "r" })) {
-      hash.update(chunk);
-      md5.update(chunk);
+    const body = kind === "canonical_manifest" ? await readFile(filename) : null;
+    if (body) {
+      requireThat(body.length === before.size && body.length <= 64 * 1024 * 1024, `Archive manifest byte budget: ${key}`);
+      hash.update(body);
+      md5.update(body);
+    } else {
+      for await (const chunk of createReadStream(filename, { flags: "r" })) {
+        hash.update(chunk);
+        md5.update(chunk);
+      }
     }
     const after = await lstat(filename);
     requireThat(before.ino === after.ino && before.size === after.size && before.mtimeMs === after.mtimeMs &&
@@ -398,7 +421,7 @@ async function readArchive(archiveRoot, selection, diagnostics) {
     const evidence = { key, path: path.relative(root, filename), kind, byte_size: after.size,
       sha256: hash.digest("hex"), md5: md5.digest("hex") };
     objects.set(key, evidence);
-    return evidence;
+    return { evidence, body };
   }
   const archive = candidates[0];
   for (const day of archive?.days ?? []) {
@@ -412,7 +435,7 @@ async function readArchive(archiveRoot, selection, diagnostics) {
     const connectorKey = buildHistoryV2ConnectorManifestKey(canonicalRoot, dayUtc, connectorId);
     for (const entry of await listArchiveDirectory(directory)) {
       if (entry.name === "manifest.json") {
-        await record(directory, entry, connectorKey, "connector_manifest");
+        connectorFiles.set(connectorKey, { directory, entry });
         continue;
       }
       if (!entry.name.startsWith("pollutant_code=")) continue;
@@ -428,11 +451,8 @@ async function readArchive(archiveRoot, selection, diagnostics) {
         const key = keyPrefix + file.name;
         const kind = scopedKey(key)?.kind;
         if (kind !== "parquet" && kind !== "canonical_manifest") continue;
-        const evidence = await record(pollutantDirectory, file, key, kind);
+        const { evidence, body } = await record(pollutantDirectory, file, key, kind);
         if (kind !== "canonical_manifest") continue;
-        requireThat(evidence.byte_size <= 64 * 1024 * 1024, `Archive manifest exceeds byte budget: ${key}`);
-        const body = await readFile(path.join(root, evidence.path));
-        requireThat(sha256Hex(body) === evidence.sha256, `Archive manifest changed: ${evidence.path}`);
         const parsed = JSON.parse(body);
         const archivePrefix = [canonicalRoot, "history/v2/observations"].find(prefix =>
           parsed.manifest_key === prefix + key.slice(canonicalRoot.length));
@@ -446,6 +466,7 @@ async function readArchive(archiveRoot, selection, diagnostics) {
         evidence.row_count = manifest.row_count;
       }
       if (!objects.has(manifestKey)) gaps.push({ key: manifestKey, reason: "missing_archive_pollutant_manifest" });
+      origin.progress?.advance("scopes_processed");
     }
   }
   for (const ref of archiveReferences.values()) {
@@ -454,38 +475,128 @@ async function readArchive(archiveRoot, selection, diagnostics) {
       gaps.push({ key: ref.key, reason: object ? "archive_manifest_file_identity_disagrees" : "missing_archive_manifest_file" });
     }
   }
-  return { root, scopes, objects, gaps, archiveReferences };
+  async function readConnectors(keys) {
+    for (const key of keys) {
+      const file = connectorFiles.get(key);
+      if (file) await record(file.directory, file.entry, key, "connector_manifest");
+    }
+  }
+  if (neededConnectors) await readConnectors(neededConnectors);
+  return { root, scopes, objects, gaps, archiveReferences, readConnectors };
 }
 
-const inventoryPrefixes = [
-  `${canonicalRoot}/`, `${indexRoot}/`, latestKey, `${generation.core_prefix}/`,
-  `${generation.timeseries_binding_index_prefix}/`, `${generation.timeseries_binding_pack_prefix}/`,
-  `${generation.observations_runs_prefix}/`,
-];
+const historyLayouts = [canonicalRoot, indexRoot, `${indexRoot}/_aligned`];
 
-async function inventory(origin, exclude, collect) {
-  const result = {};
-  for (const prefix of inventoryPrefixes) {
-    const hash = createHash("sha256");
-    let count = 0, previous = null;
-    for await (const object of origin.list(prefix)) {
-      const { key, size, etag, last_modified } = object;
-      requireThat(typeof key === "string" && key.startsWith(prefix) &&
-        (previous === null || compare(previous, key) < 0) && key.split("/").every(part => part && part !== "." && part !== "..") &&
-        !/[\\\x00-\x1f\x7f]/.test(key) && Number.isSafeInteger(size) && size >= 0 &&
-        typeof etag === "string" && isStrongR2Etag(`"${etag}"`) && last_modified && Number.isFinite(Date.parse(last_modified)),
-      `Invalid or unordered R2 listing: ${key}`);
-      previous = key;
-      const listed = { key, byte_size: size, etag, last_modified };
-      const parsed = scopedKey(key);
-      await collect(listed, parsed);
-      if (exclude(key, parsed)) continue;
-      hash.update(JSON.stringify(listed) + "\n");
-      count++;
-    }
-    result[prefix] = { count, sha256: hash.digest("hex") };
+function daysInRange(selection) {
+  const days = [];
+  for (const date = new Date(selection.start_day);;) {
+    const day = date.toISOString().slice(0, 10);
+    days.push(day);
+    if (day === selection.end_day) return days;
+    requireThat(days.length < 75_000, "Date range exceeds the retirement scope budget");
+    date.setUTCDate(date.getUTCDate() + 1);
   }
-  return result;
+}
+
+async function* listScope(origin, prefix, delimiter) {
+  let previous = null;
+  for await (const row of origin.list(prefix, delimiter)) {
+    const key = row.common_prefix ?? row.key;
+    requireThat(typeof key === "string" && key.startsWith(prefix) &&
+      (previous === null || compare(previous, key) < 0) &&
+      key.replace(/\/$/, "").split("/").every(part => part && part !== "." && part !== "..") &&
+      !/[\\\x00-\x1f\x7f]/.test(key), `Invalid or unordered R2 listing: ${key}`);
+    previous = key;
+    if (row.common_prefix) {
+      requireThat(delimiter && key.endsWith(delimiter) && !key.slice(prefix.length, -1).includes(delimiter),
+        `Invalid R2 common prefix: ${key}`);
+      yield row;
+    } else {
+      requireThat((!delimiter || !key.slice(prefix.length).includes(delimiter)) &&
+        Number.isSafeInteger(row.size) && row.size >= 0 && typeof row.etag === "string" && isStrongR2Etag(`"${row.etag}"`) &&
+        row.last_modified && Number.isFinite(Date.parse(row.last_modified)), `Invalid R2 object identity: ${key}`);
+      yield { key, byte_size: row.size, etag: row.etag, last_modified: row.last_modified };
+    }
+  }
+}
+
+async function exactListed(origin, key) {
+  for await (const row of listScope(origin, key)) {
+    if (row.key === key) return row;
+  }
+  return null;
+}
+
+// Delimited date discovery only enumerates names. Recursive listings start at
+// the selected connector (all pollutants) or exact pollutant prefixes.
+async function discoverPhysical(origin, selection) {
+  const selectedObjects = new Map(), connectorObjects = new Map(), unknown = [];
+  const days = new Set(), jobs = [];
+  const explicit = selection.all_dates ? null : daysInRange(selection);
+  for (const layout of historyLayouts) {
+    if (explicit) {
+      for (const day of explicit) jobs.push({ layout, day });
+      continue;
+    }
+    const base = `${layout}/day_utc=`;
+    for await (const row of listScope(origin, base, "/")) {
+      const date = row.common_prefix?.slice(base.length, -1);
+      if (validDay(date)) jobs.push({ layout, day: date });
+      else unknown.push({ key: row.common_prefix ?? row.key, reason: "unsupported_selected_date_layout" });
+    }
+  }
+  const collect = (row, day) => {
+    const item = scopedKey(row.key);
+    if (item?.kind === "connector_manifest") {
+      connectorObjects.set(row.key, { ...row, item });
+    } else if (item?.pollutant_code && selected(selection, item) && item.kind !== "unsupported") {
+      requireThat(selectedObjects.size < 750_000, "Selected inventory entry budget exceeded");
+      selectedObjects.set(row.key, { ...row, item });
+    } else {
+      unknown.push({ key: row.key, reason: "unsupported_selected_key" });
+    }
+    days.add(day);
+  };
+  for (let offset = 0; offset < jobs.length; offset += 8) {
+    await Promise.all(jobs.slice(offset, offset + 8).map(async ({ layout, day }) => {
+      const connectorPrefix = `${layout}/day_utc=${day}/connector_id=`;
+      const base = `${connectorPrefix}${selection.connector_id}/`;
+      let present = false;
+      for await (const row of listScope(origin, connectorPrefix, "/")) {
+        if (row.common_prefix === base) present = true;
+        else {
+          const key = row.common_prefix ?? row.key;
+          const connector = key.slice(connectorPrefix.length).replace(/\/$/, "");
+          if (Number(connector) === selection.connector_id) {
+            unknown.push({ key, reason: "unsupported_selected_connector_layout" });
+            days.add(day);
+          }
+        }
+      }
+      origin.progress?.advance("paths_processed");
+      if (!present) return;
+      if (selection.all_pollutants) {
+        for await (const row of listScope(origin, base)) collect(row, day);
+      } else {
+        for await (const row of listScope(origin, base, "/")) {
+          if (!row.common_prefix) { collect(row, day); continue; }
+          const match = /^pollutant_code=([a-z0-9_]+)\/$/.exec(row.common_prefix.slice(base.length));
+          if (!match) {
+            unknown.push({ key: row.common_prefix, reason: "unsupported_selected_key" });
+            days.add(day);
+          } else if (selection.pollutants.includes(match[1])) {
+            for await (const object of listScope(origin, row.common_prefix)) collect(object, day);
+          }
+        }
+      }
+    }));
+  }
+  return { selectedObjects, connectorObjects, unknown, days };
+}
+
+function discoveryDays(selection, physical, latest, archiveScopes, additional = []) {
+  return new Set([...(selection.all_dates ? physical.days : daysInRange(selection)),
+    ...latest.map(scope => scope.day_utc), ...[...archiveScopes].map(scope => scope.day_utc), ...additional]);
 }
 
 function assertListedBody(object, listed) {
@@ -493,16 +604,15 @@ function assertListedBody(object, listed) {
     `Origin body disagrees with listing: ${listed.key}`);
 }
 
-async function originAuthority(origin, { registry = true } = {}) {
+async function originAuthority(origin) {
   await origin.assertOwned();
-  const [root, latest] = await Promise.all([origin.get(rootKey), origin.get(latestKey)]);
-  const control = await origin.getOptional(controlKey);
+  const [root, latest, control] = await Promise.all([origin.get(rootKey), origin.get(latestKey), origin.getOptional(controlKey)]);
   const value = control ? JSON.parse(control.body) : null;
   if (control) requireThat(encodeV3PublicationState(value).equals(control.body), "Publication control bytes are invalid");
   await origin.assertOwned();
   return { canonical_root: publicationObjectIdentity(root, rootKey), latest_global: publicationObjectIdentity(latest, latestKey),
     control: control ? { identity: publicationObjectIdentity(control, controlKey), value } : null,
-    ...(registry ? { root, latest, registry: parseV3Latest(latest) } : {}) };
+    root, latest, registry: parseV3Latest(latest) };
 }
 
 function pins({ canonical_root, latest_global, control }) {
@@ -533,73 +643,64 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
   const selection = normalizeSelection(requested);
   requireThat(typeof reason === "string" && reason.trim() === reason && reason.length > 0 && reason.length <= 500 &&
     /^[a-f0-9]{40}$/.test(writerSha) && sha.test(writerWorktreeSha256), "A retirement reason and writer revision are required");
+  origin.progress?.stage("predecessor");
   const authority = await originAuthority(origin);
-  const hierarchy = await readHierarchy(origin, selection, writerSha, authority.root);
-  requireThat(hierarchy.root.sha256 === authority.canonical_root.sha256, "Canonical root changed during discovery");
-  const { entries, removed, selectedFiles, changes } = hierarchy;
-  const retained = new Map([...entries].filter(([id]) => !removed.has(id)));
   const latestSelected = authority.registry.roots.filter(scope => selected(selection, scope));
   const retainedRoots = authority.registry.roots.filter(scope => !selected(selection, scope));
-  await verifyRetainedIndexes(origin, retained, retainedRoots);
-
   const blockers = [];
   const admission = publicationAdmission(origin, authority);
   if (!strictAdmissions.includes(admission)) blockers.push({ reason: admission });
-  const archive = await readArchive(archiveRoot, selection, origin.diagnostics);
-  const selectedObjects = new Map(), orphanConnectorScopes = [], priorShared = new Map(), unknown = [];
-  const changesByKey = new Map(changes.map(change => [change.key, change]));
-  const knownDays = new Set([...removed.values()].map(({ scope }) => scope.day_utc));
-  const shouldExclude = (key, item) => changesByKey.has(key) || key === latestKey ||
-    (item?.pollutant_code && selected(selection, item) && item.kind !== "unsupported") ||
-    (item?.kind === "connector_manifest" && item.connector_id === selection.connector_id &&
-      selectedObjects.has(key));
-  const preservation = await inventory(origin, shouldExclude, async (object, item) => {
-    const key = object.key;
-    if (changesByKey.has(key) || key === latestKey) priorShared.set(key, object);
-    const retainedSize = hierarchy.references.get(key);
-    if (retainedSize !== undefined) {
-      requireThat(retainedSize === object.byte_size, `Retained canonical Parquet byte size disagrees: ${key}`);
-      hierarchy.references.delete(key);
-    }
-    if (item?.connector_id === selection.connector_id && inDates(selection, item.day_utc)) {
-      if (item.kind === "unsupported" && (!pollutant.test(item.pollutant_code ?? "") || selected(selection, item))) {
-        unknown.push({ key, reason: "unsupported_selected_key" });
-      } else if (item.pollutant_code && selected(selection, item)) {
-        requireThat(selectedObjects.size < 750_000, "Selected inventory entry budget exceeded");
-        selectedObjects.set(key, { ...object, item });
-      }
-    }
-    if (item?.kind === "connector_manifest" && item.connector_id === selection.connector_id &&
-        inDates(selection, item.day_utc) && !hierarchy.committedConnectors.has(key)) {
-      const current = await origin.get(key);
-      assertListedBody(current, object);
-      const connector = canonicalManifest(current, "connector", { day_utc: item.day_utc, connector_id: item.connector_id });
-      const refs = childRefs(connector, "pollutant_manifests", "pollutant_code");
-      const members = refs.map(ref => ({
-        day_utc: item.day_utc, connector_id: item.connector_id, pollutant_code: ref.pollutant_code,
-      }));
-      const owned = refs.every((ref, index) => pollutant.test(ref.pollutant_code) && selected(selection, members[index]) &&
-        ref.manifest_key === buildHistoryV2PollutantManifestKey(canonicalRoot, item.day_utc, item.connector_id, ref.pollutant_code));
-      if (owned && (members.length || selection.all_pollutants)) {
-        orphanConnectorScopes.push(...members);
-        selectedObjects.set(key, { ...object, item, body_identity: publicationObjectIdentity(current, key) });
-      } else unknown.push({ key, reason: "orphan_connector_manifest_requires_separate_review" });
-    }
-    if (key.startsWith(`${canonicalRoot}/day_utc=`) && /^day_utc=[^/]+\/manifest\.json$/.test(key.slice(canonicalRoot.length + 1)) &&
-      !hierarchy.committedDays.has(key)) {
-      const day = key.slice(canonicalRoot.length + 9, canonicalRoot.length + 19);
-      if (inDates(selection, day)) unknown.push({ key, reason: "uncommitted_day_manifest_in_selected_dates" });
-    }
-  });
-  requireThat(!hierarchy.references.size, `Retained canonical Parquet is missing: ${hierarchy.references.keys().next().value}`);
-  for (const [key, row] of priorShared) {
-    const before = changesByKey.get(key)?.before ?? authority.latest_global;
-    requireThat(before.byte_size === row.byte_size && before.etag === etagFromListing(row),
-      `Changed authority disagrees with listing: ${key}`);
+
+  origin.progress?.stage("selected_archive");
+  const archive = await readArchive(archiveRoot, selection, origin);
+  origin.progress?.stage("selected_r2_listings");
+  const physicalDiscovery = await discoverPhysical(origin, selection);
+  const { selectedObjects, connectorObjects, unknown } = physicalDiscovery;
+  const candidateDays = discoveryDays(selection, physicalDiscovery, latestSelected, archive.scopes.values());
+  origin.progress?.stage("canonical_paths");
+  const hierarchy = await readHierarchy(origin, selection, writerSha, authority.root, candidateDays, { rebuild: true });
+  const { removed, selectedFiles, changes } = hierarchy;
+  const priorShared = new Map(), orphanConnectorScopes = [], orphanReferences = new Map(), needsConnectorArchive = new Set();
+  for (const change of changes) {
+    if (change.body) continue;
+    const listed = connectorObjects.get(change.key) ?? await exactListed(origin, change.key);
+    requireThat(listed && change.before.byte_size === listed.byte_size && change.before.etag === etagFromListing(listed),
+      `Obsolete authority disagrees with listing: ${change.key}`);
+    const { item: _item, ...identity } = listed;
+    priorShared.set(change.key, identity);
+    if (change.stage === "connector") needsConnectorArchive.add(change.key);
   }
-  for (const key of [...changesByKey.keys(), latestKey]) {
-    requireThat(priorShared.has(key), `Changed authority is missing from listing: ${key}`);
+  for (const [key, object] of connectorObjects) {
+    if (hierarchy.committed.has(key)) continue;
+    const { item } = object;
+    const current = await origin.get(key);
+    assertListedBody(current, object);
+    const connector = canonicalManifest(current, "connector", { day_utc: item.day_utc, connector_id: item.connector_id });
+    const refs = referencesFor(connector, "pollutant_manifests", "pollutant_code", code =>
+      buildHistoryV2PollutantManifestKey(canonicalRoot, item.day_utc, item.connector_id, code));
+    const members = refs.map(ref => ({
+      day_utc: item.day_utc, connector_id: item.connector_id, pollutant_code: ref.pollutant_code,
+    }));
+    if (members.every(scope => selected(selection, scope)) && (members.length || selection.all_pollutants)) {
+      orphanConnectorScopes.push(...members);
+      for (const ref of refs) orphanReferences.set(ref.manifest_key, ref);
+      needsConnectorArchive.add(key);
+      selectedObjects.set(key, { ...object, body_identity: publicationObjectIdentity(current, key) });
+    } else unknown.push({ key, reason: "orphan_connector_manifest_requires_separate_review" });
   }
+  for (const day of new Set([...physicalDiscovery.days, ...latestSelected.map(scope => scope.day_utc)])) {
+    const key = buildHistoryV2DayManifestKey(canonicalRoot, day);
+    if (!hierarchy.committed.has(key) && await exactListed(origin, key)) {
+      unknown.push({ key, reason: "uncommitted_day_manifest_in_selected_dates" });
+    }
+  }
+  for (const scope of latestSelected) {
+    const entry = hierarchy.selectedEntries.get(scopeId(scope));
+    if (entry) requireThat(Object.entries(entry).every(([field, value]) => scope[field] === value),
+      `Selected canonical and latest scope summaries disagree: ${scope.key}`);
+  }
+  await archive.readConnectors([...needsConnectorArchive].sort(compare));
+  origin.progress?.stage("selected_object_identities");
 
   const scopes = new Map();
   function discovered(scope, source) {
@@ -625,9 +726,8 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
       const object = await origin.get(key);
       assertListedBody(object, listed);
       listed.body_identity = publicationObjectIdentity(object, key);
-      const manifest = canonicalManifest(object, "pollutant", {
-        day_utc: item.day_utc, connector_id: item.connector_id, pollutant_code: item.pollutant_code,
-      });
+      const { manifest } = inspectExactV3PollutantManifestCatalogueEntry({ manifestKey: key, manifestObject: object });
+      if (orphanReferences.has(key)) assertReference(orphanReferences.get(key), manifest);
       registerFileReferences(manifest, item, selectedFiles);
     }
   }
@@ -638,12 +738,18 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
         blockers.push({ key: `${indexRoot}/${scopePath(scope)}/manifest.json`, reason: "revisioned_index_format_unsupported" });
       }
     }
+    origin.progress?.advance("scopes_processed");
   }
   for (const found of unknown) blockers.push(found);
   const unresolvedDays = unknown.filter(item => item.reason === "uncommitted_day_manifest_in_selected_dates")
     .map(item => item.key).sort(compare);
   const physical = [], missing = [];
+  const committedPollutants = new Set([...removed.values()].map(item => item.manifest.key));
   const expect = new Map([...selectedFiles, ...indexReferences]);
+  for (const [key, ref] of orphanReferences) {
+    expect.set(key, { key, kind: "canonical_manifest", manifest_hash: ref.manifest_hash,
+      ...selectedObjects.get(key)?.body_identity });
+  }
   for (const { manifest } of removed.values()) expect.set(manifest.key, { ...manifest, kind: "canonical_manifest" });
   for (const [key, { item, ...object }] of selectedObjects) {
     const reference = expect.get(key);
@@ -656,14 +762,14 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
   }
   for (const [key, reference] of expect) {
     if (!selectedObjects.has(key)) {
-      requireThat(reference.kind !== "canonical_manifest", `Selected committed manifest missing from listing: ${key}`);
+      requireThat(!committedPollutants.has(key), `Selected committed manifest missing from listing: ${key}`);
       missing.push(reference);
     }
   }
   // Preserve an archive-backed copy of every selected canonical object being removed,
   // including missing Parquet recorded by a current or orphaned selected manifest.
   const gaps = [...archive.gaps];
-  const needsArchive = new Map([...selectedFiles]);
+  const needsArchive = new Map([...selectedFiles, ...[...orphanReferences.keys()].map(key => [key, expect.get(key)])]);
   for (const object of physical) {
     if (["parquet", "canonical_manifest", "connector_manifest"].includes(object.kind)) {
       needsArchive.set(object.key, expect.get(object.key) ?? object.body_identity ?? object);
@@ -672,10 +778,13 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
   for (const change of changes) {
     if (change.stage === "connector" && !change.body) needsArchive.set(change.key, change.before);
   }
+  origin.progress?.stage("preservation_proof");
   for (const [key, expected] of needsArchive) {
     const archived = archive.objects.get(key);
     if (!archived) { gaps.push({ key, reason: "missing_archive_copy" }); continue; }
-    if (archived.byte_size !== expected.byte_size || (expected.sha256 && archived.sha256 !== expected.sha256)) {
+    if ((expected.byte_size != null && archived.byte_size !== expected.byte_size) ||
+        (expected.sha256 && archived.sha256 !== expected.sha256) ||
+        (expected.manifest_hash && archived.manifest_hash !== expected.manifest_hash)) {
       gaps.push({ key, reason: "archive_copy_identity_disagrees" });
     } else if (!expected.sha256 && selectedObjects.has(key)) {
       const listed = selectedObjects.get(key);
@@ -686,7 +795,7 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
         assertListedBody(object, listed);
         if (identity(object).sha256 !== archived.sha256) gaps.push({ key, reason: "archive_copy_identity_disagrees" });
       }
-    } else if (!expected.sha256 && !archive.archiveReferences.has(key)) {
+    } else if (!expected.sha256 && !expected.manifest_hash && !archive.archiveReferences.has(key)) {
       gaps.push({ key, reason: "absent_object_lacks_archive_manifest_evidence" });
     }
     if (expected.sha256 && !expected.etag && selectedObjects.has(key) && selectedObjects.get(key).etag !== archived.md5) {
@@ -699,11 +808,13 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
   if (!hierarchy.finalRoot || !retainedRoots.length) blockers.push({ reason: "empty_generation_not_supported" });
 
   const unresolved = [...scopes.values()].filter(scope => scope.evidence.includes("canonical") !== scope.evidence.includes("latest"));
-  let latest = null;
-  if (retainedRoots.length) {
+  let latest = retainedRoots.length ? authority.registry.artifact : null;
+  if (latestSelected.length && retainedRoots.length) {
     latest = updateObservationHistoryExactLeafIndexV3Latest({
       existingLatest: authority.registry.artifact, removedScopes: latestSelected,
     });
+    requireThat(isDeepStrictEqual(parseV3Latest(latest).roots, retainedRoots),
+      "Latest update changes unrelated registry entries");
     if (latest.sha256 !== authority.latest_global.sha256) changes.push({
       key: latestKey, stage: "latest", before: authority.latest_global, body: Buffer.from(latest.body),
     });
@@ -730,11 +841,10 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
     entry.dependency_count = childKeys.length;
     entry.changed_dependencies = childKeys.filter(key => putPositions.has(key));
   }
-  requireThat(isDeepStrictEqual(pins(authority), pins(await originAuthority(origin, { registry: false }))),
-    "Publication predecessor changed during planning");
+  await assertAuthorityCurrent(origin, pins(authority), "Publication predecessor changed during planning");
   const coverage = retirementCoverage(deletes, removed, latestSelected);
   const report = {
-    schema_version: 2, target: origin.target, generation: generation.version, writer_git_sha: writerSha,
+    schema_version: 3, target: origin.target, generation: generation.version, writer_git_sha: writerSha,
     writer_worktree_sha256: writerWorktreeSha256, selection, reason,
     admission, predecessor: pins(authority), coverage,
     publication_control: authority.control ? { epoch_id: authority.control.value.epoch_id,
@@ -749,17 +859,17 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
     },
     scopes: [...scopes.values()].sort((a, b) => compare(scopeId(a), scopeId(b))),
     selected_canonical: [...removed.values()], selected_latest: latestSelected, membership_disagreements: unresolved,
-    missing: missing.sort(byKey), protected_inventory: preservation, unsupported_objects: unknown.sort(byKey),
-    affected_days: [...knownDays].sort(compare), uncommitted_day_manifests: unresolvedDays,
+    missing: missing.sort(byKey), retained_references: hierarchy.retainedReferences, unsupported_objects: unknown.sort(byKey),
+    affected_days: [...new Set([...removed.values()].map(({ scope }) => scope.day_utc))].sort(compare),
+    discovered_days: [...candidateDays].sort(compare), uncommitted_day_manifests: unresolvedDays,
     intended_puts: puts.map(({ key, stage, before, body, dependency_count, changed_dependencies }) => ({
       key, stage, before, sha256: sha256Hex(body), byte_size: body.length, dependency_count, changed_dependencies,
     })),
     intended_deletes: deletes,
     expected: {
-      root_sha256: hierarchy.finalRoot ? (finalRootChange ? sha256Hex(finalRootChange.body) : hierarchy.root.sha256) : null,
+      root_sha256: hierarchy.finalRoot ? (finalRootChange ? sha256Hex(finalRootChange.body) : authority.canonical_root.sha256) : null,
       root_content_hash: hierarchy.finalRoot?.content_hash ?? null, latest_sha256: latest?.sha256 ?? null,
       retained_latest_count: retainedRoots.length, retained_latest_sha256: digest(retainedRoots),
-      retained_canonical_count: retained.size, retained_canonical_sha256: digest([...retained.values()]),
     },
     totals: { selected_canonical_rows: [...removed.values()].reduce((sum, item) => sum + item.row_count, 0),
       selected_canonical_bytes: [...removed.values()].reduce((sum, item) => sum + item.total_bytes, 0),
@@ -769,20 +879,23 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
     },
     blockers: blockers.sort((a, b) => compare(a.reason, b.reason) || compare(a.key ?? "", b.key ?? "")),
   };
-  return { report, approvedSha256: digest(report), puts };
+  assertMutationSchedule(report);
+  return { report, approvedSha256: digest(report), puts, authority, hierarchy };
 }
 
 export function authenticateRetirementPlan(envelope, approvedSha256) {
   const { report, approvedSha256: recorded } = envelope ?? {};
-  requireThat(report?.schema_version === 2 && report.generation === generation.version &&
+  requireThat(report?.generation === generation.version &&
     sha.test(approvedSha256 ?? "") &&
     recorded === approvedSha256 && digest(report) === recorded, "Retirement approval digest disagrees with the reviewed plan");
+  requireThat(report.schema_version === 3, "Earlier retirement approval or journal requires review under its original proof and the existing settlement procedure");
   requireThat(isDeepStrictEqual(normalizeSelection(report.selection), report.selection), "Invalid approved selection");
   requireThat(report?.archive?.root && path.isAbsolute(report.archive.root) &&
-    report.expected && report.predecessor && report.protected_inventory &&
-    ["blockers", "intended_puts", "intended_deletes"].every(field => Array.isArray(report[field])),
+    report.expected && report.predecessor &&
+    ["blockers", "intended_puts", "intended_deletes", "retained_references", "discovered_days"].every(field => Array.isArray(report[field])),
   "Reviewed plan is missing required evidence");
 
+  assertMutationSchedule(report);
   return report;
 }
 
@@ -804,83 +917,140 @@ function retirementCoverage(deletes, removed, selectedLatest) {
   return { kind: "scopes", scopes: [...exact.values(), ...parents].sort((a, b) => compare(scopeId(a), scopeId(b))) };
 }
 
-export async function inspectFinalGraph(origin, plan, { authority = null, proposedLatest = null } = {}) {
+function assertMutationSchedule(plan) {
+  const ancestors = new Map();
+  for (const { scope } of plan.selected_canonical) {
+    const { day_utc, connector_id } = scope;
+    const year = day_utc.slice(0, 4), month = day_utc.slice(5, 7);
+    ancestors.set(buildHistoryV2ConnectorManifestKey(canonicalRoot, day_utc, connector_id), "connector");
+    ancestors.set(buildHistoryV2DayManifestKey(canonicalRoot, day_utc), "day");
+    ancestors.set(buildR2HistoryV2ObservationsMonthManifestKey(canonicalRoot, year, month), "month");
+    ancestors.set(buildR2HistoryV2ObservationsYearManifestKey(canonicalRoot, year), "year");
+    ancestors.set(rootKey, "root");
+  }
+  const witnesses = new Set(plan.retained_references.map(entry => entry.key));
+  const puts = plan.recovery?.verify_puts ?? plan.intended_puts;
+  const deletes = plan.recovery?.verify_deletes ?? plan.intended_deletes;
+  const used = new Set();
+  for (const entry of puts) {
+    const { key, stage } = entry;
+    requireThat(!used.has(key) && entry.before?.key === key && (stage === "latest"
+      ? key === latestKey && plan.selected_latest.length > 0
+      : witnesses.has(key) && ancestors.get(key) === stage), `PUT key escapes retirement scope: ${key}`);
+    used.add(key);
+  }
+  for (const entry of deletes) {
+    const { key, kind } = entry;
+    let allowed;
+    if (["connector", "day", "month", "year"].includes(kind)) {
+      allowed = witnesses.has(key) && ancestors.get(key) === kind && entry.before?.key === key;
+    } else {
+      const item = scopedKey(key);
+      allowed = item?.kind === kind && item.connector_id === plan.selection.connector_id &&
+        inDates(plan.selection, item.day_utc) &&
+        (kind === "connector_manifest" ? entry.body_identity?.key === key : selected(plan.selection, item)) &&
+        (kind !== "revisioned_index" || plan.blockers.length > 0);
+    }
+    requireThat(!used.has(key) && allowed, `DELETE key escapes retirement scope: ${key}`);
+    used.add(key);
+  }
+  if (plan.recovery) for (const field of ["intended_puts", "intended_deletes"]) {
+    const original = new Map((field === "intended_puts" ? puts : deletes).map(entry => [entry.key, entry]));
+    const seen = new Set();
+    for (const entry of plan[field]) {
+      requireThat(!seen.has(entry.key) && isDeepStrictEqual(entry, original.get(entry.key)),
+        `Recovery schedule exceeds the original approval: ${entry.key}`);
+      seen.add(entry.key);
+    }
+  }
+}
+
+export async function assertAuthorityCurrent(origin, expected, message) {
+  await origin.assertOwned();
+  await Promise.all([[rootKey, expected.canonical_root], [latestKey, expected.latest_global], [controlKey, expected.control]]
+    .map(async ([key, pin]) => {
+      const object = await origin.head(key);
+      requireThat(object.key === key && (pin ? object.exists && object.etag === pin.etag && object.bytes === pin.byte_size &&
+        (!object.sha256 || object.sha256 === pin.sha256) : object.exists === false), message);
+    }));
+  await origin.assertOwned();
+}
+
+export async function inspectFinalGraph(origin, plan, { authority = null, proposedLatest = null, hierarchy = null, additionalDays = [] } = {}) {
   authority ??= await originAuthority(origin);
   const scheduled = plan.recovery?.verify_puts ?? plan.intended_puts;
   const latest = proposedLatest ? { key: latestKey, body: proposedLatest.body } : authority.latest;
-  const reads = new Map([[rootKey, authority.root], [latestKey, latest]]);
-  const changed = new Set(scheduled.map(entry => entry.key));
-  const get = async key => {
-    const object = await origin.get(key);
-    if (changed.has(key)) reads.set(key, object);
-    return object;
-  };
-  const hierarchy = await readHierarchy({ get }, plan.selection, plan.writer_git_sha, authority.root);
-  const { entries, removed } = hierarchy;
   const roots = (proposedLatest ? parseV3Latest(latest) : authority.registry).roots;
-  await verifyRetainedIndexes(origin, entries, roots);
-  requireThat(!removed.size && !roots.some(scope => selected(plan.selection, scope)) &&
+  hierarchy ??= await readHierarchy(origin, plan.selection, plan.writer_git_sha, authority.root,
+    new Set([...plan.discovered_days, ...additionalDays]));
+  requireThat(!hierarchy.removed.size && !roots.some(scope => selected(plan.selection, scope)) &&
     authority.canonical_root.sha256 === plan.expected.root_sha256 &&
     (proposedLatest?.sha256 ?? authority.latest_global.sha256) === plan.expected.latest_sha256 &&
-    hierarchy.finalRoot?.content_hash === plan.expected.root_content_hash &&
-    entries.size === plan.expected.retained_canonical_count && roots.length === plan.expected.retained_latest_count &&
-    digest([...entries.values()]) === plan.expected.retained_canonical_sha256 &&
-    digest(roots) === plan.expected.retained_latest_sha256,
+    hierarchy.finalRoot.content_hash === plan.expected.root_content_hash &&
+    roots.length === plan.expected.retained_latest_count && digest(roots) === plan.expected.retained_latest_sha256,
   "Committed hierarchy or latest membership differs from the approved final state");
   const finalPins = new Map([[rootKey, authority.canonical_root], [latestKey, authority.latest_global]]);
-  for (const entry of scheduled) {
-    const object = reads.get(entry.key);
-    requireThat(object && object.body.length === entry.byte_size && sha256Hex(object.body) === entry.sha256,
-      `Approved final object differs: ${entry.key}`);
-    if (entry.key !== latestKey || !proposedLatest) finalPins.set(entry.key, publicationObjectIdentity(object, entry.key));
+  const removedKeys = new Set((plan.recovery?.verify_deletes ?? plan.intended_deletes).map(entry => entry.key));
+  for (const evidence of plan.retained_references) {
+    const refs = hierarchy.parentRefs.get(evidence.key);
+    const changed = new Set(evidence.changed_children);
+    const retained = refs?.filter(ref => !changed.has(ref.manifest_key)) ?? [];
+    requireThat((refs ? !removedKeys.has(evidence.key) : removedKeys.has(evidence.key)) &&
+      retained.length === evidence.count && digest(retained) === evidence.sha256,
+    `Retained canonical references differ: ${evidence.key}`);
   }
-  for (const key of [rootKey, latestKey]) {
-    const before = key === rootKey ? plan.predecessor.canonical_root : plan.predecessor.latest_global;
-    requireThat(changed.has(key) || isDeepStrictEqual(before, finalPins.get(key)), `Unchanged authority pin differs: ${key}`);
+  for (const entry of scheduled) {
+    const actual = entry.key === latestKey ? proposedLatest ?? authority.latest_global : hierarchy.readPins.get(entry.key);
+    requireThat(actual?.byte_size === entry.byte_size && actual.sha256 === entry.sha256,
+      `Approved final object differs: ${entry.key}`);
+    if (entry.key !== latestKey || !proposedLatest) finalPins.set(entry.key, actual);
+  }
+  for (const [key, before] of [[rootKey, plan.predecessor.canonical_root], [latestKey, plan.predecessor.latest_global]]) {
+    requireThat(scheduled.some(entry => entry.key === key) || isDeepStrictEqual(before, finalPins.get(key)),
+      `Unchanged authority pin differs: ${key}`);
   }
   const { canonical_root, latest_global, control } = authority;
-  const { committedAggregates, committedDays, committedConnectors } = hierarchy;
-  return { authority: { canonical_root, latest_global, control }, finalPins,
-    committedAggregates, committedDays, committedConnectors,
-    retainedPollutants: entries, retainedParquet: hierarchy.references };
+  return { authority: { canonical_root, latest_global, control }, finalPins, committed: hierarchy.committed,
+    ...(proposedLatest ? {} : { currentPair: [authority.root, authority.latest] }) };
 }
 
-async function inspectFinalInventory(origin, plan, graph,
-  { beforeCleanup = false, priorListing = null, discoverCleanup = false } = {}) {
+async function inspectFinalInventory(origin, plan, graph, { physical = null, discoverCleanup = false } = {}) {
+  physical ??= await discoverPhysical(origin, plan.selection);
+  const { selectedObjects, connectorObjects, unknown, days } = physical;
   const deletionByKey = new Map(plan.intended_deletes.map(object => [object.key, object]));
-  const excluded = new Set([...(plan.recovery?.verify_puts ?? plan.intended_puts).map(object => object.key),
-    ...deletionByKey.keys(), latestKey]);
-  const outstanding = [];
-  const finalPins = new Map(graph?.finalPins);
-  const finalListing = new Map(), present = new Set();
-  const expectPresent = beforeCleanup ? new Set(deletionByKey.keys()) : new Set();
-  const preservation = await inventory(origin, key => excluded.has(key), (listed, item) => {
+  const originalDeletes = plan.recovery?.verify_deletes ?? plan.intended_deletes;
+  const outstanding = unknown.map(item => item.key);
+  const present = new Set();
+  const check = listed => {
     const { key, byte_size, etag, last_modified } = listed;
     const scheduled = deletionByKey.get(key);
-    if ((beforeCleanup || discoverCleanup) && scheduled) {
+    if (discoverCleanup && scheduled) {
       requireThat(byte_size === scheduled.byte_size && etag === scheduled.etag && last_modified === scheduled.last_modified,
         `Scheduled cleanup identity changed before cleanup: ${key}`);
-      expectPresent.delete(key);
       present.add(key);
-    } else if (scheduled || (item?.connector_id === plan.selection.connector_id && inDates(plan.selection, item.day_utc) &&
-      ((item.pollutant_code !== undefined && selected(plan.selection, item)) ||
-        (item.kind === "unsupported" && !pollutant.test(item.pollutant_code ?? "")) ||
-        (item.kind === "connector_manifest" && graph && !graph.committedConnectors.has(key))))) {
-      outstanding.push(key);
+    } else outstanding.push(key);
+  };
+  for (const row of selectedObjects.values()) check(row);
+  for (const row of connectorObjects.values()) {
+    if (!graph?.committed.has(row.key) || deletionByKey.has(row.key)) check(row);
+  }
+  const exactKeys = new Set(originalDeletes.filter(entry => ["year", "month", "day", "connector"].includes(entry.kind) &&
+    !connectorObjects.has(entry.key)).map(entry => entry.key));
+  for (const day of days) {
+    const dayKey = buildHistoryV2DayManifestKey(canonicalRoot, day);
+    if (!graph?.committed.has(dayKey)) exactKeys.add(dayKey);
+  }
+  for (const key of exactKeys) {
+    if (discoverCleanup) {
+      const row = await exactListed(origin, key);
+      if (row) check(row);
+    } else {
+      const head = await origin.head(key);
+      requireThat(head.key === key && typeof head.exists === "boolean", `Invalid absence evidence: ${key}`);
+      if (head.exists) outstanding.push(key);
     }
-    const final = finalPins.get(key);
-    if (final) {
-      requireThat(byte_size === final.byte_size && etagFromListing(listed) === final.etag,
-        `Final object tracking differs from listing: ${key}`);
-      requireThat(!priorListing || isDeepStrictEqual(priorListing.get(key), listed),
-        `Final authority object changed during cleanup: ${key}`);
-      finalListing.set(key, listed);
-      finalPins.delete(key);
-    }
-  });
-  requireThat(!finalPins.size, `Final authority is missing from listing: ${finalPins.keys().next().value}`);
-  requireThat(!expectPresent.size, `Scheduled cleanup object disappeared early: ${expectPresent.values().next().value}`);
-  return { preserved: isDeepStrictEqual(preservation, plan.protected_inventory), outstanding: outstanding.sort(compare), finalListing, present };
+  }
+  return { outstanding: [...new Set(outstanding)].sort(compare), present };
 }
 
 function matchesFinalControl(origin, plan, authority) {
@@ -900,30 +1070,26 @@ export async function verifyRetirement({ origin, envelope, approvedSha256, onVer
     const plan = authenticateRetirementPlan(envelope, approvedSha256);
     requireThat(isDeepStrictEqual(origin.target, plan.target), "Verification target differs from the reviewed plan");
     const failures = [];
-    let graph, outstanding = [], logical = false, physical = false, preserved = false, publication = false;
+    let graph, outstanding = [], logical = false, physical = false, publication = false;
     try {
-      graph = await inspectFinalGraph(origin, plan);
+      origin.progress?.stage("verify_scoped_authority");
+      const authority = await originAuthority(origin);
+      const listing = await discoverPhysical(origin, plan.selection);
+      graph = await inspectFinalGraph(origin, plan, { authority, additionalDays: listing.days });
       logical = true;
-    } catch (error) { failures.push(error.message); }
-    try {
-      ({ preserved, outstanding } = await inspectFinalInventory(origin, plan, graph));
+      ({ outstanding } = await inspectFinalInventory(origin, plan, graph, { physical: listing }));
       physical = outstanding.length === 0;
-      if (!preserved) failures.push("Protected R2 inventory differs from the reviewed predecessor");
       if (!physical) failures.push("Selected or scheduled physical objects still exist");
-    } catch (error) { failures.push(error.message); }
-    try {
-      const authority = await originAuthority(origin, { registry: false });
-      requireThat(!graph || isDeepStrictEqual(pins(graph.authority), pins(authority)),
-        "Publication authority changed during verification");
+      await assertAuthorityCurrent(origin, pins(authority), "Publication authority changed during verification");
       publication = matchesFinalControl(origin, plan, authority);
       if (!publication) failures.push(`Publication control is incompatible with the reviewed operation: ${publicationAdmission(origin, authority)}`);
     } catch (error) { failures.push(error.message); }
     if (plan.blockers.length) failures.push("The reviewed plan contains outstanding blockers");
-    const ok = !failures.length && logical && physical && preserved && publication;
+    const ok = !failures.length && logical && physical && publication;
     if (ok) onVerifiedGraph?.(graph);
-    return { ok, approved_sha256: approvedSha256,
-      target: origin.target, logical_absence: logical, physical_absence: physical,
-      protected_inventory_preserved: preserved, publication_control_consistent: publication, outstanding, failures };
+    return { ok, approved_sha256: approvedSha256, target: origin.target,
+      logical_absence: logical, physical_absence: physical, retained_authority_preserved: logical,
+      authority: graph ? pins(graph.authority) : null, publication_control_consistent: publication, outstanding, failures };
   });
 }
 
@@ -998,8 +1164,10 @@ async function planRecovery({ origin, recovery, writerSha, writerWorktreeSha256 
     typeof settlement_evidence === "string" && settlement_evidence.trim() === settlement_evidence &&
     settlement_evidence.length > 0 && settlement_evidence.length <= 500 && /^[a-f0-9]{40}$/.test(writerSha) &&
     sha.test(writerWorktreeSha256), "Recovery requires the original plan digest, journal and reviewed settlement evidence");
+  origin.progress?.stage("recovery_journal");
   const { plan: source, operation, completedDeletes, readbacks, journalSha256 } = await readRecoveryJournal(journal_path, source_sha256);
   requireThat(isDeepStrictEqual(source.target, origin.target), "Recovery journal targets a different R2 configuration");
+  origin.progress?.stage("recovery_predecessor");
   const authority = await originAuthority(origin);
   const predecessor = pins(authority);
   const accepted = source.recovery?.accepted ?? {
@@ -1039,25 +1207,27 @@ async function planRecovery({ origin, recovery, writerSha, writerWorktreeSha256 
   }
   // Keep normal orphan discovery unchanged. Only prior approved keys can be
   // admitted here, with a fresh final-graph proof and exact origin identities.
-  const graph = await inspectFinalGraph(origin, source, { authority, proposedLatest });
+  origin.progress?.stage("recovery_scoped_authority");
+  const physical = await discoverPhysical(origin, source.selection);
+  const graph = await inspectFinalGraph(origin, source, { authority, proposedLatest, additionalDays: physical.days });
   for (const [key, pin] of readbacks) {
     requireThat(isDeepStrictEqual(graph.finalPins.get(key), pin), `Verified publication identity changed after interruption: ${key}`);
   }
-  const inventory = await inspectFinalInventory(origin, source, graph, { discoverCleanup: true });
-  requireThat(inventory.preserved && !inventory.outstanding.length,
-    `Unexpected object or protected inventory drift during recovery: ${inventory.outstanding[0] ?? "protected inventory"}`);
+  const inventory = await inspectFinalInventory(origin, source, graph, { physical, discoverCleanup: true });
+  requireThat(!inventory.outstanding.length, `Unexpected scoped object during recovery: ${inventory.outstanding[0]}`);
   const deletes = source.intended_deletes.filter(entry => inventory.present.has(entry.key));
   for (const entry of deletes) {
     requireThat(!completedDeletes.has(entry.key), `A previously verified deletion reappeared: ${entry.key}`);
     checkDeleteScope(entry, source, graph);
   }
-  const archive = await readArchive(source.archive.root, source.selection, origin.diagnostics);
+  origin.progress?.stage("recovery_preservation");
+  const archive = await readArchive(source.archive.root, source.selection, origin,
+    source.archive.objects.filter(entry => entry.kind === "connector_manifest").map(entry => entry.key));
   requireThat(archive.root === source.archive.root && !archive.gaps.length &&
     isDeepStrictEqual([...archive.objects.values()].sort(byKey), source.archive.objects) &&
     isDeepStrictEqual([...archive.scopes.values()].sort((a, b) => compare(scopeId(a), scopeId(b))), source.archive.scopes),
   "Preservation archive differs from the original reviewed evidence");
-  requireThat(isDeepStrictEqual(predecessor, pins(await originAuthority(origin, { registry: false }))),
-    "Recovery authority changed during planning");
+  await assertAuthorityCurrent(origin, predecessor, "Recovery authority changed during planning");
   const report = {
     ...source, writer_git_sha: writerSha, writer_worktree_sha256: writerWorktreeSha256,
     predecessor, intended_puts: puts.map(({ body: _body, ...entry }) => entry), intended_deletes: deletes,
@@ -1065,9 +1235,11 @@ async function planRecovery({ origin, recovery, writerSha, writerWorktreeSha256 
       proposed_transitions: ["begin_scoped_recovery", "prepare_origin_pair", "finish_clean_after_verified_cleanup"] } : null,
     totals: { ...source.totals, present_objects: deletes.length, present_bytes: deletes.reduce((sum, entry) => sum + entry.byte_size, 0) },
     recovery: { journal_path, source_sha256, settlement_evidence, journal_sha256: journalSha256, accepted, verify_puts: verifyPuts,
+      verify_deletes: source.recovery?.verify_deletes ?? source.intended_deletes,
       already_absent_count: source.intended_deletes.length - deletes.length },
   };
-  return { report, approvedSha256: digest(report), puts, recoveryControl: authority.control };
+  assertMutationSchedule(report);
+  return { report, approvedSha256: digest(report), puts, authority, recoveryControl: authority.control };
 }
 
 export async function createJournal(directory, plan, approval, originalOperation) {
@@ -1107,9 +1279,8 @@ async function probeBatch(entries, probe) {
 function checkDeleteScope(entry, plan, graph) {
   const { key } = entry;
   const classification = classifyV3PublicationKey(key);
-  const { committedAggregates, committedDays, committedConnectors } = graph;
   requireThat(classification && !classification.prefix && key !== latestKey && key !== rootKey &&
-    !graph.finalPins.has(key) && !committedAggregates.has(key) && !committedDays.has(key) && !committedConnectors.has(key),
+    !graph.finalPins.has(key) && !graph.committed.has(key),
   `Cleanup key is unsupported or required by final authority: ${key}`);
   if (["year", "month", "day", "connector"].includes(entry.kind)) {
     requireThat(entry.before?.key === key && ["aggregate", "parent"].includes(classification.kind),
@@ -1188,9 +1359,13 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
     "Stale approved plan: exact locked revalidation changed the reviewed predecessor, archive, or schedule");
   const { puts } = fresh;
   const deletes = fresh.report.intended_deletes;
-  if (!puts.length && !deletes.length && !(plan.recovery && plan.admission === "tracked_strict")) {
-    const result = await verifyRetirement({ origin, envelope, approvedSha256 });
-    return { ...result, no_op: true };
+  if (!puts.length && !deletes.length && !plan.recovery) {
+    const graph = fresh.authority && await inspectFinalGraph(origin, plan, {
+      authority: fresh.authority, hierarchy: fresh.hierarchy,
+    });
+    return { ok: true, approved_sha256: approvedSha256, target: origin.target, no_op: true,
+      logical_absence: true, physical_absence: true, retained_authority_preserved: true,
+      ...(graph ? { authority: pins(graph.authority) } : {}), publication_control_consistent: true };
   }
   requireThat(operationIdentity?.writer_git_sha === writerSha && lockEvidence && journalDirectory,
     "APPLY requires an original lock operation and external durable journal directory");
@@ -1214,6 +1389,7 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
   };
   const enter = async next => {
     stage = next;
+    origin.progress?.stage(next);
     activeKeys = [];
     await journal.append("stage", { stage });
   };
@@ -1252,8 +1428,7 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
   try {
     await timed(origin, "publication_ms", async () => {
       await enter("publication");
-      requireThat(isDeepStrictEqual(plan.predecessor, pins(await originAuthority(origin, { registry: false }))),
-        "Approved predecessor changed after durable journal creation");
+      await assertAuthorityCurrent(origin, plan.predecessor, "Approved predecessor changed after durable journal creation");
       if (plan.admission === "tracked_strict") {
         state = createV3PublicationState({ r2: {}, assertOwned: origin.assertOwned, assertMutationOwnership: true,
           getObject: ({ key }) => origin.get(key), putConditional });
@@ -1265,33 +1440,32 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
       beginning = false;
       for (const entry of puts) {
         activeKeys = [entry.key];
-        const current = await origin.get(entry.key);
-        requireThat(samePin(current, entry.before), `Publication predecessor changed: ${entry.key}`);
         if (entry.key === latestKey && state) {
           const artifact = { key: entry.key, body: entry.body, sha256: sha256Hex(entry.body), byte_size: entry.body.length };
           await prepare(artifact);
           await mutation("publish_latest", [entry.key], () => state.publishLatest(artifact));
         } else {
           const write = () => publishConditional(origin, entry);
-          await mutation(entry.key === latestKey ? "publish_latest" : "put", [entry.key], state
-            ? () => state.mutate([entry.key], write, { body: entry.body, predecessor: current }) : write);
+          if (state) {
+            const current = await origin.get(entry.key);
+            requireThat(samePin(current, entry.before), `Publication predecessor changed: ${entry.key}`);
+            await mutation("put", [entry.key], () => state.mutate([entry.key], write, { body: entry.body, predecessor: current }));
+          } else await mutation(entry.key === latestKey ? "publish_latest" : "put", [entry.key], write);
         }
+        origin.progress?.advance("keys_processed");
       }
       if (state && !prepared) {
-        const latest = await origin.get(latestKey);
-        requireThat(samePin(latest, plan.predecessor.latest_global), "Unchanged latest predecessor drifted");
-        await prepare({ ...plan.predecessor.latest_global, body: latest.body });
+        const head = await origin.head(latestKey);
+        requireThat(head.exists && head.key === latestKey && head.etag === plan.predecessor.latest_global.etag &&
+          head.bytes === plan.predecessor.latest_global.byte_size, "Unchanged latest predecessor drifted");
+        await prepare({ ...plan.predecessor.latest_global, body: fresh.authority.latest.body });
       }
     });
 
     await enter("pre_cleanup_verification");
     const graph = await timed(origin, "verification_ms", async () => {
       const graph = await inspectFinalGraph(origin, plan);
-      const preCleanup = await inspectFinalInventory(origin, plan, graph, { beforeCleanup: true });
-      requireThat(preCleanup.preserved && !preCleanup.outstanding.length,
-        `Unexpected objects or protected inventory drift before cleanup: ${preCleanup.outstanding[0] ?? "protected inventory"}`);
-      requireThat(isDeepStrictEqual(pins(graph.authority), pins(await originAuthority(origin, { registry: false }))),
-        "Authority changed during pre-cleanup verification");
+      await assertAuthorityCurrent(origin, pins(graph.authority), "Authority changed during pre-cleanup verification");
       if (state) {
         const control = graph.authority.control?.value;
         requireThat(control?.state === "dirty" && control.verification_mode === "strict" &&
@@ -1299,7 +1473,7 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
           control.pending.prepared?.plan_sha256 === approvedSha256 && isDeepStrictEqual(control.pending.operation, operationIdentity),
         "Dirty prepared control no longer covers the original operation");
       } else requireThat(!graph.authority.control, "Control appeared during untracked retirement");
-      return { ...graph, priorListing: preCleanup.finalListing };
+      return graph;
     });
     await journal.append("verified_authority", { authority: pins(graph.authority), before_cleanup: true });
 
@@ -1326,23 +1500,23 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
           for (const [index, key] of keys.entries()) await state.assertParentDelta(key, null, probes[index].value);
         }
         await mutation("delete", keys, state ? () => state.mutate(keys, remove) : remove);
+        origin.progress?.advance("keys_processed", keys.length);
       }
     });
 
     await enter("final_verification");
     const authority = await timed(origin, "verification_ms", async () => {
-      const inventory = await inspectFinalInventory(origin, plan, graph, { priorListing: graph.priorListing });
-      requireThat(inventory.preserved && !inventory.outstanding.length,
-        `Cleanup verification failed: ${inventory.outstanding[0] ?? "protected inventory drift"}`);
-      const authority = await originAuthority(origin, { registry: false });
-      requireThat(isDeepStrictEqual(pins(graph.authority), pins(authority)), "Authority changed during physical cleanup");
-      return authority;
+      const inventory = await inspectFinalInventory(origin, plan, graph);
+      requireThat(!inventory.outstanding.length, `Cleanup verification failed: ${inventory.outstanding[0]}`);
+      await assertAuthorityCurrent(origin, pins(graph.authority), "Authority changed during physical cleanup");
+      return graph.authority;
     });
     await journal.append("verified_authority", { authority: pins(authority), before_cleanup: false });
     if (state) {
       await enter("finish_clean");
       closingPair = { canonical_root: authority.canonical_root, latest_global: authority.latest_global };
-      const finished = await mutation("finish_clean_control", [controlKey], () => state.finish());
+      for (const object of graph.currentPair) state.observe(object);
+      const finished = await mutation("finish_clean_control", [controlKey], () => state.finish({ requireObserved: true }));
       const final = { ...authority, control: finished };
       requireThat(matchesFinalControl(origin, plan, final), "Final clean control differs from the approved operation");
     }
@@ -1350,7 +1524,7 @@ export async function applyRetirement({ origin, envelope, approvedSha256, execut
     await journal.append("completed", { approved_sha256: approvedSha256 });
     return { ok: true, approved_sha256: approvedSha256, target: origin.target, journal_path: journal.filename,
       published: puts.length, deleted: deletes.length, logical_absence: true, physical_absence: true,
-      protected_inventory_preserved: true, publication_control_consistent: true };
+      retained_authority_preserved: true, publication_control_consistent: true };
   } catch (error) {
     try {
       await journal.append("failed", { stage, active_keys: activeKeys, error: error.message,
