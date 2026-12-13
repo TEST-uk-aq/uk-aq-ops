@@ -1083,7 +1083,7 @@ function matchesFinalControl(origin, plan, authority) {
   if (plan.admission !== "tracked_strict" || mode !== "tracked_strict") return false;
   const previous = plan.publication_control;
   const current = authority.control.value;
-  const changed = plan.recovery || plan.intended_puts.length + plan.intended_deletes.length > 0;
+  const changed = Boolean(plan.recovery) || plan.intended_puts.length + plan.intended_deletes.length > 0;
   return current.epoch_id === previous.epoch_id && current.baseline_proof_sha256 === previous.baseline_proof_sha256 &&
     current.revision === previous.revision + (changed ? 3 : 0) &&
     (changed || isDeepStrictEqual(authority.control.identity, plan.predecessor.control));
