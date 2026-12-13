@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "enabled": false,
+  "sources": {
+    "current": {
+      "state": "/absolute/private/controller-state",
+      "repositories_root": "/absolute/private/repositories",
+      "earlier_repositories_roots": []
+    }
+  },
+  "candidates": {
+    "communities-timer": {
+      "source": "current",
+      "run": "20000101T000000Z_overnight_00000000",
+      "task": "replace-with-recorded-task",
+      "experiment": 1,
+      "repository": "TEST-uk-aq/uk-aq-ingest",
+      "candidate": "db49884e1fcfbb6ff976a78b3d6c33a067d7ea27"
+    }
+  }
+}

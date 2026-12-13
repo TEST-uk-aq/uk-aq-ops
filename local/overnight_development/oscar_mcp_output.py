@@ -516,3 +516,109 @@ def project(method, value, run, proposal_id=None):
     if obj(value) != {"status": expected}:
         raise ResponseError()
     return {"status": expected}
+
+
+def project_review(method, value, approval, params):
+    """Allowlist typed results and bind their identities back to the local approval."""
+    from overnight_review import (INVENTORY_FILES, INVENTORY_PAGE_SIZE, MAX_FILES, MAX_HUNKS,
+                                  OMISSIONS, OUTCOMES, Unavailable, reviewed_path, screened)
+
+    def bounded_int(low, high):
+        def check(item):
+            if not low <= integer(item) <= high:
+                raise ResponseError()
+            return item
+        return check
+
+    def path(item):
+        return str(reviewed_path(string(item)))
+
+    def file(item):
+        fields = {"path": path, "status": literal("A|M|D"), "additions": bounded_int(0, 1_000_000),
+                  "deletions": bounded_int(0, 1_000_000), "archive_of": nullable(path)}
+        result = record(item, fields, required=fields)
+        if (result["archive_of"] is None) == result["path"].startswith("archive/"):
+            raise ResponseError()
+        return result
+
+    def piece(item):
+        return screened(string(item))
+
+    def candidate(item, entry, extra):
+        identity = {"candidate_id": entry.id, "repository": entry.repository, "run": entry.run,
+                    "task": entry.task, "experiment": entry.experiment, "candidate": entry.candidate}
+        item = obj(item)
+        if any(type(item.get(key)) is not type(value) or item[key] != value for key, value in identity.items()):
+            raise ResponseError()
+        fields = {"baseline": nullable(literal(rf"{HEX}{{40}}")),
+                  "disposition": literal("retained|held|unavailable"), "available": boolean,
+                  "reason": nullable(literal("|".join(OUTCOMES))),
+                  "structural": literal("passed|not_recorded|unconfirmed"),
+                  "deployment": literal("confirmed|rolled_back|not_recorded|unconfirmed"),
+                  "operational_acceptance": literal("accepted|not_recorded|unconfirmed"),
+                  "file_total": nullable(bounded_int(1, MAX_FILES)), **extra}
+        projected = record(item, fields, required=fields)
+        available = projected["available"]
+        if (available != (projected["reason"] is None) or available != (projected["file_total"] is not None)
+                or available and (projected["disposition"] != "retained" or projected["baseline"] is None)):
+            raise ResponseError()
+        return {**identity, **projected}
+
+    def inventory_files(item):
+        if type(item) is not list or len(item) > INVENTORY_FILES:
+            raise ResponseError()
+        return [file(entry) for entry in item]
+
+    try:
+        if method == "retained_candidates":
+            page = params["page"]
+            entries = sorted(approval.candidates)
+            first = (page - 1) * INVENTORY_PAGE_SIZE
+            batch = entries[first:first + INVENTORY_PAGE_SIZE]
+            next_page = page + 1 if first + len(batch) < len(entries) else None
+            fields = {"page": integer, "total": integer, "next_page": nullable(integer), "candidates": lambda i: i}
+            result = record(value, fields, required=fields)
+            items = result["candidates"]
+            if (result["page"] != page or result["total"] != len(entries) or result["next_page"] != next_page or
+                    type(items) is not list or len(items) != len(batch)):
+                raise ResponseError()
+            projected = [candidate(item, approval.candidates[ident],
+                                   {"files": inventory_files, "files_omitted": nullable(bounded_int(0, MAX_FILES))})
+                         for item, ident in zip(items, batch)]
+            for item in projected:
+                total = item["file_total"]
+                count = len(item["files"])
+                if (count != (min(total, INVENTORY_FILES) if total else 0) or
+                        item["files_omitted"] != (total - count if total else None)):
+                    raise ResponseError()
+            return {**result, "candidates": projected}
+
+        entry = approval.candidates.get(params["candidate_id"])
+        if method != "candidate_diff" or entry is None:
+            raise ResponseError()
+        fields = {"file": nullable(file), "file_page": bounded_int(1, MAX_FILES),
+                  "next_file_page": nullable(bounded_int(1, MAX_FILES)),
+                  "hunk_page": bounded_int(1, MAX_HUNKS), "next_hunk_page": nullable(bounded_int(1, MAX_HUNKS)),
+                  "hunk_total": nullable(bounded_int(0, 1_000_000)), "patch_header": nullable(piece),
+                  "hunk": nullable(piece), "omission": nullable(literal("|".join(OMISSIONS)))}
+        result = candidate(value, entry, fields)
+        file_page, hunk_page = params["file_page"], params["hunk_page"]
+        file_total, hunk_total = result["file_total"] or 0, result["hunk_total"]
+        if (result["file_page"] != file_page or result["hunk_page"] != hunk_page or
+                (result["file"] is not None) != (file_page <= file_total) or
+                result["next_file_page"] != (file_page + 1 if file_page < file_total else None)):
+            raise ResponseError()
+        if (result["file"] is None or result["omission"] is not None) and (
+                result["hunk"] is not None or result["patch_header"] is not None):
+            raise ResponseError()
+        archived = result["file"] is not None and result["file"]["archive_of"] is not None
+        if archived != (result["omission"] == "archive_copy"):
+            raise ResponseError()
+        if result["omission"] != "patch_limit":
+            if result["next_hunk_page"] != (hunk_page + 1 if hunk_total and hunk_page < hunk_total else None):
+                raise ResponseError()
+        elif result["next_hunk_page"] is not None:
+            raise ResponseError()
+        return result
+    except Unavailable:
+        raise ResponseError() from None

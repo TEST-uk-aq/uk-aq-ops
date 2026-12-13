@@ -114,10 +114,11 @@ class PinnedBaselineConflict(PolicyError):
 
 
 class GitTransport:
-    def __init__(self, home, config, token, tick, *, store=None, cache_event=lambda _: None):
+    def __init__(self, home, config, token, tick, *, store=None, cache_event=lambda _: None, read_only=False):
         self.home, self.config, self.token, self.tick = home, config, token, tick
         self.store = store
         self.cache_event = cache_event
+        self.read_only = read_only
         self.owner = config["test_owner"]
         self.root = Path(config["repositories_root"])
 
@@ -125,7 +126,8 @@ class GitTransport:
         return f"https://github.com/{self.owner}/{repo}.git"
 
     def git(self, directory, *args, remote=False, success=(0,), timeout=45, safe_finish=False,
-            limit=65536, index=None, local_transfer=False):
+            limit=65536, index=None, local_transfer=False,
+            git_dir=None, exact=False, payload=None, truncate=False):
         env = minimal_env(self.home)
         if index is not None:
             env["GIT_INDEX_FILE"] = str(index)
@@ -133,6 +135,18 @@ class GitTransport:
                           "core.sshCommand": "/usr/bin/false", "http.followRedirects": "false",
                           "protocol.allow": "never", "protocol.https.allow": "always",
                           "commit.gpgSign": "false", "maintenance.auto": "false", "gc.auto": "0"}
+        if self.read_only:
+            if (remote or local_transfer or index is not None or args[0] not in {
+                    "config", "cat-file", "show-ref", "merge-base", "diff-tree", "ls-tree"}):
+                raise PolicyError("Git operation is outside candidate review")
+            command_config.update({"protocol.https.allow": "never", "core.attributesFile": "/dev/null"})
+            env.update({"GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+                        "GIT_ATTR_NOSYSTEM": "1", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
+            if git_dir is not None:
+                # Explicit object store. Ignore the checkout, including its index and attributes.
+                env.update({"GIT_DIR": str(git_dir), "GIT_IMPLICIT_WORK_TREE": "0",
+                            "GIT_INDEX_FILE": str(git_dir / "uk-aq-review-no-index")})
+                command_config["core.bare"] = "true"
         if local_transfer:
             if remote or args[0] != "fetch":
                 raise PolicyError("Local Git transfer is restricted to controller fetches")
@@ -150,16 +164,19 @@ class GitTransport:
             env[f"GIT_CONFIG_VALUE_{i}"] = value
         tick = (lambda: self.tick(safe_finish=True)) if safe_finish else self.tick
         try:
-            status, output = capture(["/usr/bin/git", *args], directory, env, timeout, tick=tick, limit=limit)
+            status, output = capture(["/usr/bin/git", *args], directory, env, timeout, tick=tick,
+                                     limit=limit, structured=self.read_only, payload=payload)
         except TimeoutError:
             # Report only the operation name, never the authenticated environment.
             raise TimeoutError(f"Git {args[0]} timed out after {timeout} seconds") from None
-        if status not in success or len(output) > limit:
+        if status not in success or (len(output) > limit and not (self.read_only and truncate)):
             # Git stderr may include a remote response or credential-bearing hook output.
             raise PolicyError(f"Git {args[0]} failed or output exceeded its limit (exit {status})")
-        return output.decode("utf-8", errors="strict").rstrip("\n")
+        return output if exact else output.decode("utf-8", errors="strict").rstrip("\n")
 
     def api(self, path, method="GET", payload=None):
+        if self.read_only:
+            raise PolicyError("GitHub API is outside candidate review")
         self.tick(safe_finish=method != "GET")
         url = "https://api.github.com" + path
         req = request.Request(url, method=method,

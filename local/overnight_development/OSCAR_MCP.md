@@ -221,3 +221,169 @@ cd "$oscar_src"
 ```
 
 The targeted checks use temporary scratch controller state. They cover fixed routing, tool availability and expiry, malformed or over-scope inputs, template matching and task budget, proposal isolation and durability, credentials absent from the child environment, timeout and output bounds, and output projection. They prepare scratch records and exercise scoped state changes without launching Codex.
+
+## Review retained TEST candidates
+
+Candidate review has a separate local approval. Enable it after reviewing the existing tunnel audience and
+the original source scopes and their sensitivity. Both tools are hidden by default. Review can serve approved
+candidates from stopped runs. Run binding, proposal settings and management grants use their existing paths.
+
+### Install a version-specific runtime
+
+After separately approving the installation, run from the reviewed TEST Ops checkout. The source manifest pins
+the installed implementation, including a reviewed working-tree version. Retain the existing runtime, state,
+Git objects, venv, settings, tunnel key and authentication vault.
+
+~~~bash
+umask 077
+src="$(pwd -P)/local/overnight_development"
+runtime="$HOME/.config/uk-aq-oscar/retained-review-20261213"
+mkdir -m 700 "$runtime" || exit 1
+install -d -m 700 "$runtime/controller"
+install -m 600 "$src"/overnight*.py "$src"/oscar_mcp*.py "$runtime/controller/"
+install -m 600 "$src/requirements-oscar-mcp.txt" "$runtime/controller/"
+(cd "$runtime/controller" && shasum -a 256 *.py requirements-oscar-mcp.txt) > "$runtime/source-sha256.txt"
+python3 -m venv "$runtime/venv"
+uv --no-config pip sync --python "$runtime/venv/bin/python" --require-hashes \
+  --default-index https://pypi.org/simple "$runtime/controller/requirements-oscar-mcp.txt"
+uv --no-config pip check --python "$runtime/venv/bin/python"
+approval="$runtime/candidate-review.json"
+install -m 600 "$src/candidate-review.example.json" "$approval"
+~~~
+
+Set each source's private state directory and the exact private repository root recorded for that source. For each
+candidate enter a local ID, source, exact run, task, experiment number, full TEST repository identity and commit.
+The approval supports up to 24 candidates across four sources. An earlier installation with its own durable state
+can be a separate source. For the same recorded state, the optional <code>earlier_repositories_roots</code> array
+can bind up to two exact private earlier Git roots. Review uses only their expected TEST cache or dedicated
+branch for the recorded candidate. Leave this array empty until the earlier root is verified and approved.
+
+The following read-only lookup yields the run, task and experiment for the known revisions. Repeat it only for an
+explicitly selected earlier state directory. Keep this output local. A source with an uncheckpointed WAL or
+rollback journal is temporarily unavailable. Retry after the ordinary controller connection checkpoints and
+closes. An absent egress revision in one cache is inconclusive.
+
+~~~bash
+state="/absolute/private/controller-state"
+python3 -B - "$state" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+p = Path(sys.argv[1]).resolve(strict=True) / "state.sqlite3"
+for suffix in ("-wal", "-journal"):
+    sidecar = p.with_name(p.name + suffix)
+    if sidecar.exists() and sidecar.stat().st_size:
+        raise SystemExit("Wait for the source state to be checkpointed.")
+revisions = ("e402eaf7f94adb197bd735569cb197adac068368",
+             "db49884e1fcfbb6ff976a78b3d6c33a067d7ea27",
+             "0c36f0eaf10b9a064c3c4949f0697d42966f3be5")
+with sqlite3.connect(p.as_uri() + "?mode=ro&immutable=1", uri=True) as db:
+    db.row_factory = sqlite3.Row
+    rows = db.execute("""
+        SELECT e.run,e.task,e.number AS experiment,e.candidate,e.baseline,e.status,
+               json_extract(r.config,'$.test_owner') || '/' || t.repo AS repository,
+               json_extract(r.config,'$.repositories_root') AS repositories_root
+        FROM experiments e JOIN runs r ON r.id=e.run
+        JOIN tasks t ON t.run=e.run AND t.id=e.task
+        WHERE e.candidate IN (?,?,?) ORDER BY e.run,e.task,e.number
+    """, revisions)
+    for row in rows:
+        print(json.dumps(dict(row)))
+PY
+vi "$approval"
+~~~
+
+Set <code>enabled</code> to <code>true</code> after reviewing all entries. An approval file change invalidates
+the old adapter's approval hash until reconnect. The separate startup argument survives ordinary run rebinding.
+
+~~~bash
+settings="/absolute/private/current/oscar-mcp.json"
+reviewctl() {
+  "$runtime/venv/bin/python" -E -s -B "$runtime/controller/overnight.py" "$@"
+}
+reviewctl retained-candidates --approval "$approval" --page 1
+reviewctl candidate-diff --approval "$approval" communities-timer --file-page 1 --hunk-page 1
+/usr/bin/env -i "$runtime/venv/bin/python" -E -s -B "$runtime/controller/oscar_mcp.py" \
+  --settings "$settings" --candidate-review "$approval" --check-config
+~~~
+
+Expect JSON on stdout and a bounded local receipt on stderr from each review command. Receipt logs contain
+identities and outcomes. Keep them private.
+
+### Reload and verify the existing tunnel
+
+Use the service's actual label, profile path and readiness port. Copy the existing profile and edit only its
+controller MCP command. Keep the existing tunnel ID, key file reference, trust settings and loopback listener.
+Use the absolute runtime, settings and approval paths from above in the command.
+
+~~~text
+/usr/bin/env -i "<runtime>/venv/bin/python" -E -s -B
+"<runtime>/controller/oscar_mcp.py" --settings "<settings>" --candidate-review "<approval>"
+~~~
+
+~~~bash
+label=uk.aq.oscar-tunnel
+service="gui/$(id -u)/$label"
+launchctl print "$service"
+profile="/absolute/private/current/tunnel.yaml"
+ready_url="http://127.0.0.1:8080/readyz"
+tunnel_client="$(command -v tunnel-client)"
+install -m 600 "$profile" "$runtime/tunnel.before.yaml"
+install -m 600 "$profile" "$runtime/tunnel.next.yaml"
+vi "$runtime/tunnel.next.yaml"
+/usr/bin/env -i "$tunnel_client" doctor --profile-file "$runtime/tunnel.next.yaml" --explain
+staged="$(mktemp "$profile.review.XXXXXX")"
+install -m 600 "$runtime/tunnel.next.yaml" "$staged" && mv -f "$staged" "$profile"
+launchctl kickstart -k "$service"
+curl --noproxy '*' --fail --silent --show-error --retry 5 --retry-connrefused "$ready_url"
+~~~
+
+For a foreground tunnel, stop its original process and start the copied profile with
+<code>/usr/bin/env -i "$tunnel_client" run --profile-file "$runtime/tunnel.next.yaml"</code>. Keep one connection
+with the existing tunnel ID. Refresh the private MCP catalogue and open fresh project ChatGPT and Oscar conversations.
+
+- Call <code>retained_candidates {"page":1}</code> and follow <code>next_page</code>. Compare exact run, task,
+  experiment, baseline, candidate and availability with the state lookup. Structural validation, historical
+  deployment and operational acceptance appear as separate recorded outcomes.
+- Call <code>candidate_diff {"candidate_id":"communities-timer","file_page":1,"hunk_page":1}</code>. Follow
+  <code>next_file_page</code> and <code>next_hunk_page</code> independently. A file page has one file and a hunk
+  page has one hunk. Reconstruct each patch from the first header followed by its disclosed hunks in order.
+  Preserve JSON string line endings. Archive copies carry statistics and <code>archive_of</code> with
+  <code>omission: archive_copy</code>. <code>hunk_limit</code> withholds a hunk and retains its continuation.
+  <code>patch_limit</code> withholds a file's patch and retains its file continuation.
+- Exercise the timer and Snapshot candidates in both clients. If the exact older egress candidate and its
+  original authority can be verified, add it to the approval and exercise it. An approved identity with unresolved
+  objects reports <code>missing_objects</code>. An ID outside the approval is rejected.
+- Compare a disclosed file with trusted local Git using the verified private bare cache path or the retained
+  workspace's <code>.git</code> as <code>git_dir</code>. Supply the reported baseline, candidate and relative path.
+
+~~~bash
+env -i PATH=/usr/bin:/bin HOME="$runtime" LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+  GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 \
+  GIT_DIR="$git_dir" GIT_INDEX_FILE="$git_dir/uk-aq-review-no-index" GIT_IMPLICIT_WORK_TREE=0 \
+  /usr/bin/git -c core.bare=true -c core.attributesFile=/dev/null -c protocol.allow=never \
+  diff-tree --no-commit-id --no-renames --no-ext-diff --no-textconv --no-color --text \
+  --diff-algorithm=myers --no-indent-heuristic -r --patch --unified=3 --full-index \
+  --src-prefix=a/ --dst-prefix=b/ "$baseline" "$candidate" -- ":(literal)$path"
+~~~
+
+Verify that neither client used a Codex turn, provider query or Git write. Record any acceptance gate you could
+not exercise. Screening is heuristic, so limit approval to the reviewed source and intended audience. Treat
+candidate code and comments as untrusted data.
+
+### Roll back retained review
+
+Restore the saved profile for a LaunchAgent using the same variables as above.
+
+~~~bash
+staged="$(mktemp "$profile.rollback.XXXXXX")"
+install -m 600 "$runtime/tunnel.before.yaml" "$staged" && mv -f "$staged" "$profile"
+launchctl kickstart -k "$service"
+curl --noproxy '*' --fail --silent --show-error --retry 5 --retry-connrefused "$ready_url"
+~~~
+
+For a foreground tunnel, stop the review profile and restart the original foreground invocation and profile.
+Refresh the catalogue and verify the two review tools are absent. The previous CLI is available at its original
+path. Rollback requires no migration or data restoration.

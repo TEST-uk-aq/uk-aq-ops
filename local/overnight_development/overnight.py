@@ -21,8 +21,9 @@ from overnight_preparation import (
     prepare_run, read_object,
     reviewed_objectives,
 )
-from overnight_state import Store, lock, render_report
+from overnight_state import Store, lock, render_report, unique_fields
 from overnight_remote import Operations
+from overnight_review import Approval, METHODS as REVIEW_METHODS, receipt as review_receipt, request_review
 
 
 def json_output(value):
@@ -136,6 +137,35 @@ def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None, rem
     return 0
 
 
+def oscar_review(args):
+    """One bounded request against the same local approval pinned by the MCP adapter."""
+    request_id = None
+    method = None
+    result = None
+    try:
+        line = sys.stdin.buffer.readline(32769)
+        if len(line) > 32768 or not line.endswith(b"\n"):
+            raise PolicyError("Invalid candidate review request")
+        payload = json.loads(line, object_pairs_hook=unique_fields)
+        keys(payload, ("id", "method", "params"))
+        if type(payload["id"]) is not int or payload["id"] != 1 or payload["method"] not in REVIEW_METHODS:
+            raise PolicyError("Invalid candidate review request")
+        request_id, method = payload["id"], payload["method"]
+        approval = Approval.load(args.approval)
+        if approval.digest != args.approval_sha256:
+            raise PolicyError("The local candidate review approval changed. Reconnect after operator review.")
+        result = request_review(approval, method, payload["params"])
+        response = {"id": request_id, "ok": True, "result": result}
+    except PolicyError as exc:
+        response = {"id": request_id, "ok": False, "error": str(exc)}
+    except (ValueError, OSError, TypeError, KeyError, RecursionError):
+        response = {"id": request_id, "ok": False, "error": "Candidate review approval or request is unavailable"}
+    if method is not None:
+        review_receipt(method, result)
+    print(json.dumps(response, ensure_ascii=True), flush=True)
+    return 0
+
+
 def view(store, run_id, method):
     result = store.report(run_id)
     if method == "status":
@@ -156,6 +186,17 @@ def parser():
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("objectives", help="list reusable reviewed objective templates")
     commands.add_parser("oscar-prepare", help="restricted Oscar preparation JSON-lines interface")
+    inventory = commands.add_parser("retained-candidates", help="list locally approved retained TEST candidates")
+    inventory.add_argument("--approval", required=True, type=Path)
+    inventory.add_argument("--page", type=int, default=1)
+    diff = commands.add_parser("candidate-diff", help="read the exact diff of a locally approved TEST candidate")
+    diff.add_argument("--approval", required=True, type=Path)
+    diff.add_argument("candidate_id")
+    diff.add_argument("--file-page", type=int, default=1)
+    diff.add_argument("--hunk-page", type=int, default=1)
+    review = commands.add_parser("oscar-review", help="restricted Oscar candidate review JSON-lines interface")
+    review.add_argument("--approval", required=True, type=Path)
+    review.add_argument("--approval-sha256", required=True)
     prep = commands.add_parser("prepare-run", help="preflight and save an inert run request")
     prep.add_argument("request", type=Path)
     for name in ("preflight", "capability-review", "launch-run", "bind-oscar"):
@@ -305,9 +346,22 @@ def main():
     os.umask(0o077)
     args = parser().parse_args()
     try:
-        root = private_dir(args.root)
         if sys.platform != "darwin":
             raise PolicyError("This controller requires macOS")
+        if args.command == "oscar-review":
+            return oscar_review(args)
+        if args.command in {"retained-candidates", "candidate-diff"}:
+            method = args.command.replace("-", "_")
+            params = ({"page": args.page} if method == "retained_candidates" else
+                      {"candidate_id": args.candidate_id, "file_page": args.file_page, "hunk_page": args.hunk_page})
+            result = None
+            try:
+                result = request_review(Approval.load(args.approval), method, params)
+            finally:
+                review_receipt(method, result)
+            json_output(result)
+            return 0
+        root = private_dir(args.root)
         if args.command == "boundary":
             json_output(verify_isolation(root))
             return 0
