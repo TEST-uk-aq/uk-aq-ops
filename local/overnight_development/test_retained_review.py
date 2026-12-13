@@ -10,7 +10,8 @@ import unittest
 
 import oscar_mcp as mcp
 from overnight_policy import PolicyError, candidate_digest, canonical, content_digest, fingerprint
-from overnight_review import Approval, DIFF_FLAGS, request_review
+from oscar_mcp_output import ResponseError, project_review
+from overnight_review import Approval, DIFF_FLAGS, SNAPSHOT_BUILDER, request_review
 from overnight_state import Store
 
 
@@ -216,6 +217,36 @@ class RetainedReviewTest(unittest.TestCase):
         self.assertEqual(result["hunk_total"], 2)
         self.assertEqual(result["next_hunk_page"], 2)
         self.assertIn("+last after", self.diff(hunk_page=2)["hunk"])
+
+    def test_snapshot_container_default_preserves_diff_and_private_path_screening(self):
+        self.git("reset", "--hard", self.base)
+        default = b'  "/tmp/uk-aq-latest-snapshot-cache"\r\n'
+        fallback = b').trim() || "/tmp/uk-aq-latest-snapshot-cache";\r\n'
+        self.manifest["repos"][REPO]["write"].append(SNAPSHOT_BUILDER)
+        self.write(SNAPSHOT_BUILDER, b'const localCache = (\r\n' + default + fallback)
+        self.commit()
+        self.base = self.head()
+        instrumented = b'const localCache = (\r\n' + default + fallback + b'const transferCount = 1;\r\n'
+        self.retain({SNAPSHOT_BUILDER: instrumented})
+        approval = self.approval()
+        result = self.diff(approval)
+        params = {"candidate_id": "review", "file_page": 1, "hunk_page": 1}
+        projected = project_review("candidate_diff", result, approval, params)
+        patch = (projected["patch_header"] + projected["hunk"]).encode()
+        expected = self.git("diff-tree", *DIFF_FLAGS, "--patch", "--unified=3", "--full-index",
+                            "--src-prefix=a/", "--dst-prefix=b/", self.base, self.sha, "--", SNAPSHOT_BUILDER)
+        self.assertEqual(patch, expected)
+        self.assertIn(default, patch)
+        for private_value in (b"/tmp/private-snapshot", b"/tmp/uk-aq-latest-snapshot-cache/private",
+                              b"/tmp/uk-aq-latest-snapshot-cache-other"):
+            with self.subTest(path=private_value):
+                self.retain({SNAPSHOT_BUILDER: instrumented.replace(
+                    b"/tmp/uk-aq-latest-snapshot-cache", private_value, 1)})
+                self.assertEqual(self.diff()["reason"], "sensitive_content")
+        with self.assertRaises(ResponseError):
+            project_review("candidate_diff", {**result, "hunk": '+"/tmp/private-snapshot"\n'}, approval, params)
+        self.retain({FILE: default})
+        self.assertEqual(self.diff()["reason"], "sensitive_content")
 
     def test_mcp_read_only_grant_pagination_and_revocation(self):
         config, catalogue, settings = (self.root / name for name in ("config.json", "catalogue.json", "mcp.json"))

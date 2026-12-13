@@ -541,9 +541,6 @@ def project_review(method, value, approval, params):
             raise ResponseError()
         return result
 
-    def piece(item):
-        return screened(string(item))
-
     def candidate(item, entry, extra):
         identity = {"candidate_id": entry.id, "repository": entry.repository, "run": entry.run,
                     "task": entry.task, "experiment": entry.experiment, "candidate": entry.candidate}
@@ -599,8 +596,8 @@ def project_review(method, value, approval, params):
         fields = {"file": nullable(file), "file_page": bounded_int(1, MAX_FILES),
                   "next_file_page": nullable(bounded_int(1, MAX_FILES)),
                   "hunk_page": bounded_int(1, MAX_HUNKS), "next_hunk_page": nullable(bounded_int(1, MAX_HUNKS)),
-                  "hunk_total": nullable(bounded_int(0, 1_000_000)), "patch_header": nullable(piece),
-                  "hunk": nullable(piece), "omission": nullable(literal("|".join(OMISSIONS)))}
+                  "hunk_total": nullable(bounded_int(0, 1_000_000)), "patch_header": nullable(string),
+                  "hunk": nullable(string), "omission": nullable(literal("|".join(OMISSIONS)))}
         result = candidate(value, entry, fields)
         file_page, hunk_page = params["file_page"], params["hunk_page"]
         file_total, hunk_total = result["file_total"] or 0, result["hunk_total"]
@@ -619,6 +616,10 @@ def project_review(method, value, approval, params):
                 raise ResponseError()
         elif result["next_hunk_page"] is not None:
             raise ResponseError()
+        if result["file"] is not None:
+            for field in ("patch_header", "hunk"):
+                if result[field] is not None:
+                    screened(result[field], repository=entry.repository, path=result["file"]["path"])
         return result
     except Unavailable:
         raise ResponseError() from None

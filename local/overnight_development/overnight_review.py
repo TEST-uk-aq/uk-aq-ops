@@ -37,6 +37,12 @@ PRIVATE_TEXT = re.compile(
     r"/(?:Users|home|private|tmp|var|Volumes|mnt|media|root|opt|etc)[/\\])|"
     r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b)"
 )
+SNAPSHOT_BUILDER = "workers/uk_aq_latest_snapshot_cloud_run/run_job.ts"
+# The reviewed container default appears as a fallback and again after trim().
+SNAPSHOT_CACHE_DEFAULT = re.compile(
+    r'(?m)^[ +\-]?[ \t]*(?:"/tmp/uk-aq-latest-snapshot-cache"|'
+    r'\)\.trim\(\) \|\| "/tmp/uk-aq-latest-snapshot-cache";)[ \t]*\r?$'
+)
 UNSUPPORTED_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 RAW_CHANGE = re.compile(rb":(000000|100644|100755) (000000|100644|100755) ([0-9a-f]{40}) ([0-9a-f]{40}) ([AMD])")
 DIFF_FLAGS = ("--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
@@ -171,10 +177,14 @@ class Approval:
         return cls(path, digest, True, candidates)
 
 
-def screened(value):
+def screened(value, *, repository=None, path=None):
     if UNSUPPORTED_TEXT.search(value):
         raise Unavailable("unsupported_content")
-    if contains_secret(value) or PRIVATE_TEXT.search(value):
+    private_text = value
+    if repository == "TEST-uk-aq/uk-aq-ops" and path == SNAPSHOT_BUILDER:
+        # Narrow the path detector only. Screen credentials and return bytes from the original text.
+        private_text = SNAPSHOT_CACHE_DEFAULT.sub("", value)
+    if contains_secret(value) or PRIVATE_TEXT.search(private_text):
         raise Unavailable("sensitive_content")
     return value
 
@@ -484,7 +494,7 @@ def file_changes(git, git_dir, row, spec, snapshots):
     if changes.keys() != expected:
         raise Unavailable("inconsistent_provenance")
 
-    blobs = read_blobs(git, git_dir, changes)
+    blobs = read_blobs(git, git_dir, changes, archives, f"{git.owner}/{row['repo']}")
     files = []
     for name, (before_mode, after_mode, before, after, status) in sorted(changes.items()):
         snapshot = snapshots[name]
@@ -518,9 +528,13 @@ def object_hash(kind, body):
     return digest.hexdigest()
 
 
-def read_blobs(git, git_dir, changes):
-    identities = sorted({sha for _, _, before, after, _ in changes.values()
-                         for sha in (before, after) if sha != MISSING_HASH})
+def read_blobs(git, git_dir, changes, archives, repository):
+    paths_by_blob = {}
+    for path, (_, _, before, after, _) in changes.items():
+        for sha in (before, after):
+            if sha != MISSING_HASH:
+                paths_by_blob.setdefault(sha, set()).add(archives.get(path, path))
+    identities = sorted(paths_by_blob)
     payload = ("\n".join(identities) + "\n").encode("ascii")
     raw = git.read(git_dir, "cat-file", "--batch-check", exact=True, payload=payload)
     lines = raw.splitlines()
@@ -555,7 +569,9 @@ def read_blobs(git, git_dir, changes):
             content = body.decode("utf-8")
         except UnicodeDecodeError:
             raise Unavailable("unsupported_content") from None
-        screened(content)
+        # A blob used in multiple source contexts must also pass the ordinary detector.
+        path = SNAPSHOT_BUILDER if paths_by_blob[sha] == {SNAPSHOT_BUILDER} else None
+        screened(content, repository=repository, path=path)
         blobs[sha] = body
         offset = end + 1
     return blobs
@@ -575,7 +591,7 @@ def patch_page(git, git_dir, row, file, page):
         return {**empty, "omission": "patch_limit"}
     if not raw.startswith(b"diff --git ") or not raw.endswith(b"\n"):
         raise Unavailable("inconsistent_provenance")
-    screened(raw.decode("utf-8"))
+    screened(raw.decode("utf-8"), repository=f"{git.owner}/{row['repo']}", path=file["path"])
     offsets = [match.start() for match in re.finditer(rb"(?m)^@@ ", raw)]
     total = len(offsets)
     if total > MAX_HUNKS:
