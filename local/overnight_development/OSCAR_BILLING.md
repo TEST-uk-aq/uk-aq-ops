@@ -14,8 +14,9 @@ All arguments are named JSON fields. Dates are `YYYY-MM-DD` in UTC. A window inc
 `project`, `service` and `sku` match billing IDs. They accept up to 255 ASCII letters, digits, dots, underscores
 or hyphens, starting with a letter or digit. Detailed reports can filter by `resource_name`,
 `resource_global_name`, or both. These accept a simple identifier or a structured GCP resource name of up to
-512 characters. Use the values reported by Detailed billing for the intended service. Keep the same exact
-filters on both sides of a comparison.
+512 characters. Supply an approved short name or global name. Each selector combination must resolve to
+one reviewed project, short name and global name. Use `project` or the exact global name to disambiguate
+approved short names. The selected identity is applied to both comparison periods.
 
 | Tool | Required | Optional |
 | --- | --- | --- |
@@ -36,9 +37,14 @@ The comparison is descriptive. Execution-normalised rates require billed executi
 Paged tools default to 15 rows and accept 1–25, subject to the reviewed profile's cap. Pass `next_cursor` as
 `cursor` with the same arguments to continue. Start again if the approval or collection metadata has changed.
 `more` and `page_limited_by` explain incomplete pages, including the 18,000-byte page limit or 25,000-row
-continuation cap. A separate read-only database snapshot is used for each page. A credential-like or
-unsupported resource label can be withheld while its aggregate remains visible. Unassigned Detailed rows
-carry `resource_attribution: unassigned`. Coverage describes observed usage dates for the whole account.
+continuation cap. A separate read-only database snapshot is used for each page. Detailed resource rows show
+both names only for an approved complete identity. A withheld row keeps its amounts and carries
+`resource_attribution: withheld` and `dimensions_withheld: true` with its identifying fields set to null.
+Both resource columns must be null in the source for `resource_attribution: unassigned`. Identical withheld
+markers can represent distinct underlying groups. Unscoped Detailed comparisons at project, service or SKU
+grain withhold group identifiers because the groups can contain unapproved resources. Use Standard for
+labeled service and SKU comparisons across the account. Detailed omits provider descriptions.
+Coverage describes observed usage dates for the whole account.
 It cannot establish finality or that a selected project or resource had costs on every date.
 
 ## Stage a version-specific private runtime
@@ -56,7 +62,7 @@ src="$(pwd -P)/local/overnight_development"
 private_root="$HOME/.local/share/uk-aq-overnight-runtimes"
 old_runtime="$private_root/287e9b90b576"
 binding_runtime="$private_root/5771d50b4af3"
-runtime="$private_root/oscar-billing-20261213"
+runtime="$private_root/oscar-billing-20261213-resource-disclosure"
 settings="$binding_runtime/oscar-mcp.json"
 candidate_review="$old_runtime/candidate-review.json"
 catalogue="$binding_runtime/catalogue.json"
@@ -116,8 +122,23 @@ PY
   --settings "$settings" --candidate-review "$candidate_review" --billing "$approval" --check-config
 ~~~
 
-Expect `Oscar MCP configuration is valid.` After the audience and scope review, edit `"$approval"` and set
-`"enabled": true`. Run the same `--check-config` command again. This checks private files, profile pins,
+Expect `Oscar MCP configuration is valid.` After the audience and scope review, run
+`"${EDITOR:-/usr/bin/vi}" "$approval"`. Keep `resource_identities` empty for default withholding.
+To approve Latest Snapshot or Breathe London Communities, verify each exact tuple against the established
+private local reader and committed TEST collector facts. Add one complete entry per reviewed service.
+Replace all example values before approval.
+
+~~~json
+{
+  "project_id": "example-project",
+  "resource_name": "example-service",
+  "resource_global_name": "//run.googleapis.com/projects/example-project/locations/example-region/services/example-service"
+}
+~~~
+
+Only add tuples approved for the intended private audience. The companion names in an unapproved,
+incomplete or ambiguous tuple stay withheld. Set `"enabled": true` after review and run the same
+`--check-config` command again. This checks private files, profile pins,
 the local socket path and dependency availability without connecting to MySQL or starting MCP. Use a local
 editor that preserves the file's private permissions. The original controller settings, proposal history and
 candidate-review approval remain in use. Passing only `--billing "$approval"` is also supported for local
@@ -184,10 +205,11 @@ and select the existing private plugin. [OpenAI custom MCP tool discovery and re
    each source's last attempt, success, watermark and observed date bounds against the local reader.
 3. Call `billing_daily {"start":"2026-12-04","end":"2026-12-11","limit":2}`. Follow the cursor with the
    same arguments. Check gross, signed credits and net, invoice months, grouping and currency.
-4. Call `billing_resources` for the same dates and optionally narrow to the known TEST project and Cloud Run
-   billing service ID. Identify the exact reported resource names for Latest Snapshot and Breathe London
-   Communities. Repeat separately with each exact name and project, using `resource_global_name` when
-   needed to distinguish resources. Check unassigned rows separately. [Google Detailed billing attribution](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/detailed-usage)
+4. Call `billing_resources` for the same dates. Confirm that the approved Latest Snapshot and Breathe London
+   Communities identities show both names. Repeat separately using each approved name and project, and
+   verify that an unapproved resource selector is rejected without echoing the value. Check withheld and
+   unassigned rows separately. Verify that neither the short nor global alias of the withheld Secret Manager
+   resource appears anywhere in the response. [Google Detailed billing attribution](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/detailed-usage)
 5. In `billing_compare`, use `source: detailed`, the same exact resource selector, `group_by: sku`, the
    observed currency and the completed windows `{"start":"2026-12-01","end":"2026-12-04"}` and
    `{"start":"2026-12-04","end":"2026-12-11"}` in `baseline` and `comparison`. Check each resource

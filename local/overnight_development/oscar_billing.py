@@ -35,10 +35,11 @@ CURRENCY = r"[A-Z]{3}"
 ISO_DAY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
 CURSOR = r"[1-9][0-9]{0,4}\.[a-f0-9]{64}"
 RESOURCE_COLUMNS = ("resource_name", "resource_global_name")
+RESOURCE_IDENTITY = ("project_id", *RESOURCE_COLUMNS)
 LABEL_COLUMNS = {"service_id": "service_description", "sku_id": "sku_description"}
 GROUPS = {
     "total": (), "project": ("project_id",), "service": ("service_id",),
-    "sku": ("service_id", "sku_id"), "resource": ("project_id", *RESOURCE_COLUMNS),
+    "sku": ("service_id", "sku_id"), "resource": RESOURCE_IDENTITY,
 }
 LIMITATIONS = (
     "Local committed billing copy. Google Cloud Billing export remains authoritative.",
@@ -145,6 +146,7 @@ BILLING_REJECTIONS = frozenset((
     "Billing report unavailable for this approval.",
     "Billing response exceeds the page budget. Narrow the report.",
     "Billing response failed disclosure screening.",
+    "Billing resource selector is outside the local approval or ambiguous.",
     "Billing window exceeds the locally approved limit.",
     "Local billing read unavailable. Review the private reader and approval.",
     "The local billing approval changed. Reconnect after operator review.",
@@ -156,12 +158,33 @@ def private_location(path):
         raise ValueError("Billing files must be outside checkout and synced storage")
 
 
+def reviewed_resources(entries):
+    if type(entries) is not list:
+        raise ValueError()
+    identities = set()
+    for entry in entries:
+        fields(entry, RESOURCE_IDENTITY)
+        project, name, global_name = (entry[key] for key in RESOURCE_IDENTITY)
+        if not all(type(value) is str and len(value) <= limit and re.fullmatch(pattern, value)
+                   and redact(value) == value
+                   for value, pattern, limit in ((project, IDENTIFIER, 255), (name, RESOURCE, 512),
+                                                  (global_name, RESOURCE, 512))):
+            raise ValueError()
+        if not global_name.startswith("//"):
+            raise ValueError()
+        identities.add((project, name, global_name))
+    if len(identities) != len(entries):
+        raise ValueError()
+    return frozenset(identities)
+
+
 @dataclass(frozen=True)
 class BillingApproval:
     path: Path
     digest: str
     reports: frozenset
     scope: dict | None
+    resource_identities: frozenset = frozenset()
 
     @classmethod
     def load(cls, path):
@@ -169,7 +192,7 @@ class BillingApproval:
         private_location(path)
         raw = private_bytes(path, 32_768)
         data = json.loads(raw, object_pairs_hook=distinct_fields)
-        fields(data, ("enabled",), ("reports", "scope"))
+        fields(data, ("enabled",), ("reports", "scope", "resource_identities"))
         if type(data["enabled"]) is not bool:
             raise ValueError()
         if not data["enabled"]:
@@ -182,7 +205,8 @@ class BillingApproval:
         validate_scope(scope)
         if scope["provider"] != "local_mysql":
             raise ValueError()
-        return cls(path, digest(raw), frozenset(reports), scope)
+        resources = reviewed_resources(data.get("resource_identities", []))
+        return cls(path, digest(raw), frozenset(reports), scope, resources)
 
     def reader(self):
         profile, credential = load_binding(self.scope, check_path=private_location)
@@ -231,20 +255,62 @@ def coverage(cur, source, account, window, metadata):
     }
 
 
-def dimensions_sql(dimensions):
+def dimensions_sql(dimensions, *, detailed):
     # Hash TEXT resource dimensions for exact stable grouping independent of MySQL's TEXT sort prefix.
     resource_keys = {column: f"SHA2({column}, 256)" for column in RESOURCE_COLUMNS}
     names = [f"MIN(LEFT({column}, 513)) AS {column}" if column in resource_keys else column
              for column in dimensions]
-    names.extend(f"MIN(LEFT({LABEL_COLUMNS[column]}, 161)) AS {LABEL_COLUMNS[column]}"
-                 for column in dimensions if column in LABEL_COLUMNS)
+    if not detailed:
+        names.extend(f"MIN(LEFT({LABEL_COLUMNS[column]}, 161)) AS {LABEL_COLUMNS[column]}"
+                     for column in dimensions if column in LABEL_COLUMNS)
     return [*names, "currency"], [*(resource_keys.get(column, column) for column in dimensions), "currency"]
 
 
-def dimension_values(row, dimensions):
+def resource_selection(params, identities):
+    name = getattr(params, "resource_name", None)
+    global_name = getattr(params, "resource_global_name", None)
+    if name is None and global_name is None:
+        return None
+    matches = [(project, short, path) for project, short, path in identities
+               if (params.project in (None, project) and name in (None, short)
+                   and global_name in (None, path))]
+    if len(matches) != 1:
+        raise BillingError("Billing resource selector is outside the local approval or ambiguous.")
+    return matches[0]
+
+
+def report_filters(profile, params, identity):
+    selectors = params.model_dump(exclude_none=True, exclude=set(RESOURCE_COLUMNS))
+    filters, args = billing_filters(profile, selectors)
+    if identity:
+        # Scope a short or global selector to the whole reviewed identity, including exact bytes.
+        filters += "".join(f" AND BINARY {column} = BINARY %s" for column in RESOURCE_IDENTITY)
+        args.extend(identity)
+    return filters, args
+
+
+def dimension_values(row, dimensions, *, detailed=False, identities=frozenset(), selected=None):
     values = {}
+    disclose_dimensions = True
+    if "resource_name" in dimensions:
+        identity = tuple(row[key] for key in RESOURCE_IDENTITY)
+        if identity[1:] == (None, None):
+            values["resource_attribution"] = "unassigned"
+        elif identity in identities:
+            values["resource_attribution"] = "assigned"
+        else:
+            values["resource_attribution"] = "withheld"
+            disclose_dimensions = False
+    elif detailed and selected is None and dimensions != ("currency",):
+        # A rolled-up group can include withheld resources. Its source labels and identifiers
+        # cannot be safely related to one approved identity without changing the grouping.
+        disclose_dimensions = False
+
     for column in dimensions:
         value = row[column]
+        if not disclose_dimensions and column not in ("usage_date", "invoice_month", "currency"):
+            values[column] = None
+            continue
         if isinstance(value, str):
             pattern = (RESOURCE if column in RESOURCE_COLUMNS else CURRENCY if column == "currency"
                        else r"[0-9]{6}" if column == "invoice_month" else IDENTIFIER)
@@ -252,27 +318,28 @@ def dimension_values(row, dimensions):
             if len(value) > limit or not re.fullmatch(pattern, value) or redact(value) != value:
                 value = REDACTED
         values[column] = value
-        if column in LABEL_COLUMNS:
+        if not detailed and column in LABEL_COLUMNS:
             label = row[LABEL_COLUMNS[column]]
             values[LABEL_COLUMNS[column]] = prose(label) if len(label) <= 160 else REDACTED
-    if "resource_name" in dimensions:
-        values["resource_attribution"] = "assigned" if any(row[key] for key in RESOURCE_COLUMNS) else "unassigned"
+    if not disclose_dimensions:
+        values["dimensions_withheld"] = True
     return values
 
 
-def daily_rows(cur, source, profile, params, offset, limit):
+def daily_rows(cur, source, profile, params, offset, limit, identities, selected):
     table = BILLING_TABLES[source]
     dimensions = ("usage_date", "invoice_month", "project_id", "service_id", "sku_id")
     if source == "detailed":
         dimensions += RESOURCE_COLUMNS
-    select, group = dimensions_sql(dimensions)
+    select, group = dimensions_sql(dimensions, detailed=source == "detailed")
     totals = [f"SUM({name}) AS {name}" for name in BILLING_MONEY]
-    filters, args = billing_filters(profile, params.model_dump(exclude_none=True))
+    filters, args = report_filters(profile, params, selected)
     cur.execute(f"""SELECT {', '.join([*select, *totals])} FROM {table}
                     WHERE {BILLING_WINDOW} AND {filters}
                     GROUP BY {', '.join(group)} ORDER BY {', '.join(group)}
                     LIMIT %s OFFSET %s""", (*params.dates(), *args, limit + 1, offset))
-    return [{**dimension_values(row, (*dimensions, "currency")), **{key: int(row[key]) for key in BILLING_MONEY}}
+    return [{**dimension_values(row, (*dimensions, "currency"), detailed=source == "detailed", identities=identities),
+             **{key: int(row[key]) for key in BILLING_MONEY}}
             for row in cur.fetchall()]
 
 
@@ -308,21 +375,22 @@ def compare_values(row, windows):
     return result
 
 
-def comparison_rows(cur, source, profile, params, windows, offset, limit):
+def comparison_rows(cur, source, profile, params, windows, offset, limit, identities, selected):
     table = BILLING_TABLES[source]
     dimensions = GROUPS[params.group_by]
-    select, group = dimensions_sql(dimensions)
+    select, group = dimensions_sql(dimensions, detailed=source == "detailed")
     totals = [f"SUM(CASE WHEN {BILLING_WINDOW} THEN {name} END) AS {period}_{name}"
               for period in ("baseline", "comparison") for name in BILLING_MONEY]
     baseline, comparison = params.baseline.dates(), params.comparison.dates()
     case_args = baseline * len(BILLING_MONEY) + comparison * len(BILLING_MONEY)
-    filters, args = billing_filters(profile, params.model_dump(exclude_none=True))
+    filters, args = report_filters(profile, params, selected)
     cur.execute(f"""SELECT {', '.join([*select, *totals])} FROM {table}
                     WHERE (({BILLING_WINDOW}) OR ({BILLING_WINDOW})) AND {filters} AND currency = %s
                     GROUP BY {', '.join(group)} ORDER BY {', '.join(group)}
                     LIMIT %s OFFSET %s""", (*case_args, *baseline, *comparison, *args, params.currency,
                                            limit + 1, offset))
-    return [{**dimension_values(row, (*dimensions, "currency")), **compare_values(row, windows)}
+    return [{**dimension_values(row, (*dimensions, "currency"), detailed=source == "detailed",
+                                 identities=identities, selected=selected), **compare_values(row, windows)}
             for row in cur.fetchall()]
 
 
@@ -358,6 +426,7 @@ def read_report(method, params, approval):
         maximum = approval.scope.get("max_window_days", 14)
         if any((end - start).days > maximum for start, end in (window.dates() for window in windows.values())):
             raise BillingError("Billing window exceeds the locally approved limit.")
+    selected = resource_selection(params, approval.resource_identities)
     profile, credential = approval.reader()
     if method == "billing_usage":
         return {"status": "unsupported", "source": params.source, "start": params.start, "end": params.end,
@@ -368,20 +437,24 @@ def read_report(method, params, approval):
             result = {"sources": {source: collection(cur, source, profile, freshness) for source in BILLING_TABLES},
                       "limitations": LIMITATIONS}
         else:
-            result = cost_report(cur, method, params, windows, approval, profile, freshness)
+            result = cost_report(cur, method, params, windows, approval, profile, freshness, selected)
     secret = encode(credential.decode().removesuffix("\n"))[1:-1]
     if len(secret) < 12 or secret in encode(result):
         raise BillingError("Billing response failed disclosure screening.")
     return result
 
 
-def cost_report(cur, method, params, windows, approval, profile, freshness):
+def cost_report(cur, method, params, windows, approval, profile, freshness, selected):
     compare = method == "billing_compare"
     source = params.source if compare else "detailed" if method == "billing_resources" else "standard"
     metadata = collection(cur, source, profile, freshness)
     periods = {name: coverage(cur, source, profile["account"], window, metadata) for name, window in windows.items()}
     result = {"source": source, "amount_unit": "integer micros of row currency", "collection": metadata,
               "coverage": periods, "limitations": list(LIMITATIONS)}
+    if source == "detailed":
+        result["limitations"].append(
+            "Withheld identities retain their original amounts and groups. Identical display fields can represent different groups."
+        )
     if compare:
         result["group_by"] = params.group_by
         result["currency"] = params.currency
@@ -395,8 +468,9 @@ def cost_report(cur, method, params, windows, approval, profile, freshness):
     snapshot = digest(encode([approval.digest, method, params.model_dump(exclude={"cursor"}), metadata, periods]))
     offset = page_offset(params.cursor, snapshot)
     limit = min(params.limit, approval.scope.get("max_rows", 100))
-    rows = (comparison_rows(cur, source, profile, params, periods, offset, limit) if compare else
-            daily_rows(cur, source, profile, params, offset, limit))
+    identities = approval.resource_identities
+    rows = (comparison_rows(cur, source, profile, params, periods, offset, limit, identities, selected) if compare else
+            daily_rows(cur, source, profile, params, offset, limit, identities, selected))
     return report_page(result, rows, offset, limit, snapshot)
 
 

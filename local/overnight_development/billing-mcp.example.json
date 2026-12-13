@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "resource_identities": [],
   "reports": [
     "billing_status",
     "billing_daily",
