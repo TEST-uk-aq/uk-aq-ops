@@ -70,7 +70,7 @@ function parseState(value) {
     if (!observedAt || (row.ingested_at != null && !ingestedAt) ||
       !Number.isInteger(row.connector_id) || row.connector_id <= 0 ||
       !Number.isInteger(row.timeseries_id) || row.timeseries_id <= 0 ||
-      !Number.isFinite(row.value) || row.value < 0 ||
+      !Number.isFinite(row.value) ||
       (row.value_float8_hex != null && typeof row.value_float8_hex !== "string") ||
       (row.status != null && typeof row.status !== "string")) return null;
     const key = latestStateKey(row.connector_id, row.timeseries_id);
