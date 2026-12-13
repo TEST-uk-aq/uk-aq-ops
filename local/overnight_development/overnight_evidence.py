@@ -752,10 +752,17 @@ def billing_snapshot(profile, credential, seconds):
                          cursorclass=pymysql.cursors.DictCursor, connect_timeout=3,
                          read_timeout=min(seconds - 1, 8), write_timeout=min(seconds - 1, 8)) as db, db.cursor() as cur:
         cur.execute("SHOW GRANTS FOR CURRENT_USER()")
-        actual = {next(iter(row.values())).split(" TO ", 1)[0] for row in cur.fetchall()}
         required = {f"GRANT SELECT ON `{database}`.`{entry}`" for entry in
                     ("sync_state", "sync_runs", "daily_costs", "resource_daily_costs")}
-        require(actual == required | {"GRANT USAGE ON *.*"}, "MySQL identity lacks the exact read-only billing grants")
+        required.add("GRANT USAGE ON *.*")
+        actual = set()
+        for row in cur.fetchall():
+            privilege, _, grantee = next(iter(row.values())).partition(" TO ")
+            # A plain quoted account ends the row. Reject WITH GRANT OPTION and any other trailing clause.
+            require(re.fullmatch(r"`(?:[^`\r\n]|``)*`@`(?:[^`\r\n]|``)*`", grantee) is not None,
+                    "MySQL identity lacks the exact read-only billing grants")
+            actual.add(privilege)
+        require(actual == required, "MySQL identity lacks the exact read-only billing grants")
         cur.execute("SET SESSION MAX_EXECUTION_TIME = %s", ((seconds - 2) * 1000,))
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
