@@ -1,5 +1,8 @@
 # Read-only TEST evidence
 
+For standalone TEST billing in project ChatGPT or Oscar, use the [Oscar billing runbook](OSCAR_BILLING.md).
+That path reuses the local reader and its TEST profile through a separate local approval with no run binding.
+
 An `evidence` operation names one TEST resource, its approved query types, private identity and budget. The
 controller admits each call against the active task's repository profile, run deadline, allowance and operation
 call ceiling. It launches a pinned adapter with private stdio and a clean environment. Codex uses the existing

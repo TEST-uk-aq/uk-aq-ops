@@ -2,6 +2,8 @@
 
 This TEST adapter runs over stdio and calls the installed controller's restricted JSON-lines interfaces. The controller continues to own task admission, authorisation, the run deadline, budgets, the isolation boundary, evidence and stopping. Oscar can be disconnected while the controller runs. The controller's operator CLI remains available throughout.
 
+The separately approved [standalone TEST billing reports](OSCAR_BILLING.md) use the same tunnel and their own local read-only billing binding. That runbook covers staging, activation, acceptance and rollback for the current MacBook Pro configuration.
+
 ## Operator binding and tools
 
 Use a private local directory outside Git, Dropbox and iCloud. Keep the install, virtual environment and settings under the operator's account. Configuration files must be operator-owned regular files with mode `0600` and private parent directories with mode `0700`. Use absolute canonical paths. Keep the existing controller state and Codex profile in their existing separate directories. Keep the tunnel runtime key in its own private file and reference that file from the tunnel profile. Never place it in the adapter settings, tool arguments, shell command text or LaunchAgent.
@@ -83,7 +85,7 @@ oscar_src="$(pwd -P)/local/overnight_development"
 oscar_dir="$HOME/.config/uk-aq-oscar"
 install -d -m 700 "$oscar_dir" "$oscar_dir/controller"
 install -m 600 "$oscar_src"/overnight*.py "$oscar_dir/controller/"
-install -m 600 "$oscar_src"/oscar_mcp*.py "$oscar_dir/controller/"
+install -m 600 "$oscar_src"/oscar_mcp*.py "$oscar_src/oscar_billing.py" "$oscar_dir/controller/"
 install -m 600 "$oscar_src/requirements-oscar-mcp.txt" "$oscar_dir/controller/"
 python3 -m venv "$oscar_dir/venv"
 uv --no-config pip sync --python "$oscar_dir/venv/bin/python" --require-hashes \
@@ -240,7 +242,7 @@ src="$(pwd -P)/local/overnight_development"
 runtime="$HOME/.config/uk-aq-oscar/retained-review-20261213"
 mkdir -m 700 "$runtime" || exit 1
 install -d -m 700 "$runtime/controller"
-install -m 600 "$src"/overnight*.py "$src"/oscar_mcp*.py "$runtime/controller/"
+install -m 600 "$src"/overnight*.py "$src"/oscar_mcp*.py "$src/oscar_billing.py" "$runtime/controller/"
 install -m 600 "$src/requirements-oscar-mcp.txt" "$runtime/controller/"
 (cd "$runtime/controller" && shasum -a 256 *.py requirements-oscar-mcp.txt) > "$runtime/source-sha256.txt"
 python3 -m venv "$runtime/venv"

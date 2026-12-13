@@ -1,4 +1,5 @@
 """Trusted hosted evidence adapter. The only executable interface is one stdin receipt."""
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
@@ -169,8 +170,10 @@ def validate_scope(scope):
         require("max_bytes_billed" not in scope, "Only billing queries can have a bytes billed budget")
 
 
-def load_binding(scope):
+def load_binding(scope, *, check_path=None):
     path = Path(scope["profile"])
+    if check_path is not None:
+        check_path(path)
     raw = private_bytes(path, 32_768)
     require(digest(raw) == scope["profile_sha256"], "Evidence profile has changed since review")
     profile = json.loads(raw)
@@ -178,6 +181,8 @@ def load_binding(scope):
             "Evidence profile does not match the reviewed provider")
     key = profile.get("credential")
     require(isinstance(key, str) and Path(key).is_absolute(), "Use an absolute private evidence credential path")
+    if check_path is not None:
+        check_path(Path(key))
     credential = private_bytes(key, 32_768)
     require(digest(credential) == scope["credential_sha256"], "Evidence credential has changed since review")
     return profile, credential
@@ -707,9 +712,14 @@ def bigquery(http, profile, q, limit, seconds, max_bytes):
         "These totals do not attribute service-level charges to an individual Cloud Run revision."]
 
 
-def local_billing(profile, credential, q, limit, seconds):
-    import pymysql
+BILLING_TABLES = {"standard": "daily_costs", "detailed": "resource_daily_costs"}
+BILLING_FILTERS = {"service": "service_id", "sku": "sku_id", "project": "project_id",
+                   "resource_name": "resource_name", "resource_global_name": "resource_global_name"}
+BILLING_MONEY = ("gross_cost_micros", "credit_micros", "net_cost_micros")
+BILLING_WINDOW = "usage_date >= %s AND usage_date < %s"
 
+
+def billing_reader_config(profile):
     fields(profile, ("provider", "credential", "socket", "database", "user", "account"),
            ("freshness_hours",))
     database, user = profile["database"], profile["user"]
@@ -718,19 +728,26 @@ def local_billing(profile, credential, q, limit, seconds):
             "Invalid private local billing reader binding")
     freshness_hours = profile.get("freshness_hours", 48)
     require(natural(freshness_hours, 12, 168), "Local billing freshness must be 12–168 hours")
-    source = q.get("source", "standard")
-    table = {"standard": "daily_costs", "detailed": "resource_daily_costs"}[source]
-    start, stop = (parse_time(q[key]).date() for key in ("start", "end"))
-    group = {"day": "usage_date", "service": "service_id", "sku": "sku_id",
-             "resource": "resource_name"}[q.get("group_by", "service")]
-    filters = "usage_date >= %s AND usage_date < %s AND billing_account_id = %s"
-    args = [start, stop, profile["account"]]
-    for key, column in (("service", "service_id"), ("sku", "sku_id"), ("project", "project_id"),
-                        ("resource_name", "resource_name")):
+    return freshness_hours
+
+
+def billing_filters(profile, q):
+    filters = "billing_account_id = %s"
+    args = [profile["account"]]
+    for key, column in BILLING_FILTERS.items():
         if key in q:
             filters += f" AND {column} = %s"
             args.append(q[key])
-    with pymysql.connect(unix_socket=profile["socket"], user=user, database=database,
+    return filters, args
+
+
+@contextmanager
+def billing_snapshot(profile, credential, seconds):
+    import pymysql
+
+    freshness_hours = billing_reader_config(profile)
+    database = profile["database"]
+    with pymysql.connect(unix_socket=profile["socket"], user=profile["user"], database=database,
                          password=credential.decode().removesuffix("\n"), autocommit=True, charset="utf8mb4",
                          cursorclass=pymysql.cursors.DictCursor, connect_timeout=3,
                          read_timeout=min(seconds - 1, 8), write_timeout=min(seconds - 1, 8)) as db, db.cursor() as cur:
@@ -740,39 +757,68 @@ def local_billing(profile, credential, q, limit, seconds):
                     ("sync_state", "sync_runs", "daily_costs", "resource_daily_costs")}
         require(actual == required | {"GRANT USAGE ON *.*"}, "MySQL identity lacks the exact read-only billing grants")
         cur.execute("SET SESSION MAX_EXECUTION_TIME = %s", ((seconds - 2) * 1000,))
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
         try:
-            cur.execute("""SELECT last_attempt_at, last_success_at, watermark_at, newest_export_time,
-                           earliest_usage_date, backfill_last_date, last_error_code
-                           FROM sync_state WHERE source_kind = %s""", (source,))
-            state = cur.fetchone()
-            require(state is not None, "Local billing sync state is unavailable")
-            cur.execute("""SELECT source_window_end, finished_at FROM sync_runs
-                           WHERE source_kind=%s AND mode='incremental' AND status='success'
-                           ORDER BY started_at DESC LIMIT 1""", (source,))
-            incremental = cur.fetchone()
-            cur.execute(f"SELECT MIN(usage_date) AS first_day, MAX(usage_date) AS last_day FROM {table} "
-                        "WHERE billing_account_id=%s", (profile["account"],))
-            bounds = cur.fetchone()
-            cur.execute(f"SELECT DISTINCT usage_date FROM {table} "
-                        "WHERE usage_date >= %s AND usage_date < %s AND billing_account_id=%s", args[:3])
-            observed = {row["usage_date"] for row in cur.fetchall()}
-            cur.execute(f"""SELECT {group}, currency, SUM(gross_cost_micros) AS gross_cost_micros,
-                        SUM(credit_micros) AS credit_micros, SUM(net_cost_micros) AS net_cost_micros
-                        FROM {table} WHERE {filters} GROUP BY {group}, currency
-                        ORDER BY {group}, currency LIMIT %s""", (*args, limit + 1))
-            rows = cur.fetchall()
+            yield cur, freshness_hours
         finally:
             db.rollback()
-    days = {start + timedelta(days=i) for i in range((stop-start).days)}
+
+
+def billing_metadata(cur, source, account, freshness_hours):
+    table = BILLING_TABLES[source]
+    cur.execute("""SELECT last_attempt_at, last_success_at, watermark_at, newest_export_time,
+                   earliest_usage_date, backfill_last_date, last_error_code
+                   FROM sync_state WHERE source_kind = %s""", (source,))
+    state = cur.fetchone()
+    cur.execute("""SELECT source_window_end, finished_at FROM sync_runs
+                   WHERE source_kind=%s AND mode='incremental' AND status='success'
+                   ORDER BY started_at DESC, run_id DESC LIMIT 1""", (source,))
+    incremental = cur.fetchone()
+    bounds = {}
+    for field, order in (("first_day", "ASC"), ("last_day", "DESC")):
+        cur.execute(f"SELECT usage_date FROM {table} WHERE billing_account_id=%s "
+                    f"ORDER BY usage_date {order} LIMIT 1", (account,))
+        row = cur.fetchone()
+        bounds[field] = row["usage_date"] if row else None
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     threshold = now - timedelta(hours=freshness_hours)
-    current = bool(incremental and incremental["finished_at"] >= threshold and state["watermark_at"]
+    current = bool(state and incremental and incremental["finished_at"] and
+                   incremental["finished_at"] >= threshold and state["watermark_at"]
                    and state["watermark_at"] >= threshold and not state["last_error_code"])
-    suitable = current and days == observed and stop <= now.date()
-    coverage = {**state, **bounds, "last_incremental": incremental, "freshness_hours": freshness_hours,
+    return state, {**bounds, "last_incremental": incremental, "freshness_hours": freshness_hours,
+                   "source_current": current}
+
+
+def billing_dates(cur, source, account, start, stop):
+    table = BILLING_TABLES[source]
+    cur.execute(f"SELECT DISTINCT usage_date FROM {table} WHERE {BILLING_WINDOW} AND billing_account_id=%s",
+                (start, stop, account))
+    return {row["usage_date"] for row in cur.fetchall()}
+
+
+def local_billing(profile, credential, q, limit, seconds):
+    source = q.get("source", "standard")
+    table = BILLING_TABLES[source]
+    start, stop = (parse_time(q[key]).date() for key in ("start", "end"))
+    group = {"day": "usage_date", "service": "service_id", "sku": "sku_id",
+             "resource": "resource_name"}[q.get("group_by", "service")]
+    filters, args = billing_filters(profile, q)
+    with billing_snapshot(profile, credential, seconds) as (cur, freshness_hours):
+        state, metadata = billing_metadata(cur, source, profile["account"], freshness_hours)
+        require(state is not None, "Local billing sync state is unavailable")
+        observed = billing_dates(cur, source, profile["account"], start, stop)
+        cur.execute(f"""SELECT {group}, currency, SUM(gross_cost_micros) AS gross_cost_micros,
+                    SUM(credit_micros) AS credit_micros, SUM(net_cost_micros) AS net_cost_micros
+                    FROM {table} WHERE {BILLING_WINDOW} AND {filters} GROUP BY {group}, currency
+                    ORDER BY {group}, currency LIMIT %s""", (start, stop, *args, limit + 1))
+        rows = cur.fetchall()
+    days = {start + timedelta(days=i) for i in range((stop-start).days)}
+    current = metadata["source_current"]
+    suitable = current and days == observed and stop <= datetime.now(timezone.utc).date()
+    coverage = {**state, **metadata,
                 "observed_usage_dates": len(observed), "requested_usage_dates": len(days),
-                "dates_without_facts": sorted(days - observed), "source_current": current,
+                "dates_without_facts": sorted(days - observed),
                 "history_comparison_ready": suitable}
     return {"rows": rows[:limit], "more": len(rows) > limit, "billing_source": source, "coverage": coverage}, [
         "Derived from the local collector's committed TEST copy. Google Cloud Billing export is authoritative.",

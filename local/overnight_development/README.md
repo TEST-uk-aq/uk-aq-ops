@@ -352,6 +352,8 @@ The run interface supports `status`, `tasks`, `experiments`, `evidence`, `report
 
 Use the [Oscar MCP runbook](OSCAR_MCP.md) to install the optional restricted stdio adapter, review tunnel access, activate it in the existing private ChatGPT plugin and perform TEST acceptance. The controller is usable independently through the operator CLI.
 
+Use the [standalone Oscar billing runbook](OSCAR_BILLING.md) for independent local TEST billing reads through the existing tunnel.
+
 ## Rollback and evidence
 
 Use `stop` for a running controller. Preserve the private state directory until reconciling any pending Git or domain operations. A verified push or draft PR is reconciled against its exact remote identity. If independent GitHub evidence proves a pending push or PR had no effect, record that evidence before retrying:
