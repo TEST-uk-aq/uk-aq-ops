@@ -1321,8 +1321,14 @@ function checkDeleteScope(entry, plan, graph) {
 async function confirmDeletePredecessor(origin, entry) {
   const { key } = entry;
   const head = await origin.head(key);
-  requireThat(head.exists && head.key === key && head.bytes === entry.byte_size && head.etag === etagFromListing(entry) &&
-    Date.parse(head.last_modified) === Date.parse(entry.last_modified), `Cleanup predecessor changed or disappeared: ${key}`);
+  const listedModified = typeof entry.last_modified === "string" ? Date.parse(entry.last_modified) : NaN;
+  const headModified = typeof head.last_modified === "string" ? Date.parse(head.last_modified) : NaN;
+  // R2 LIST can include fractional seconds, while HTTP Last-Modified cannot.
+  requireThat(head.exists && head.key === key && head.bytes === entry.byte_size &&
+    isStrongR2Etag(head.etag) && head.etag === etagFromListing(entry) &&
+    Number.isFinite(listedModified) && Number.isFinite(headModified) &&
+    Math.floor(listedModified / 1000) === Math.floor(headModified / 1000),
+  `Cleanup predecessor changed or disappeared: ${key}`);
   if (["parent", "aggregate"].includes(classifyV3PublicationKey(key).kind)) {
     const object = await origin.get(key);
     requireThat(samePin(object, entry.before ?? entry.body_identity), `Cleanup ancestor body changed: ${key}`);
