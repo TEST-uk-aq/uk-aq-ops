@@ -211,27 +211,55 @@ async function fixture(t, { canonical = partitions, latest = canonical, extra = 
     loseLock: () => { owned = false; } };
 }
 
-test("R2 scoped listing validates delimiter pages and rejects contradictory counts", async t => {
-  const base = `${prefix}/day_utc=`;
-  const first = `${base}${janDay}/`;
-  const second = `${base}${otherDay}/`;
-  let invalid = false;
+test("R2 scoped listing reads top-level metadata after nested prefixes and validates pagination", async t => {
+  const base = `${prefix}/day_utc=2026-11-27/connector_id=`;
+  const first = Array.from({ length: 8 }, (_, index) => `${base}${index + 1}/`);
+  const last = `${base}9/`;
+  const key = `${base}marker&test`;
+  let defect;
   t.mock.method(globalThis, "fetch", async request => {
     const params = new URL(request).searchParams;
     assert.equal(params.get("prefix"), base);
     assert.equal(params.get("delimiter"), "/");
     const next = params.get("continuation-token") === "page2";
-    return new Response(`<ListBucketResult><Name>fixture</Name><Prefix>${base}</Prefix>
-      <KeyCount>${invalid ? 2 : 1}</KeyCount><IsTruncated>${!next}</IsTruncated>
-      <CommonPrefixes><Prefix>${next ? second : first}</Prefix></CommonPrefixes>
-      ${next ? "" : "<NextContinuationToken>page2</NextContinuationToken>"}</ListBucketResult>`);
+    const prefixes = next ? [last] : first;
+    return new Response(`<?xml version="1.0" encoding="UTF-8"?>
+      <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+      ${prefixes.map(key => `<CommonPrefixes><Prefix>${key}</Prefix></CommonPrefixes>`).join("")}
+      <Name>fixture</Name><KeyCount>${prefixes.length + Number(next) + Number(defect === "count")}</KeyCount>
+      <IsTruncated>${!next}</IsTruncated><Prefix>${defect === "prefix" ? first[0] : base}</Prefix>
+      ${defect === "malformed" ? "<unexpected>" : ""}
+      ${next ? `<Contents><Key>${base}marker&amp;test</Key><Size>${defect === "size" ? "1.5" : "1"}</Size>
+        <ETag>&quot;fixture&quot;</ETag><LastModified>${backedUpAtUtc}</LastModified></Contents><NextContinuationToken/>`
+        : "<NextContinuationToken>page2</NextContinuationToken>"}</ListBucketResult>`);
   });
   const origin = createOrigin({ endpoint: "https://fixture.invalid", bucket: "fixture", region: "auto",
     access_key_id: "fixture", secret_access_key: "fixture" }, false, {},
   { assertOwned: async () => {}, assertHeld: () => {} }, collectDiagnostics(), "verify");
-  assert.deepEqual(await Array.fromAsync(origin.list(base, "/")), [{ common_prefix: first }, { common_prefix: second }]);
-  invalid = true;
-  await assert.rejects(Array.fromAsync(origin.list(base, "/")), /Invalid R2 admission listing/);
+  assert.deepEqual(await Array.fromAsync(origin.list(base, "/")), [
+    ...[...first, last].map(common_prefix => ({ common_prefix })),
+    { key, size: 1, etag: "fixture", last_modified: backedUpAtUtc },
+  ]);
+  for (defect of ["count", "prefix", "malformed", "size"]) {
+    await assert.rejects(Array.fromAsync(origin.list(base, "/")), /Invalid R2 admission listing/);
+  }
+});
+
+test("all-dates planning discovers a committed connector missing from every other authority", async t => {
+  const f = await fixture(t, { canonical: [...partitions, additional], latest: partitions });
+  const { day_utc, connector_id } = additional.scope;
+  const connectorKey = buildHistoryV2ConnectorManifestKey(prefix, day_utc, connector_id);
+  const connectorPath = `/day_utc=${day_utc}/connector_id=${connector_id}/`;
+  for (const key of f.objects.keys()) if (key.includes(connectorPath)) f.objects.delete(key);
+  await rm(path.join(f.archiveRoot, path.dirname(connectorKey)), { recursive: true });
+  await assert.rejects(f.build(), error => error.status === 404 && error.message.endsWith(connectorKey));
+  assert.ok(f.reads.some(read => read.get === buildHistoryV2DayManifestKey(prefix, day_utc)));
+  assert.deepEqual(f.writes, []);
+
+  f.reads.length = 0;
+  const explicit = await f.build({ connector_id, start_day: otherDay, end_day: otherDay, pollutants: ["pm25"] });
+  assert.deepEqual(explicit.report.blockers, []);
+  assert.ok(!f.reads.some(read => (read.get ?? read.list).includes(day_utc)));
 });
 
 test("all dates and pollutants, last connector/day/month/year, and strict baseline compatibility", async t => {
@@ -239,6 +267,9 @@ test("all dates and pollutants, last connector/day/month/year, and strict baseli
   const plan = await f.build();
   assert.deepEqual(plan.report.blockers, []);
   assert.equal(plan.report.selected_canonical.length, 4);
+  assert.equal(plan.report.canonical_day_discovery, "all_committed_days");
+  assert.ok(f.reads.some(read => read.get === buildHistoryV2DayManifestKey(prefix, retainedDay)));
+  assert.ok(!f.reads.some(read => read.get?.includes(`/day_utc=${retainedDay}/connector_id=`)));
   assert.equal(plan.report.totals.selected_canonical_rows, 4);
   assert.ok(plan.report.intended_deletes.some(object => object.kind === "year"));
   assert.ok(plan.report.intended_deletes.some(object => object.kind === "month"));
@@ -248,7 +279,9 @@ test("all dates and pollutants, last connector/day/month/year, and strict baseli
   assert.equal((await f.verify(plan)).ok, false);
   assert.ok((await f.apply(plan)).ok);
   assert.deepEqual(f.writes, [...plan.report.intended_puts, ...plan.report.intended_deletes].map(item => item.key));
+  f.reads.length = 0;
   assert.equal((await f.verify(plan)).ok, true);
+  assert.ok(!f.reads.some(read => read.get === buildHistoryV2DayManifestKey(prefix, retainedDay)));
   const strict = await verifyBaseline({ state: f.state, getObject: ({ key }) => f.origin.get(key), prior: null });
   assert.equal(strict.proof.verified_scoped_roots, 2);
   const repeat = await f.build();

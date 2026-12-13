@@ -138,6 +138,73 @@ test("global observations lock releases on callback failure and fails closed on 
   assert.equal(queries.filter((sql) => sql.includes("pg_advisory_unlock")).length, 0);
 });
 
+test("global observations lock serialises assertions and heartbeat and drains before release", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const firstStarted = Promise.withResolvers();
+  const finishFirst = Promise.withResolvers();
+  const heartbeatStarted = Promise.withResolvers();
+  const lastStarted = Promise.withResolvers();
+  const finishLast = Promise.withResolvers();
+  const queries = [];
+  let querying = false;
+  let assertions = 0;
+  const client = {
+    async query(sql) {
+      assert.equal(querying, false, "the original client already has an active query");
+      querying = true;
+      try {
+        if (sql.includes("pg_try_advisory_lock")) {
+          queries.push("acquire");
+          return { rows: [{ acquired: true }] };
+        }
+        if (sql.includes("pg_advisory_unlock")) {
+          queries.push("release");
+          return { rows: [{ released: true }] };
+        }
+        if (sql.includes("heartbeat")) {
+          queries.push("heartbeat");
+          heartbeatStarted.resolve();
+          return { rows: [{ observations_global_operation_lock_heartbeat: 1 }] };
+        }
+        queries.push("assert");
+        if (++assertions === 1) {
+          firstStarted.resolve();
+          await finishFirst.promise;
+        } else if (assertions === 3) {
+          lastStarted.resolve();
+          await finishLast.promise;
+        }
+        return { rows: [{ held: true, session_pid: 42 }] };
+      } finally { querying = false; }
+    },
+  };
+  let drained;
+  const operation = withObservationsGlobalOperationLock({
+    client, owner: "retirement", runId: "concurrent", heartbeatMs: 250,
+  }, async (_identity, lock) => {
+    const firstTwo = Promise.all([lock.assertOwned(), lock.assertOwned()]);
+    await firstStarted.promise;
+    t.mock.timers.tick(250);
+    assert.deepEqual(queries, ["acquire", "assert"]);
+    finishFirst.resolve();
+    assert.deepEqual(await firstTwo, [42, 42]);
+    await heartbeatStarted.promise;
+    drained = Promise.allSettled([lock.assertOwned(), lock.assertOwned()]);
+    await lastStarted.promise;
+    return "done";
+  });
+  await lastStarted.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(queries, ["acquire", "assert", "assert", "heartbeat", "assert"]);
+  finishLast.resolve();
+  assert.equal(await operation, "done");
+  assert.deepEqual(queries, ["acquire", "assert", "assert", "heartbeat", "assert", "release"]);
+  for (const result of await drained) {
+    assert.equal(result.status, "rejected");
+    assert.match(result.reason.message, /operation has ended/);
+  }
+});
+
 test("history lock is released after success, error, and cancellation", async () => {
   for (const outcome of ["success", "error", "cancellation"]) {
     const queries = [];

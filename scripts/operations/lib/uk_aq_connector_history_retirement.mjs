@@ -147,15 +147,16 @@ function referencesFor(parent, field, id, keyFor) {
 
 // Aggregate references contain all the information their builders need. Day and
 // connector builders also need child schema/timestamp fields absent from their refs.
-async function readHierarchy(origin, selection, writerSha, rootObject, days, { rebuild = false } = {}) {
+async function readHierarchy(origin, selection, writerSha, rootObject, days, { rebuild = false, scanCommittedDays = false } = {}) {
   const removed = new Map(), selectedFiles = new Map(), selectedEntries = new Map();
   const changes = [], retainedReferences = [], committed = new Set(), readPins = new Map(), parentRefs = new Map();
-  const read = async key => {
-    const object = key === rootKey ? rootObject : await origin.get(key);
+  const referencedDays = new Set();
+  const recordRead = (key, object) => {
     committed.add(key);
     readPins.set(key, publicationObjectIdentity(object, key));
     return object;
   };
+  const read = async key => recordRead(key, key === rootKey ? rootObject : await origin.get(key));
   const readAggregate = async (ref, level, fields) => {
     const object = await read(ref.manifest_key);
     const value = validateR2HistoryV2ObservationsAggregateManifest(JSON.parse(object.body), { basePrefix: canonicalRoot });
@@ -189,16 +190,23 @@ async function readHierarchy(origin, selection, writerSha, rootObject, days, { r
     return { object, value };
   };
   const backupTimestamp = manifests => manifests.map(item => item.backed_up_at_utc).filter(Boolean).sort(compare).at(-1) ?? null;
-  const readDay = async ref => {
-    const day_utc = ref.day_utc;
-    const { object, value: day } = await readChild(ref, "day", { day_utc });
+  const readDay = async (ref, object) => {
+    const { day_utc } = ref;
+    const day = canonicalManifest(object, "day", { day_utc, manifest_key: ref.manifest_key });
+    assertReference(ref, day);
     origin.progress?.advance("scopes_processed");
     const connectors = referencesFor(day, "connector_manifests", "connector_id",
       id => buildHistoryV2ConnectorManifestKey(canonicalRoot, day_utc, id));
-    parentRefs.set(object.key, connectors);
-    const child = connectors.find(item => item.connector_id === selection.connector_id);
-    if (!child) return ref;
     const connector_id = selection.connector_id;
+    const connectorKey = buildHistoryV2ConnectorManifestKey(canonicalRoot, day_utc, connector_id);
+    const child = connectors.find(item => item.manifest_key === connectorKey);
+    // An authenticated day reference set proves absence without descending
+    // into unrelated connectors or retaining their day metadata in memory.
+    if (!child && !days.has(day_utc)) return ref;
+    recordRead(ref.manifest_key, object);
+    parentRefs.set(object.key, connectors);
+    if (!child) return ref;
+    referencedDays.add(day_utc);
     const { object: connectorObject, value: connector } = await readChild(child, "connector", { day_utc, connector_id });
     const pollutants = referencesFor(connector, "pollutant_manifests", "pollutant_code",
       code => buildHistoryV2PollutantManifestKey(canonicalRoot, day_utc, connector_id, code));
@@ -259,19 +267,26 @@ async function readHierarchy(origin, selection, writerSha, rootObject, days, { r
   const finalYears = [], changedYears = new Set();
   for (const yearRef of root.value.children) {
     const { year } = yearRef;
-    if (!months.has(year)) { finalYears.push(yearRef); continue; }
+    if (!scanCommittedDays && !months.has(year)) { finalYears.push(yearRef); continue; }
     const yearManifest = await readAggregate(yearRef, "year", { year });
     const finalMonths = [], changedMonths = new Set();
     for (const monthRef of yearManifest.value.children) {
       const { month } = monthRef;
-      const candidates = months.get(year).get(month);
-      if (!candidates) { finalMonths.push({ ...monthRef, year }); continue; }
+      const candidates = months.get(year)?.get(month);
+      if (!scanCommittedDays && !candidates) { finalMonths.push({ ...monthRef, year }); continue; }
       const monthManifest = await readAggregate(monthRef, "month", { year, month });
       const finalDays = [], changedDays = new Set();
-      for (const dayRef of monthManifest.value.children) {
-        const result = candidates.has(dayRef.day_utc) ? await readDay(dayRef) : dayRef;
-        if (result !== dayRef) changedDays.add(dayRef.manifest_key);
-        if (result) finalDays.push(result);
+      const refs = monthManifest.value.children;
+      const batchSize = scanCommittedDays ? 4 : 1;
+      for (let offset = 0; offset < refs.length; offset += batchSize) {
+        const batch = refs.slice(offset, offset + batchSize);
+        const bodies = await Promise.all(batch.map(ref => scanCommittedDays || candidates.has(ref.day_utc)
+          ? origin.get(ref.manifest_key) : null));
+        for (const [index, dayRef] of batch.entries()) {
+          const result = bodies[index] ? await readDay(dayRef, bodies[index]) : dayRef;
+          if (result !== dayRef) changedDays.add(dayRef.manifest_key);
+          if (result) finalDays.push(result);
+        }
       }
       if (!changedDays.size) { finalMonths.push({ ...monthRef, year }); continue; }
       const updated = record(monthManifest.object, monthManifest.value.children, finalDays.length ?
@@ -292,7 +307,7 @@ async function readHierarchy(origin, selection, writerSha, rootObject, days, { r
       basePrefix: canonicalRoot, yearManifests: finalYears,
     }), "root", changedYears) : null;
   return { finalRoot, removed, selectedEntries, selectedFiles, changes, committed, readPins,
-    parentRefs, retainedReferences: retainedReferences.sort(byKey) };
+    parentRefs, referencedDays, retainedReferences: retainedReferences.sort(byKey) };
 }
 
 function assertIndexScope(payload, key, scope) {
@@ -658,7 +673,9 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
   const { selectedObjects, connectorObjects, unknown } = physicalDiscovery;
   const candidateDays = discoveryDays(selection, physicalDiscovery, latestSelected, archive.scopes.values());
   origin.progress?.stage("canonical_paths");
-  const hierarchy = await readHierarchy(origin, selection, writerSha, authority.root, candidateDays, { rebuild: true });
+  const hierarchy = await readHierarchy(origin, selection, writerSha, authority.root, candidateDays, {
+    rebuild: true, scanCommittedDays: selection.all_dates,
+  });
   const { removed, selectedFiles, changes } = hierarchy;
   const priorShared = new Map(), orphanConnectorScopes = [], orphanReferences = new Map(), needsConnectorArchive = new Set();
   for (const change of changes) {
@@ -861,7 +878,9 @@ async function planRetirement({ origin, selection: requested, archiveRoot, reaso
     selected_canonical: [...removed.values()], selected_latest: latestSelected, membership_disagreements: unresolved,
     missing: missing.sort(byKey), retained_references: hierarchy.retainedReferences, unsupported_objects: unknown.sort(byKey),
     affected_days: [...new Set([...removed.values()].map(({ scope }) => scope.day_utc))].sort(compare),
-    discovered_days: [...candidateDays].sort(compare), uncommitted_day_manifests: unresolvedDays,
+    discovered_days: [...new Set([...candidateDays, ...hierarchy.referencedDays])].sort(compare),
+    ...(selection.all_dates ? { canonical_day_discovery: "all_committed_days" } : {}),
+    uncommitted_day_manifests: unresolvedDays,
     intended_puts: puts.map(({ key, stage, before, body, dependency_count, changed_dependencies }) => ({
       key, stage, before, sha256: sha256Hex(body), byte_size: body.length, dependency_count, changed_dependencies,
     })),
@@ -981,11 +1000,16 @@ export async function inspectFinalGraph(origin, plan, { authority = null, propos
   const scheduled = plan.recovery?.verify_puts ?? plan.intended_puts;
   const latest = proposedLatest ? { key: latestKey, body: proposedLatest.body } : authority.latest;
   const roots = (proposedLatest ? parseV3Latest(latest) : authority.registry).roots;
+  requireThat(authority.canonical_root.sha256 === plan.expected.root_sha256 &&
+    (proposedLatest?.sha256 ?? authority.latest_global.sha256) === plan.expected.latest_sha256,
+  "Committed hierarchy or latest membership differs from the approved final state");
+  // The expected final root and unchanged references carry the reviewed
+  // absence proof for other days. Pre-fix all-date plans lack that proof.
   hierarchy ??= await readHierarchy(origin, plan.selection, plan.writer_git_sha, authority.root,
-    new Set([...plan.discovered_days, ...additionalDays]));
+    new Set([...plan.discovered_days, ...additionalDays]), {
+      scanCommittedDays: plan.selection.all_dates && plan.canonical_day_discovery !== "all_committed_days",
+    });
   requireThat(!hierarchy.removed.size && !roots.some(scope => selected(plan.selection, scope)) &&
-    authority.canonical_root.sha256 === plan.expected.root_sha256 &&
-    (proposedLatest?.sha256 ?? authority.latest_global.sha256) === plan.expected.latest_sha256 &&
     hierarchy.finalRoot.content_hash === plan.expected.root_content_hash &&
     roots.length === plan.expected.retained_latest_count && digest(roots) === plan.expected.retained_latest_sha256,
   "Committed hierarchy or latest membership differs from the approved final state");

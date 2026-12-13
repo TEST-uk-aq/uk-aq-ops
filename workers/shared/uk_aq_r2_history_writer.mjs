@@ -171,6 +171,14 @@ export async function withObservationsGlobalOperationLock({
     run_id: diagnosticRunId,
     ...(environment ? { diagnostic_environment: environment } : {}),
   };
+  // pg expects one active query per client. Queue the lock's SQL and its
+  // ownership decisions on the owning session only, never the protected work.
+  let queryTail = Promise.resolve();
+  const enqueue = (run) => {
+    const pending = queryTail.then(run);
+    queryTail = pending.then(() => {}, () => {});
+    return pending;
+  };
   const startedMs = now();
   const deadlineMs = startedMs + Math.max(0, Number(timeoutMs) || 0);
   let attempts = 0;
@@ -178,10 +186,10 @@ export async function withObservationsGlobalOperationLock({
   while (!acquired) {
     if (signal?.aborted) throw signal.reason || new Error("Global operation lock acquisition cancelled");
     attempts += 1;
-    const result = await client.query(
+    const result = await enqueue(() => client.query(
       "select pg_try_advisory_lock($1::integer, $2::integer) as acquired",
       [identity.class_id, identity.object_id],
-    );
+    ));
     acquired = result.rows?.[0]?.acquired === true;
     if (acquired) break;
     if (now() >= deadlineMs) {
@@ -220,21 +228,26 @@ export async function withObservationsGlobalOperationLock({
   };
   const clientErrorListener = (error) => lostError(error);
   client.on?.("error", clientErrorListener);
-  let heartbeatTimer = null;
+  let operationActive = true, originalSessionPid = null;
   let heartbeatRunning = false;
   const heartbeatDelay = Math.max(250, Number(heartbeatMs) || 5_000);
   const heartbeat = async () => {
-    if (heartbeatRunning || lostController.signal.aborted) return;
+    if (!operationActive || heartbeatRunning || lostController.signal.aborted) return;
     heartbeatRunning = true;
     try {
-      await client.query("select 1 as observations_global_operation_lock_heartbeat");
-    } catch (error) {
-      lostError(error);
+      await enqueue(async () => {
+        if (!operationActive || lostController.signal.aborted) return;
+        try {
+          await client.query("select 1 as observations_global_operation_lock_heartbeat");
+        } catch (error) {
+          lostError(error);
+        }
+      });
     } finally {
       heartbeatRunning = false;
     }
   };
-  heartbeatTimer = setInterval(heartbeat, heartbeatDelay);
+  const heartbeatTimer = setInterval(heartbeat, heartbeatDelay);
   heartbeatTimer.unref?.();
   recordDiagnostic(diagnostics, {
     event: "lock_acquired",
@@ -246,7 +259,6 @@ export async function withObservationsGlobalOperationLock({
   });
 
   let callbackError;
-  let operationActive = true, originalSessionPid = null;
   const assertHeld = () => {
     if (!operationActive) throw Object.assign(new Error('Original observations operation has ended'),
       { code: 'UK_AQ_OBSERVATIONS_GLOBAL_OPERATION_LOCK_LOST' });
@@ -258,23 +270,28 @@ export async function withObservationsGlobalOperationLock({
       assertHeld,
       async assertOwned() {
         assertHeld();
-        try {
-          // Query ONLY the original owning client. Never pg_try_advisory_lock:
-          // a released/replaced session cannot repair an assertion by acquiring.
-          const result = await client.query(`select pg_backend_pid() as session_pid,
-            exists (select 1 from pg_locks where locktype = 'advisory'
-              and pid = pg_backend_pid() and classid = $1::oid and objid = $2::oid
-              and objsubid = 2 and mode = 'ExclusiveLock' and granted) as held`,
-          [identity.class_id >>> 0, identity.object_id >>> 0]);
+        return enqueue(async () => {
           assertHeld();
-          const row = result.rows?.[0];
-          if (row?.held !== true || !Number.isSafeInteger(row.session_pid) || row.session_pid <= 0
-            || (originalSessionPid !== null && row.session_pid !== originalSessionPid)) {
-            throw new Error('original lock ownership/session changed');
+          try {
+            // Only the owning client can assert continuity. Never reacquire here.
+            const result = await client.query(`select pg_backend_pid() as session_pid,
+              exists (select 1 from pg_locks where locktype = 'advisory'
+                and pid = pg_backend_pid() and classid = $1::oid and objid = $2::oid
+                and objsubid = 2 and mode = 'ExclusiveLock' and granted) as held`,
+            [identity.class_id >>> 0, identity.object_id >>> 0]);
+            const row = result.rows?.[0];
+            if (row?.held !== true || !Number.isSafeInteger(row.session_pid) || row.session_pid <= 0
+              || (originalSessionPid !== null && row.session_pid !== originalSessionPid)) {
+              throw new Error("original lock ownership/session changed");
+            }
+            originalSessionPid = row.session_pid;
+          } catch (error) {
+            lostError(error);
+            throw lostController.signal.reason;
           }
-          originalSessionPid = row.session_pid;
+          assertHeld();
           return originalSessionPid;
-        } catch (error) { lostError(error); throw lostController.signal.reason; }
+        });
       },
     });
   } catch (error) {
@@ -282,14 +299,17 @@ export async function withObservationsGlobalOperationLock({
     throw error;
   } finally {
     operationActive = false;
-    if (heartbeatTimer) clearInterval(heartbeatTimer);
-    client.off?.("error", clientErrorListener);
+    clearInterval(heartbeatTimer);
+    // Drain running checks before releasing. Queued checks that have yet to
+    // start observe the closed operation and never submit new ownership SQL.
+    await queryTail;
     try {
       if (lostController.signal.aborted) throw lostController.signal.reason;
-      const result = await client.query(
+      const result = await enqueue(() => client.query(
         "select pg_advisory_unlock($1::integer, $2::integer) as released",
         [identity.class_id, identity.object_id],
-      );
+      ));
+      if (lostController.signal.aborted) throw lostController.signal.reason;
       if (result.rows?.[0]?.released !== true) {
         throw new Error("PostgreSQL did not release observations global operation lock");
       }
@@ -308,6 +328,8 @@ export async function withObservationsGlobalOperationLock({
         error: releaseError instanceof Error ? releaseError.message : String(releaseError),
       });
       if (!callbackError) throw releaseError;
+    } finally {
+      client.off?.("error", clientErrorListener);
     }
   }
 }

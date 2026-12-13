@@ -960,6 +960,90 @@ function parseListObjectsXml(xml) {
   };
 }
 
+async function parseStrictListObjectsXml(xml, { bucket, prefix, delimiter, continuationToken, maxKeys }) {
+  // Strict admission runs in Node tooling. Keep the parser out of Worker bundles
+  // that share the ordinary R2 transport.
+  const { SaxesParser } = await import(import.meta.resolve("saxes"));
+  const parser = new SaxesParser({ xmlns: true });
+  const nodes = [];
+  const topLevel = new Set(["ListBucketResult", "Name", "KeyCount", "IsTruncated", "ContinuationToken",
+    "NextContinuationToken", "Delimiter", "Contents", "CommonPrefixes"]);
+  let root;
+  parser.on("doctype", () => { throw new Error("Unexpected LIST document type"); });
+  parser.on("opentag", ({ local, uri }) => {
+    if (nodes.length >= 16) throw new Error("LIST nesting limit exceeded");
+    if ((topLevel.has(local) && nodes.length !== (local === "ListBucketResult" ? 0 : 1)) ||
+        (local === "Prefix" && nodes.length !== 1 && !(nodes.length === 2 && nodes[1].name === "CommonPrefixes"))) {
+      throw new Error(`Unexpected LIST field location: ${local}`);
+    }
+    const node = { name: local, uri, text: "", children: [] };
+    if (nodes.length) nodes.at(-1).children.push(node);
+    else root = node;
+    nodes.push(node);
+  });
+  const addText = text => { if (nodes.length) nodes.at(-1).text += text; };
+  parser.on("text", addText);
+  parser.on("cdata", addText);
+  parser.on("closetag", () => { nodes.pop(); });
+  parser.write(xml).close();
+
+  const valid = (condition, message) => { if (!condition) throw new Error(message); };
+  valid(root?.name === "ListBucketResult" && !root.text.trim() &&
+    ["", "http://s3.amazonaws.com/doc/2006-03-01/"].includes(root.uri), "Invalid LIST response root");
+  const childrenNamed = (parent, name) => parent.children.filter(child => child.name === name);
+  const textField = (parent, name, optional = false) => {
+    const children = childrenNamed(parent, name);
+    if (optional && children.length === 0) return null;
+    valid(children.length === 1 && children[0].uri === root.uri && children[0].children.length === 0,
+      `Invalid LIST field: ${name}`);
+    return children[0].text;
+  };
+  const readSize = value => {
+    const number = Number(value);
+    valid(/^\d+$/.test(value) && Number.isSafeInteger(number), "Invalid LIST numeric field");
+    return number;
+  };
+  valid(textField(root, "Name") === bucket && textField(root, "Prefix") === prefix, "LIST target mismatch");
+  const returnedDelimiter = textField(root, "Delimiter", true);
+  const returnedToken = textField(root, "ContinuationToken", true);
+  valid((returnedDelimiter === null || returnedDelimiter === (delimiter ?? "")) &&
+    (returnedToken === null || returnedToken === (continuationToken ?? "")), "LIST request metadata mismatch");
+
+  const seen = new Set();
+  const checkEntry = (node, key) => {
+    valid(node.uri === root.uri && !node.text.trim() && !seen.has(key) && key.startsWith(prefix),
+      "Invalid or duplicate LIST entry");
+    seen.add(key);
+  };
+  const entries = childrenNamed(root, "Contents").map(node => {
+    const key = textField(node, "Key");
+    checkEntry(node, key);
+    const rawEtag = textField(node, "ETag");
+    const etag = isStrongR2Etag(rawEtag) ? rawEtag.slice(1, -1) : rawEtag;
+    const last_modified = textField(node, "LastModified");
+    valid(key.length > 0 && (!delimiter || !key.slice(prefix.length).includes(delimiter)) &&
+      isStrongR2Etag(`"${etag}"`) && Number.isFinite(Date.parse(last_modified)), "Invalid LIST object identity");
+    return { key, size: readSize(textField(node, "Size")), etag, last_modified };
+  });
+  const common_prefixes = childrenNamed(root, "CommonPrefixes").map(node => {
+    const commonPrefix = textField(node, "Prefix");
+    checkEntry(node, commonPrefix);
+    valid(delimiter && commonPrefix.length >= prefix.length + delimiter.length &&
+      commonPrefix.endsWith(delimiter) && !commonPrefix.slice(prefix.length, -delimiter.length).includes(delimiter),
+      "Invalid LIST common prefix");
+    return commonPrefix;
+  });
+  const count = readSize(textField(root, "KeyCount"));
+  const truncated = textField(root, "IsTruncated");
+  const next_token = textField(root, "NextContinuationToken", true) || null;
+  valid((truncated === "true" || truncated === "false") && count === seen.size && count <= maxKeys,
+    "Invalid LIST count or truncation");
+  const is_truncated = truncated === "true";
+  valid(is_truncated ? count > 0 && next_token?.trim() && next_token !== continuationToken : next_token === null,
+    "Invalid LIST pagination");
+  return { entries, common_prefixes, next_token, is_truncated };
+}
+
 export async function r2ListObjectsV2({
   r2,
   prefix,
@@ -1008,24 +1092,14 @@ export async function r2ListObjectsV2({
     throw new Error(`R2 LIST failed (${response.status}) prefix=${prefix}: ${text}`);
   }
 
-  const parsed = parseListObjectsXml(xml);
-  if (require_valid_listing) {
-    const truncated = xml.match(/<IsTruncated>(true|false)<\/IsTruncated>/);
-    const returnedPrefix = xml.match(/<Prefix>([^<]*)<\/Prefix>/);
-    const returnedBucket = xml.match(/<Name>([^<]+)<\/Name>/);
-    const keyCount = xml.match(/<KeyCount>([0-9]+)<\/KeyCount>/);
-    if (!/<ListBucketResult(?:\s[^>]*)?>/.test(xml) || !/<\/ListBucketResult>/.test(xml) || !truncated ||
-        !returnedPrefix || decodeXmlEntities(returnedPrefix[1]) !== prefix ||
-        !returnedBucket || decodeXmlEntities(returnedBucket[1]) !== r2.bucket ||
-        !keyCount || Number(keyCount[1]) !== parsed.entries.length + parsed.common_prefixes.length ||
-        (!delimiter && parsed.common_prefixes.length) ||
-        (xml.match(/<CommonPrefixes>/g) || []).length !== parsed.common_prefixes.length ||
-        (xml.match(/<IsTruncated>/g) || []).length !== 1 ||
-        (xml.match(/<Contents>/g) || []).length !== parsed.entries.length ||
-        (truncated[1] === 'true' && !parsed.next_token)) throw new Error(`Invalid R2 admission listing: ${prefix}`);
-    return { ...parsed, is_truncated: truncated[1] === 'true' };
+  if (!require_valid_listing) return parseListObjectsXml(xml);
+  try {
+    return await parseStrictListObjectsXml(xml, {
+      bucket: r2.bucket, prefix, delimiter, continuationToken: continuation_token, maxKeys: max_keys,
+    });
+  } catch (cause) {
+    throw new Error(`Invalid R2 admission listing: ${prefix}`, { cause });
   }
-  return parsed;
 }
 
 export async function r2ListAllObjects({ r2, prefix, max_keys = 1000 }) {
