@@ -4,9 +4,9 @@ import {
   fetchWithTimeout,
   hasRequiredR2Config,
   normalizePrefix,
-  r2GetObject,
-  r2HeadObject,
-  r2PutObject,
+  r2GetObject as getR2Object,
+  r2HeadObject as headR2Object,
+  r2PutObject as putR2Object,
   sha256Hex,
 } from "../shared/r2_sigv4.mjs";
 import {
@@ -20,6 +20,35 @@ import {
   serializeLatestState,
 } from "./latest_state_core.mjs";
 import { createLatestSnapshotLocalR2Cache } from "./local_r2_cache.ts";
+
+// Count builder calls and successful object bodies. Transport retries and headers
+// are owned by the shared helper and are outside these counters.
+const R2_TRANSFER = {
+  head_calls: 0,
+  get_calls: 0,
+  put_calls: 0,
+  successful_get_body_bytes: 0,
+  successful_put_body_bytes: 0,
+};
+
+function r2HeadObject(options: Parameters<typeof headR2Object>[0]) {
+  R2_TRANSFER.head_calls += 1;
+  return headR2Object(options);
+}
+
+async function r2GetObject(options: Parameters<typeof getR2Object>[0]) {
+  R2_TRANSFER.get_calls += 1;
+  const object = await getR2Object(options);
+  R2_TRANSFER.successful_get_body_bytes += object.body.byteLength;
+  return object;
+}
+
+async function r2PutObject(options: Parameters<typeof putR2Object>[0]) {
+  R2_TRANSFER.put_calls += 1;
+  const result = await putR2Object(options);
+  R2_TRANSFER.successful_put_body_bytes += result.bytes;
+  return result;
+}
 
 type LatestSnapshotContractVersion = "v2";
 
@@ -2442,6 +2471,8 @@ async function main(): Promise<void> {
     ...report,
     build_path: buildPath,
     fast_path_rejection_reason: reuse.reason,
+    manifest_published: !manifestFailed,
+    r2_transfer: R2_TRANSFER,
     local_cache: LOCAL_R2_CACHE.summary(),
     local_cache_r2_io: {
       ...LOCAL_CACHE_R2_IO,
