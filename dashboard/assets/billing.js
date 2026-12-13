@@ -13,6 +13,12 @@
   const LONDON = new Intl.DateTimeFormat("en-GB", {
     timeZone: "Europe/London", dateStyle: "medium", timeStyle: "short",
   });
+  const chartDayFormat = new Intl.DateTimeFormat("en-GB", {
+    day: "numeric", month: "short", timeZone: "UTC",
+  });
+  const chartMonthFormat = new Intl.DateTimeFormat("en-GB", {
+    month: "short", year: "numeric", timeZone: "UTC",
+  });
   const moneyFormats = new Map();
   const SVG = "http://www.w3.org/2000/svg";
   const OTHER = {
@@ -196,7 +202,8 @@
       if (negative < negativeMin) negativeMin = negative;
     });
 
-    const width = Math.max(700, buckets.length * 14 + 120);
+    const shortDaily = granularity === "daily" && buckets.length <= 31;
+    const width = Math.max(700, buckets.length * (shortDaily ? 42 : 14) + 120);
     const left = 106;
     const height = 280;
     const top = 18;
@@ -219,7 +226,9 @@
       );
     });
 
-    const labelStep = Math.max(1, Math.ceil(82 / barStep));
+    const labelSpacing = granularity === "monthly" ? 82 : 42;
+    const labelStep = Math.max(1, Math.ceil(labelSpacing / barStep));
+    const dateFormat = granularity === "monthly" ? chartMonthFormat : chartDayFormat;
     buckets.forEach((bucket, index) => {
       const entries = chartData.get(bucket);
       const x = left + index * barStep + barStep / 2;
@@ -245,7 +254,7 @@
       if (index % labelStep === 0) {
         svg.append(svgNode("text", {
           x, y: bottom + 19, "text-anchor": "middle", "font-size": 10, fill: "#50493f",
-        }, granularity === "monthly" ? bucket.slice(0, 7) : bucket.slice(5)));
+        }, dateFormat.format(new Date(`${bucket}T00:00:00Z`))));
       }
     });
 
