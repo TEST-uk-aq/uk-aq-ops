@@ -47,18 +47,19 @@
     return section;
   }
 
-  function money(value, currency) {
+  function money(value, currency, minimumFractionDigits = 2) {
     if (value === null || value === undefined || !currency) return "—";
-    if (!moneyFormats.has(currency)) {
-      moneyFormats.set(currency, new Intl.NumberFormat("en-GB", {
-        style: "currency", currency, minimumFractionDigits: 2, maximumFractionDigits: 2,
+    const formatKey = `${currency}:${minimumFractionDigits}`;
+    if (!moneyFormats.has(formatKey)) {
+      moneyFormats.set(formatKey, new Intl.NumberFormat("en-GB", {
+        style: "currency", currency, minimumFractionDigits, maximumFractionDigits: minimumFractionDigits,
       }));
     }
     const amount = BigInt(value);
     const absolute = amount < 0n ? -amount : amount;
-    const fraction = (absolute % 1000000n).toString().padStart(6, "0").replace(/0+$/, "").padEnd(2, "0");
+    const fraction = (absolute % 1000000n).toString().padStart(6, "0").replace(/0+$/, "").padEnd(minimumFractionDigits, "0");
     const major = absolute / 1000000n;
-    const parts = moneyFormats.get(currency).formatToParts(major);
+    const parts = moneyFormats.get(formatKey).formatToParts(major);
     return (amount < 0n ? "−" : "") + parts.map((part) => part.type === "fraction" ? fraction : part.value).join("");
   }
 
@@ -175,6 +176,22 @@
     return node;
   }
 
+  function chartScale(negativeMin, positiveMax) {
+    if (negativeMin === positiveMax) {
+      return {lower: 0n, upper: 0n, step: 1n, fractionDigits: 0};
+    }
+
+    // Round up from roughly five intervals, keeping bounds and ticks in micros.
+    const target = (positiveMax - negativeMin + 4n) / 5n;
+    const magnitude = 10n ** BigInt(target.toString().length - 1);
+    const steps = [magnitude, 2n * magnitude, 5n * magnitude / 2n, 5n * magnitude, 10n * magnitude];
+    const step = steps.find((candidate) => candidate >= target);
+    const lower = ((negativeMin - step + 1n) / step) * step;
+    const upper = ((positiveMax + step - 1n) / step) * step;
+    const fractionDigits = Math.max(0, 6 - step.toString().match(/0*$/)[0].length);
+    return {lower, upper, step, fractionDigits};
+  }
+
   function chart(data, state) {
     const chartSection = card("Cost by " + GROUPS[data.group].toLowerCase());
     const {buckets, series, cells, granularity} = data.chart;
@@ -210,21 +227,21 @@
     const bottom = height - 34;
     const plotWidth = width - left - 14;
     const barStep = plotWidth / buckets.length;
-    const span = (positiveMax - negativeMin) || 1n;
-    const y = (value) => bottom - Number(((value - negativeMin) * 1000000n) / span) * (bottom - top) / 1000000;
+    const {lower, upper, step, fractionDigits} = chartScale(negativeMin, positiveMax);
+    const span = (upper - lower) || 1n;
+    const y = (value) => bottom - Number(((value - lower) * 1000000n) / span) * (bottom - top) / 1000000;
     const svg = svgNode("svg", {
       viewBox: `0 0 ${width} ${height}`, width, height, role: "img",
       "aria-label": `${granularity} stacked ${measureLabel.toLowerCase()} in ${data.currency}`,
     });
-    const guides = [...new Set([positiveMax, positiveMax / 2n, 0n, negativeMin / 2n, negativeMin])];
-    guides.forEach((value) => {
+    for (let value = lower; value <= upper; value += step) {
       const level = y(value);
       svg.append(
         svgNode("line", {x1: left, x2: width - 14, y1: level, y2: level, stroke: value === 0n ? "#776f66" : "#e4ddd5"}),
         svgNode("text", {x: left - 8, y: level + 4, "text-anchor": "end", "font-size": 11, fill: "#50493f"},
-          money(value, data.currency)),
+          money(value, data.currency, fractionDigits)),
       );
-    });
+    }
 
     const labelSpacing = granularity === "monthly" ? 82 : 42;
     const labelStep = Math.max(1, Math.ceil(labelSpacing / barStep));
