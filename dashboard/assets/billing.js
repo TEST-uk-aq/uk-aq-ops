@@ -713,18 +713,48 @@
       credentials: "same-origin", mode: "same-origin", cache: "no-store", redirect: "manual", signal,
       headers: {"Accept": expected, "X-Requested-With": "XMLHttpRequest"},
     });
-    if (response.status === 401 || response.type === "opaqueredirect") {
-      const error = new Error("Billing sign-in is required.");
-      error.signIn = true;
-      throw error;
-    }
     const type = response.headers.get("Content-Type") || "";
     if (!response.ok) {
-      const body = type.includes("application/json") ? await response.json() : {};
-      throw new Error(body.error || "The local Billing request failed.");
+      const body = type.includes("application/json") ? await response.json().catch(() => null) : null;
+      const signIn = response.status === 401 || response.type === "opaqueredirect";
+      const forbidden = response.status === 403 || body?.code === "UNAUTHORIZED";
+      const trustUnavailable = body?.code === "BILLING_AUTH_NOT_CONFIGURED";
+      const message = signIn ? "Billing sign-in is required."
+        : forbidden ? "Billing access is denied."
+        : trustUnavailable ? "Local Billing Access trust is unavailable."
+        : body?.error || "The local Billing request failed.";
+      throw Object.assign(new Error(message), {
+        accessDenied: signIn || forbidden || trustUnavailable, signIn,
+      });
     }
     if (!type.startsWith(expected)) throw new Error("The local Billing response was unavailable.");
     return response;
+  }
+
+  function handleRequestFailure(state, error) {
+    keepScroll(() => {
+      if (error.accessDenied) {
+        state.report = null;
+        state.reportParams = null;
+        state.reportStale = false;
+        state.collectionLoaded = false;
+        state.focus = null;
+        clearReport(state);
+        // The selector lists can include protected dimensions from the last report.
+        for (const name of ["currency", ...DIMENSIONS]) {
+          const select = input(state, name);
+          setSelect(select, [], select.value, select.options[0]?.text || "");
+        }
+        updateFormNote(state);
+        setReportLoading(state, false);
+        setStatus(state, error.message, true, error.signIn);
+        return;
+      }
+      state.reportStale = Boolean(state.report);
+      const stale = state.reportStale || state.collectionLoaded;
+      setStatus(state, stale ? `Stale data. Previous results are still displayed. ${error.message}`
+        : error.message, true);
+    });
   }
 
   function applyReport(state, params, updateForm = true) {
@@ -768,10 +798,7 @@
       });
     } catch (error) {
       if (!isCurrent()) return;
-      state.reportStale = Boolean(state.report);
-      keepScroll(() => setStatus(state, state.report
-        ? `${error.message} The previous results are still displayed.`
-        : error.message, true, error.signIn));
+      handleRequestFailure(state, error);
     } finally {
       if (isCurrent()) setReportLoading(state, false);
     }
@@ -791,11 +818,7 @@
       setStatus(state, "");
     } catch (error) {
       if (requestController.signal.aborted || panel !== state) return;
-      if (error.signIn) {
-        state.results.replaceChildren();
-        state.collectionLoaded = false;
-      }
-      setStatus(state, `${state.collectionLoaded ? "Stale collection results. " : ""}${error.message}`, true, error.signIn);
+      handleRequestFailure(state, error);
     }
   }
 
@@ -817,11 +840,7 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {
       if (controller.signal.aborted || panel !== state) return;
-      if (error.signIn) {
-        state.report = null;
-        clearReport(state);
-      }
-      setStatus(state, error.message, true, error.signIn);
+      handleRequestFailure(state, error);
     } finally {
       if (!controller.signal.aborted && panel === state) state.exportButton.disabled = !canUseReport(state);
     }
@@ -869,7 +888,7 @@
     const reload = button("Reload", () => {
       if (state.active === "collection") void loadCollection(state);
       else if (!state.dirty) void loadReport(state);
-      else if (!state.reportStale && !state.reportLoading) {
+      else if (!state.status.classList.contains("billing-error") && !state.reportLoading) {
         setStatus(state, "Apply the pending filter changes to reload this report.");
       }
     });
@@ -909,7 +928,7 @@
       state.exportButton.disabled = true;
       keepScroll(() => {
         syncInputs(state);
-        if (!state.reportLoading && !state.reportStale) {
+        if (!state.reportLoading && !state.status.classList.contains("billing-error")) {
           setStatus(state, "Apply filter changes to update this report.");
         }
       });
