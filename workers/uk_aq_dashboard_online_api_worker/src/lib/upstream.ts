@@ -51,6 +51,7 @@ export type WorkerEnv = {
   UK_AQ_R2_HISTORY_COUNTS_API_TOKEN?: string;
   UK_AQ_OBSERVS_HISTORY_R2_API_URL?: string;
   UK_AQ_OBSERVS_HISTORY_R2_API_TOKEN?: string;
+  STATION_HISTORY?: { fetch(request: Request): Promise<Response> };
   UK_AQ_AQI_HISTORY_R2_API_URL?: string;
   UK_AQ_AQI_HISTORY_R2_API_TOKEN?: string;
   UK_AQ_R2_HISTORY_WINDOW_RPC?: string;

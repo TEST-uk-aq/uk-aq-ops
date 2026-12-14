@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { resolveR2HistoryVersion } from "../../workers/shared/uk_aq_r2_history_version.mjs";
 import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
@@ -472,6 +473,9 @@ export async function runHistoryIndexBuild({
   updateIndexesTargeted = updateR2HistoryIndexesTargeted,
 } = {}) {
   const args = parseArgs(argv);
+  if (args.domains.includes("aqilevels")) {
+    resolveR2HistoryVersion(env, { context: "Legacy AQI index build" });
+  }
   const writeR2 = args.mode === "write-r2";
   const summary = args.targeted
     ? await updateIndexesTargeted({

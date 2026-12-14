@@ -14,6 +14,7 @@ permissions:
 
 jobs:
   deploy-worker:
+    if: ${{ vars.UK_AQ_R2_HISTORY_VERSION == 'v1' || vars.UK_AQ_R2_HISTORY_VERSION == 'v2' }}
     runs-on: ubuntu-latest
     env:
       UK_AQ_AQI_HISTORY_R2_API_WORKER_NAME: ${{ vars.UK_AQ_AQI_HISTORY_R2_API_WORKER_NAME || 'uk-aq-aqi-history-r2-api' }}

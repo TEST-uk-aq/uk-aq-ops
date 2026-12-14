@@ -17,6 +17,7 @@ jobs:
       UK_AQ_OPS_ADMIN_ZONE_NAME: ${{ vars.UK_AQ_OPS_ADMIN_ZONE_NAME || 'ukaq.co.uk' }}
       UK_AQ_OPS_ADMIN_HOSTNAME: ${{ vars.UK_AQ_OPS_ADMIN_HOSTNAME || '' }}
       UK_AQ_OPS_DASHBOARD_API_WORKER_NAME: ${{ vars.UK_AQ_OPS_DASHBOARD_API_WORKER_NAME || '' }}
+      UK_AQ_STATION_HISTORY_WORKER_NAME: ${{ vars.UK_AQ_STATION_HISTORY_WORKER_NAME || '' }}
       DASHBOARD_UPSTREAM_BASE_URL: ${{ vars.DASHBOARD_UPSTREAM_BASE_URL || '' }}
       DASHBOARD_UPSTREAM_BEARER_TOKEN: ${{ secrets.DASHBOARD_UPSTREAM_BEARER_TOKEN || '' }}
       UK_AQ_MEDIA_CLOUDFLARE_ACCOUNT_ID: ${{ vars.UK_AQ_MEDIA_CLOUDFLARE_ACCOUNT_ID || '' }}
@@ -53,7 +54,7 @@ jobs:
       UK_AQ_OBSERVS_HISTORY_R2_API_URL: ${{ vars.UK_AQ_OBSERVS_HISTORY_R2_API_URL || '' }}
       UK_AQ_OBSERVS_HISTORY_R2_API_TOKEN: ${{ secrets.UK_AQ_EDGE_UPSTREAM_SECRET || '' }}
       UK_AQ_AQI_HISTORY_R2_API_URL: ${{ vars.UK_AQ_AQI_HISTORY_R2_API_URL || '' }}
-      UK_AQ_AQI_HISTORY_R2_API_TOKEN: ${{ secrets.UK_AQ_EDGE_UPSTREAM_SECRET || '' }}
+      UK_AQ_AQI_HISTORY_R2_API_TOKEN: ${{ vars.UK_AQ_AQI_HISTORY_R2_API_URL != '' && secrets.UK_AQ_EDGE_UPSTREAM_SECRET || '' }}
       UK_AQ_R2_METRICS_SERVICE_BINDING_ENABLED: ${{ vars.UK_AQ_R2_METRICS_SERVICE_BINDING_ENABLED || 'false' }}
       UK_AQ_R2_HISTORY_WINDOW_RPC: ${{ vars.UK_AQ_R2_HISTORY_WINDOW_RPC || 'uk_aq_rpc_r2_history_window' }}
       UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID: ${{ vars.UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID || '' }}
@@ -190,6 +191,11 @@ jobs:
           cp workers/uk_aq_dashboard_online_api_worker/wrangler.toml workers/uk_aq_dashboard_online_api_worker/wrangler.deploy.toml
           sed -i "s/__UK_AQ_OPS_ADMIN_HOSTNAME__/${hostname_escaped}/g" workers/uk_aq_dashboard_online_api_worker/wrangler.deploy.toml
           sed -i "s/__UK_AQ_OPS_ADMIN_ZONE_NAME__/${zone_escaped}/g" workers/uk_aq_dashboard_online_api_worker/wrangler.deploy.toml
+
+          if [[ -n "${UK_AQ_STATION_HISTORY_WORKER_NAME}" ]]; then
+            printf '\n[[services]]\nbinding = "STATION_HISTORY"\nservice = "%s"\n' \
+              "${UK_AQ_STATION_HISTORY_WORKER_NAME}" >> workers/uk_aq_dashboard_online_api_worker/wrangler.deploy.toml
+          fi
 
           binding_enabled="$(printf '%s' "${UK_AQ_R2_METRICS_SERVICE_BINDING_ENABLED}" | tr '[:upper:]' '[:lower:]')"
           if [ "${binding_enabled}" = "true" ]; then

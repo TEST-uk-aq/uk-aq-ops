@@ -74,6 +74,11 @@ if [[ -z "$CONNECTOR_ID" || -z "$FROM_DAY" || -z "$TO_DAY" ]]; then
   exit 2
 fi
 
+if [[ "${UK_AQ_R2_HISTORY_VERSION:-}" != "v2" ]]; then
+  echo "This diagnostic requires UK_AQ_R2_HISTORY_VERSION=v2. Use the active generation's diagnostics." >&2
+  exit 1
+fi
+
 if [[ -z "${CFLARE_R2_BUCKET:-}" ]]; then
   echo "CFLARE_R2_BUCKET is not set." >&2
   exit 2

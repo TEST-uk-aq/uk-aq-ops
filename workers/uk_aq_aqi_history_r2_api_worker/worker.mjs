@@ -3357,6 +3357,13 @@ export default {
       });
     }
 
+    if (String(env.UK_AQ_R2_HISTORY_VERSION ?? "").trim().toLowerCase() === "v3") {
+      return forceDirectAuthenticatedNoStore(jsonResponse(
+        { ok: false, error: "legacy_history_route_retired_for_v3" },
+        { status: 410, cacheSeconds: 0 },
+      ));
+    }
+
     const internalResponseCacheEnabled = isInternalResponseCacheEnabled(env);
     const cacheKey = internalResponseCacheEnabled
       ? buildAqiHistoryResponseCacheKey(request, env)

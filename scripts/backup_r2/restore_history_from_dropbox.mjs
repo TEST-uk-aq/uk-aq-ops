@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
+import { resolveR2HistoryVersion } from "../../workers/shared/uk_aq_r2_history_version.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -49,7 +50,7 @@ function usage() {
       "  --dest-root     Example: uk_aq_r2:uk-aq-history-cic-test",
       "",
       "Optional:",
-      "  --domain <name>              observations | aqilevels | core | verification (repeatable; default all)",
+      "  --domain <name>              observations | aqilevels | core | verification (repeatable; default all selected-generation domains)",
       "  --day-utc <YYYY-MM-DD>       Restore only one day folder under selected domains",
       "  --rclone-bin <name>          Default: rclone",
       "  --report-out <file>          Write JSON report to file",
@@ -124,10 +125,14 @@ function parseArgs(argv) {
     throw new Error("--dest-root is required");
   }
 
+  const activeVersion = String(process.env.UK_AQ_R2_HISTORY_VERSION ?? "").trim().toLowerCase();
   if (!args.domains.length) {
-    args.domains = [...DOMAIN_NAMES];
+    args.domains = DOMAIN_NAMES.filter((domain) => activeVersion !== "v3" || domain !== "aqilevels");
   } else {
     args.domains = Array.from(new Set(args.domains));
+  }
+  if (args.domains.includes("aqilevels")) {
+    resolveR2HistoryVersion(process.env, { context: "Legacy AQI Dropbox restore" });
   }
 
   if (args.day_utc && !/^\d{4}-\d{2}-\d{2}$/.test(args.day_utc)) {

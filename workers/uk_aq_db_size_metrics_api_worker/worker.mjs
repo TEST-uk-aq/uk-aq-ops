@@ -696,18 +696,35 @@ async function listCommittedDaysForDomain({
   };
 }
 
+class HistoryReadVersionError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
 function resolveR2HistoryReadVersion(env, url) {
   assertNoDeprecatedR2HistoryVersionVars(env, { context: "R2 DB size metrics history reads" });
-  const queryValue = url.searchParams.get("read_version");
-  if (queryValue !== null && String(queryValue).trim() !== "") {
-    const version = parseR2HistoryMetricsVersion(queryValue, "read_version");
-    return { version, label: `R2_${version}`, source: "query", warning: null, valid: true, raw: String(queryValue).trim() };
+  const activeVersion = parseR2HistoryMetricsVersion(env.UK_AQ_R2_HISTORY_VERSION, "UK_AQ_R2_HISTORY_VERSION");
+  const requested = url.searchParams.getAll("read_version");
+  if (requested.length > 1) {
+    throw new HistoryReadVersionError(400, "invalid_read_version", "Specify read_version at most once.");
   }
-  const version = parseR2HistoryMetricsVersion(
-    env.UK_AQ_R2_HISTORY_VERSION,
-    "UK_AQ_R2_HISTORY_VERSION",
-  );
-  return { version, label: `R2_${version}`, source: "env", warning: null, valid: true, raw: String(env.UK_AQ_R2_HISTORY_VERSION || "").trim() };
+  const raw = requested[0]?.trim() || "";
+  if (raw) {
+    let version;
+    try {
+      version = parseR2HistoryMetricsVersion(raw, "read_version");
+    } catch {
+      throw new HistoryReadVersionError(400, "invalid_read_version", "Expected read_version=v1, v2, or v3.");
+    }
+    if (activeVersion === "v3" && version !== activeVersion) {
+      throw new HistoryReadVersionError(410, "history_generation_retired", `R2 history ${version} is not served while v3 is active.`);
+    }
+    return { version, label: `R2_${version}`, source: "query", warning: null, valid: true, raw };
+  }
+  return { version: activeVersion, label: `R2_${activeVersion}`, source: "env", warning: null, valid: true, raw: String(env.UK_AQ_R2_HISTORY_VERSION).trim() };
 }
 
 function parseR2HistoryMetricsVersion(raw, varName) {
@@ -876,6 +893,7 @@ async function readSelectedObservationMetricsIndex({ r2, layoutConfig, maxLookba
 }
 
 async function fetchR2HistoryDays(env, url) {
+  const layoutConfig = resolveR2HistoryLayoutConfig(env, url);
   const maxKeys = Math.max(
     100,
     Math.min(1000, parsePositiveInt(url.searchParams.get("max_keys"), 1000)),
@@ -898,7 +916,6 @@ async function fetchR2HistoryDays(env, url) {
     throw new Error("Missing R2 config for history days API (endpoint/bucket/region/access credentials)");
   }
 
-  const layoutConfig = resolveR2HistoryLayoutConfig(env, url);
   const observationOnly = layoutConfig.readVersion.version === "v3";
   const observationsPrefix = layoutConfig.observationsPrefix;
   const aqilevelsPrefix = layoutConfig.aqilevelsPrefix;
@@ -1009,6 +1026,7 @@ async function fetchR2HistoryDays(env, url) {
 }
 
 async function fetchR2HistoryCounts(env, url) {
+  const layoutConfig = resolveR2HistoryLayoutConfig(env, url);
   const grainRaw = String(url.searchParams.get("grain") || "day").trim().toLowerCase();
   const grain = SUPPORTED_R2_HISTORY_COUNT_GRAINS.has(grainRaw) ? grainRaw : "day";
   const todayDay = new Date().toISOString().slice(0, 10);
@@ -1036,7 +1054,6 @@ async function fetchR2HistoryCounts(env, url) {
     throw new Error("Missing R2 config for history counts API (endpoint/bucket/region/access credentials)");
   }
 
-  const layoutConfig = resolveR2HistoryLayoutConfig(env, url);
   const observationOnly = layoutConfig.readVersion.version === "v3";
   const indexPrefix = layoutConfig.indexPrefix;
   const indexKeys = {
@@ -1492,6 +1509,9 @@ export default {
           ...result,
         });
       } catch (error) {
+        if (error instanceof HistoryReadVersionError) {
+          return jsonResponse({ error: error.code, message: error.message }, error.status);
+        }
         const message = error instanceof Error ? error.message : String(error);
         return jsonResponse(
           {
@@ -1533,6 +1553,9 @@ export default {
           ...result,
         });
       } catch (error) {
+        if (error instanceof HistoryReadVersionError) {
+          return jsonResponse({ error: error.code, message: error.message }, error.status);
+        }
         const message = error instanceof Error ? error.message : String(error);
         return jsonResponse(
           {

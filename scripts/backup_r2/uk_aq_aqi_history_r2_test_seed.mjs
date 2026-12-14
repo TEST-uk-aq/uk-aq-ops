@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { resolveR2HistoryVersion } from "../../workers/shared/uk_aq_r2_history_version.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -762,6 +763,7 @@ function buildHourlyRealMaps({ realRows, selectedStationIdSet, stationById, gene
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  resolveR2HistoryVersion(process.env, { context: "Legacy AQI test seeding" });
 
   const obsAqiBaseUrl = String(process.env.OBS_AQIDB_SUPABASE_URL || "").trim().replace(/\/$/, "");
   const obsAqiKey = String(process.env.OBS_AQIDB_SECRET_KEY || "").trim();

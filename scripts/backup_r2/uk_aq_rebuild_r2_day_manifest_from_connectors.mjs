@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { resolveR2HistoryVersion } from "../../workers/shared/uk_aq_r2_history_version.mjs";
 import { classifyV3PublicationKey, publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { pathToFileURL } from "node:url";
 import {
@@ -649,6 +650,9 @@ function assertTestR2WriteTarget(r2) {
 
 export async function runDayManifestRebuild({ argv = process.argv.slice(2), env = process.env } = {}) {
   const args = parseArgs(argv);
+  if (args.domain === "aqilevels") {
+    resolveR2HistoryVersion(env, { context: "Legacy AQI day manifest rebuild" });
+  }
   const config = resolveR2HistoryIndexConfig(env);
   if (!hasRequiredR2Config(config.r2)) {
     throw new Error("Missing required R2 configuration");

@@ -143,6 +143,11 @@ if [[ ! "$CONNECTOR_ID" =~ ^[1-9][0-9]*$ ]]; then
   exit 2
 fi
 
+if [[ "${UK_AQ_R2_HISTORY_VERSION:-}" != "v2" ]]; then
+  echo "This diagnostic requires UK_AQ_R2_HISTORY_VERSION=v2. Use the active generation's diagnostics." >&2
+  exit 1
+fi
+
 if [[ -z "$BUCKET" ]]; then
   echo "R2 bucket is not set. Use --bucket or set CFLARE_R2_BUCKET." >&2
   exit 2
