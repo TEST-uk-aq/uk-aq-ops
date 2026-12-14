@@ -162,7 +162,11 @@ export function dropboxTransport(destination, env, lock, progress) {
         await response.body?.cancel();
         return { status, retryAfter };
       }, dispatch);
-      if (result.status === 200) return result.value;
+      if (result.status === 200) {
+        requireThat(result.value && typeof result.value === "object" && !Array.isArray(result.value),
+          `Dropbox ${route} returned a non-object response`);
+        return result.value;
+      }
       const error = result.value?.error;
       if (allowMissing && error?.[".tag"] === "path" && error.path?.[".tag"] === "not_found") return null;
       if (route === "files/delete_batch/check" && result.status === 409 && error?.[".tag"] === "invalid_async_job_id") {
@@ -215,23 +219,46 @@ export function dropboxTransport(destination, env, lock, progress) {
     });
   };
 
-  const listAt = async function* (base, recursive) {
+  const listAt = async function* (base, recursiveFolderId = null) {
+    const recursive = recursiveFolderId !== null;
+    const folderPath = prefix + base;
+    const expectedPrefix = folderPath + "/";
     const tokens = new Set();
+    const rejectEntry = (entry, key, reason) => {
+      const stringOrNull = value => typeof value === "string" ? value : null;
+      throw new Error(`Dropbox listing rejected entry (${reason}): ${JSON.stringify({
+        tag: stringOrNull(entry?.[".tag"]), path_lower: stringOrNull(entry?.path_lower),
+        path_display: stringOrNull(entry?.path_display), expected_prefix: expectedPrefix, relative_key: key,
+      })}`);
+    };
     await lock.assertOwned();
     let page = await rpc("files/list_folder", { path: root + "/" + base, recursive, include_deleted: false,
-      include_mounted_folders: true, limit: 2000 }, { allowMissing: true });
-    if (!page) return;
+      include_mounted_folders: true, limit: 2000 }, { allowMissing: !recursive });
+    if (page === null) return;
     for (;;) {
       const cursor = page?.cursor;
       requireThat(Array.isArray(page?.entries) && typeof page.has_more === "boolean" &&
         typeof cursor === "string" && cursor.length && !tokens.has(cursor), `Incomplete or repeated Dropbox listing page: ${base}`);
       tokens.add(cursor);
       for (const entry of page.entries) {
-        const key = entry.path_lower?.slice(prefix.length);
-        requireThat(entry.path_lower?.startsWith(prefix + base + "/") && safeKey(key) &&
-          (recursive || !key.slice(base.length + 1).includes("/")),
-        `Dropbox listing returned a path outside its requested scope: ${base}`);
-        if (!protectedPackPath(key)) yield entry;
+        const pathLower = entry?.path_lower;
+        const key = typeof pathLower === "string" && pathLower.startsWith(prefix) ? pathLower.slice(prefix.length) : null;
+        // A recursive listing can include the folder already inventoried by the caller.
+        if (recursive && pathLower === folderPath) {
+          if (entry[".tag"] !== "folder") rejectEntry(entry, key, "listed root is not a folder");
+          if (entry.id !== recursiveFolderId) rejectEntry(entry, key, "listed root folder ID differs from its pinned ID");
+          continue;
+        }
+        if (typeof pathLower !== "string") rejectEntry(entry, key, "path_lower is missing or not a string");
+        if (!pathLower.startsWith(expectedPrefix)) rejectEntry(entry, key, "path_lower is outside the requested prefix");
+        if (!safeKey(key)) rejectEntry(entry, key, "relative key fails safeKey");
+        if (!recursive && pathLower.slice(expectedPrefix.length).includes("/")) {
+          rejectEntry(entry, key, "path is not a direct child of the requested folder");
+        }
+        if (protectedPackPath(key)) continue;
+        if (entry[".tag"] === "file") yield identity(entry);
+        else if (entry[".tag"] === "folder") yield folderIdentity(entry);
+        else rejectEntry(entry, key, "entry tag is neither file nor folder");
       }
       if (!page.has_more) return;
       await lock.assertOwned();
@@ -264,23 +291,18 @@ export function dropboxTransport(destination, env, lock, progress) {
     },
     async *list(scope) {
       const shared = scope.name === "binding_packs";
+      let folderId = null;
       if (!shared) {
         await lock.assertOwned();
         const folder = await rpc("files/get_metadata", { path: root + "/" + scope.base }, { allowMissing: true });
         if (!folder) return;
-        yield folderIdentity(folder, scope.base);
+        const directory = folderIdentity(folder, scope.base);
+        folderId = directory.id;
+        yield directory;
       }
-      for await (const entry of listAt(scope.base, !shared)) {
-        if (entry[".tag"] === "file") yield identity(entry);
-        else {
-          const folder = folderIdentity(entry);
-          yield folder;
-          if (shared) {
-            for await (const child of listAt(folder.key, true)) {
-              yield child[".tag"] === "file" ? identity(child) : folderIdentity(child);
-            }
-          }
-        }
+      for await (const entry of listAt(scope.base, folderId)) {
+        yield entry;
+        if (shared && entry.type === "directory") yield* listAt(entry.key, entry.id);
       }
     },
     async head(key, required = false) {
