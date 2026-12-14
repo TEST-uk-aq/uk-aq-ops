@@ -5,6 +5,7 @@ import io
 from datetime import date, datetime
 from decimal import Decimal
 
+from billing_generation import DATE_BASIS, GENERATION
 from queries import MONEY, TABLES, dimensions
 
 
@@ -32,10 +33,13 @@ def money(value):
     return format(Decimal(value) / Decimal(1000000), '.6f')
 
 
-def summaries(connection, source, cutoff, history_complete, environment):
+def summaries(connection, source, cutoff, environment):
     table = TABLES[source]
-    coverage = ('Initial history backfill complete.' if history_complete else
-                'PARTIAL HISTORY: initial backfill is still in progress.')
+    with connection.cursor() as cur:
+        cur.execute("""SELECT source_kind FROM sync_state
+                       WHERE usage_date_basis=%s AND billing_generation=%s AND reconciled_at IS NOT NULL""",
+                    (DATE_BASIS, GENERATION))
+        reconciled = {row['source_kind'] for row in cur.fetchall()} == set(TABLES)
     groups = {
         'daily': ['usage_date', 'currency'],
         'monthly-usage': ["DATE_FORMAT(usage_date, '%%Y-%%m')", 'currency'],
@@ -49,6 +53,12 @@ def summaries(connection, source, cutoff, history_complete, environment):
             'resource_global_name', 'sku_id', 'sku_description', 'currency',
         ]
     for name, dims in groups.items():
+        if not reconciled:
+            notice = (f'# {environment} GCP billing: {name}\n\n'
+                      f'Usage date basis: {DATE_BASIS}. Billing generation: {GENERATION}.\n'
+                      'Reports are unavailable until both billing sources are reconciled.\n')
+            yield f'{name}.md', notice.encode('utf-8')
+            continue
         # Stream canonical rows inside the caller's publication transaction.
         # Grouping/ordering the full TEXT descriptions in MySQL can exhaust its
         # sort buffer (error 1038); Python integers also preserve exact micros.
@@ -81,7 +91,8 @@ def summaries(connection, source, cutoff, history_complete, environment):
                  'Detailed resource investigation — do not add to Standard totals')
         lines = [f'# {environment} GCP billing: {name}', '', title, '',
                  f'BigQuery is authoritative. Publication cutoff: {scalar(cutoff)}.',
-                 coverage,
+                 f'Usage date basis: {DATE_BASIS}. Billing generation: {GENERATION}.',
+                 'Initial history reconciled for both billing sources.',
                  'Recent usage is provisional; absent usage does not prove zero cost.',
                  'Amounts retain six decimal places; currencies are never combined.',
                  'NULL means no upstream attribution; an empty string is shown as "".', '',

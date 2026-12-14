@@ -1,6 +1,6 @@
 """Trusted hosted evidence adapter. The only executable interface is one stdin receipt."""
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -10,6 +10,20 @@ import re
 import stat
 import sys
 from urllib import error, parse, request
+
+from zoneinfo import ZoneInfo
+
+
+# This executable is individually hash-pinned and runs with Python -I.
+# Keep these values aligned with local/gcp_billing/billing_generation.py.
+GENERATION = "pacific-v2-micros-csv-gzip"
+PROVENANCE = {"usage_date_basis": "America/Los_Angeles", "billing_generation": GENERATION}
+PACIFIC = ZoneInfo(PROVENANCE["usage_date_basis"])
+BILLING_TABLES = {"standard": "daily_costs", "detailed": "resource_daily_costs"}
+
+
+def pacific_date(instant):
+    return instant.astimezone(PACIFIC).date()
 
 
 WIRE_LIMIT = 32_768
@@ -54,9 +68,9 @@ def query_guidance(kinds):
         "run_logs": "Optional revision, severity, log_type (all, request, system) and continuation cursor.",
         "run_metrics": "Optional revision, response_class (1xx–5xx for request metrics), alignment_seconds and cursor.",
         "pubsub_metrics": "Optional alignment_seconds and continuation cursor.",
-        "billing": "Require UTC midnight boundaries and the approved source (standard/detailed). Optional group_by "
+        "billing": "Require exact Pacific midnights expressed as UTC timestamps and the approved source (standard/detailed). Optional group_by "
                    "(day, service, sku, resource), service and SKU IDs; resource requires Detailed.",
-        "local_billing": "Require UTC midnight boundaries. Optional source (standard/detailed), group_by (day, service, sku, "
+        "local_billing": "Require exact Pacific midnights expressed as UTC timestamps. Optional source (standard/detailed), group_by (day, service, sku, "
                          "resource), project/service/SKU IDs; exact resource_name requires Detailed. Read coverage before use.",
         "worker_logs": "Optional trigger (scheduled, fetch, queue, alarm) and exact outcome.",
         "worker_metrics": "Optional trigger and outcome; returns sampled counts, CPU and wall times by outcome.",
@@ -68,6 +82,9 @@ def query_guidance(kinds):
         "r2_storage": "Bucket storage and object-count points.",
     }
     result = {name: details[name] for name in sorted(kinds)}
+    for kind in ("billing", "local_billing"):
+        if kind in result:
+            result[kind] += " Compare only receipts with the same billing date basis and generation."
     for kind, metrics in (("run_metrics", RUN_METRICS), ("pubsub_metrics", PUBSUB_METRICS)):
         if kind in result:
             result[kind] += " Required metric and its supported aggregation values: " + str(
@@ -254,12 +271,29 @@ def validate_query(q, scope):
             "Requested rows exceed the authorised cap")
     if "start" in q or kind in WINDOWED:
         start, end = parse_time(q["start"]), parse_time(q["end"])
-        require(timedelta(0) < end - start <= timedelta(days=scope.get("max_window_days", 14))
-                and end <= datetime.now(timezone.utc) + timedelta(minutes=2),
-                "Query window exceeds the authorised duration or ends in the future")
+        now = datetime.now(timezone.utc)
+        maximum = scope.get("max_window_days", 14)
         if kind in {"billing", "local_billing"}:
-            require(all((t.hour, t.minute, t.second, t.microsecond) == (0, 0, 0, 0) for t in (start, end)),
-                    "Billing queries use whole UTC usage dates with an exclusive end")
+            first, last = billing_window_dates(q)
+            require(0 < (last - first).days <= maximum and end <= now,
+                    "Billing window exceeds the authorised Pacific days or ends in the future")
+        else:
+            require(timedelta(0) < end - start <= timedelta(days=maximum) and end <= now + timedelta(minutes=2),
+                    "Query window exceeds the authorised duration or ends in the future")
+
+
+def billing_window_dates(q):
+    try:
+        bounds = tuple(parse_time(q[key]).astimezone(PACIFIC) for key in ("start", "end"))
+    except OverflowError:
+        raise EvidenceError("Invalid Pacific billing bounds") from None
+    require(all(bound.time() == time.min for bound in bounds),
+            "Billing windows must use exact Pacific midnights expressed in UTC")
+    return tuple(bound.date() for bound in bounds)
+
+
+def billing_evidence_metadata(q):
+    return {**PROVENANCE, "start": q["start"], "end": q["end"]}
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -559,11 +593,19 @@ def google_token(credential, identity, seconds, billing_query):
 def google(profile, credential, q, limit, seconds, max_bytes):
     fields(profile, ("provider", "credential", "project", "identity"),
            ("region", "service", "subscription", "project_number", "log_view", "diagnostic_fields",
-            "billing_view", "billing_source", "billing_job_project", "billing_location", "billing_account"))
+            "billing_view", "billing_source", "billing_job_project", "billing_location", "billing_account",
+            "billing_reconciled_generation"))
     for key, value in profile.items():
         if key not in {"credential", "identity", "log_view", "diagnostic_fields"}:
             require(matches(value, NAME), "Invalid private Google Cloud resource binding")
     project, kind = profile["project"], q["kind"]
+    if kind == "billing":
+        source = q.get("source", "standard")
+        require(source == profile.get("billing_source", "standard"), "Billing source differs from the authorised view")
+        require(profile.get("billing_reconciled_generation") == GENERATION,
+                "The approved TEST billing generation is unavailable")
+        require(matches(profile.get("billing_view"), rf"[a-z0-9-]+\.[A-Za-z0-9_]+\.uk_aq_billing_{source}_pacific_v2"),
+                "The evidence profile requires the approved Pacific billing view")
     http = HTTP(google_token(credential, profile["identity"], min(6, seconds), kind == "billing"), min(12, seconds))
     if kind == "billing":
         return bigquery(http, profile, q, limit, seconds, max_bytes)
@@ -673,14 +715,14 @@ def cloud_logging(http, profile, q, limit, labels):
 
 def bigquery(http, profile, q, limit, seconds, max_bytes):
     view = profile["billing_view"]
-    require(matches(view, r"[a-z0-9-]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+"), "Invalid reviewed billing view")
     require("billing_account" in profile, "Select the TEST billing account in the private profile")
     source = q.get("source", "standard")
-    require(source == profile.get("billing_source", "standard"), "Billing source differs from the authorised view")
+    start, end = billing_window_dates(q)
     group = {"day": "usage_date", "service": "service_id", "sku": "sku_id",
              "resource": "resource_name"}[q.get("group_by", "service")]
     params = {"project": ("STRING", profile["project"]), "account": ("STRING", profile["billing_account"]),
-              "start": ("DATE", q["start"][:10]), "end": ("DATE", q["end"][:10])}
+              "start": ("DATE", start.isoformat()), "end": ("DATE", end.isoformat()),
+              "basis": ("STRING", PROVENANCE["usage_date_basis"]), "generation": ("STRING", GENERATION)}
     filters = ["project_id = @project", "billing_account_id = @account",
                "usage_date >= @start", "usage_date < @end"]
     for key in ("service", "sku"):
@@ -691,7 +733,9 @@ def bigquery(http, profile, q, limit, seconds, max_bytes):
         filters.append("resource_name = @resource")
         params["resource"] = "STRING", q["resource_name"]
     where = " AND ".join(filters)
-    sql = f"""SELECT {group}, currency, SUM(CAST(gross_cost_micros AS BIGNUMERIC)) AS gross_cost_micros,
+    sql = f"""SELECT {group}, currency,
+        SUM(IF(usage_date_basis = @basis AND billing_generation = @generation,
+               CAST(gross_cost_micros AS BIGNUMERIC), ERROR('Incompatible billing view generation'))) AS gross_cost_micros,
         SUM(CAST(credit_micros AS BIGNUMERIC)) AS credit_micros,
         SUM(CAST(gross_cost_micros AS BIGNUMERIC) + credit_micros) AS net_cost_micros
         FROM `{view}` WHERE {where} GROUP BY 1, 2 ORDER BY 1, 2 LIMIT {limit + 1}"""
@@ -707,12 +751,12 @@ def bigquery(http, profile, q, limit, seconds, max_bytes):
     rows = [[cell["v"] for cell in row["f"]] for row in result.get("rows", [])]
     return {"columns": [group, "currency", "gross_cost_micros", "credit_micros", "net_cost_micros"],
             "rows": rows[:limit], "more": len(rows) > limit or bool(result.get("pageToken")),
-            "bytes_billed": result.get("totalBytesBilled"), "billing_source": source}, [
+            "bytes_billed": result.get("totalBytesBilled"), "billing_source": source,
+            **billing_evidence_metadata(q)}, [
         "Export charges for the selected TEST project. Late credits or adjustments can change totals.",
         "These totals do not attribute service-level charges to an individual Cloud Run revision."]
 
 
-BILLING_TABLES = {"standard": "daily_costs", "detailed": "resource_daily_costs"}
 BILLING_FILTERS = {"service": "service_id", "sku": "sku_id", "project": "project_id",
                    "resource_name": "resource_name", "resource_global_name": "resource_global_name"}
 BILLING_MONEY = ("gross_cost_micros", "credit_micros", "net_cost_micros")
@@ -741,6 +785,23 @@ def billing_filters(profile, q):
     return filters, args
 
 
+def billing_ready(cur, account):
+    cur.execute("SELECT * FROM sync_state")
+    ready = {row["source_kind"] for row in cur.fetchall()
+             if all(row.get(key) == value for key, value in PROVENANCE.items())
+             and row.get("billing_account_id") == account and row.get("reconciled_at")
+             and row["watermark_at"] and row["last_success_at"] and row["backfill_cutoff"]
+             and row["backfill_next_date"] and row["backfill_last_date"]
+             and row["backfill_next_date"] > row["backfill_last_date"]}
+    if ready != set(BILLING_TABLES):
+        return False
+    for table in BILLING_TABLES.values():
+        cur.execute(f"SELECT DISTINCT billing_account_id FROM {table} LIMIT 2")
+        if {row["billing_account_id"] for row in cur.fetchall()} != {account}:
+            return False
+    return True
+
+
 @contextmanager
 def billing_snapshot(profile, credential, seconds):
     import pymysql
@@ -751,22 +812,24 @@ def billing_snapshot(profile, credential, seconds):
                          password=credential.decode().removesuffix("\n"), autocommit=True, charset="utf8mb4",
                          cursorclass=pymysql.cursors.DictCursor, connect_timeout=3,
                          read_timeout=min(seconds - 1, 8), write_timeout=min(seconds - 1, 8)) as db, db.cursor() as cur:
-        cur.execute("SHOW GRANTS FOR CURRENT_USER()")
-        required = {f"GRANT SELECT ON `{database}`.`{entry}`" for entry in
-                    ("sync_state", "sync_runs", "daily_costs", "resource_daily_costs")}
-        required.add("GRANT USAGE ON *.*")
-        actual = set()
-        for row in cur.fetchall():
-            privilege, _, grantee = next(iter(row.values())).partition(" TO ")
-            # A plain quoted account ends the row. Reject WITH GRANT OPTION and any other trailing clause.
-            require(re.fullmatch(r"`(?:[^`\r\n]|``)*`@`(?:[^`\r\n]|``)*`", grantee) is not None,
-                    "MySQL identity lacks the exact read-only billing grants")
-            actual.add(privilege)
-        require(actual == required, "MySQL identity lacks the exact read-only billing grants")
+        cur.execute("SELECT DATABASE() AS db_name, CURRENT_USER() AS identity, CURRENT_ROLE() AS roles")
+        session = cur.fetchone()
+        user = profile["user"]
+        grantee = f" TO `{user}`@`localhost`"
+        required = {f"GRANT SELECT ON `{database}`.`{table}`{grantee}" for table in
+                    ("sync_state", "sync_runs", *BILLING_TABLES.values())}
+        required.add(f"GRANT USAGE ON *.*{grantee}")
+        # Without FOR, SHOW GRANTS includes mandatory roles.
+        cur.execute("SHOW GRANTS")
+        actual = {next(iter(row.values())) for row in cur.fetchall()}
+        require(session == {"db_name": database, "identity": f"{user}@localhost", "roles": "NONE"}
+                and actual == required, "MySQL identity lacks the exact read-only billing grants")
         cur.execute("SET SESSION MAX_EXECUTION_TIME = %s", ((seconds - 2) * 1000,))
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
         try:
+            require(billing_ready(cur, profile["account"]),
+                    "Billing requires reconciled Pacific history for both sources")
             yield cur, freshness_hours
         finally:
             db.rollback()
@@ -775,7 +838,7 @@ def billing_snapshot(profile, credential, seconds):
 def billing_metadata(cur, source, account, freshness_hours):
     table = BILLING_TABLES[source]
     cur.execute("""SELECT last_attempt_at, last_success_at, watermark_at, newest_export_time,
-                   earliest_usage_date, backfill_last_date, last_error_code
+                   earliest_usage_date, backfill_last_date, reconciled_at, last_error_code
                    FROM sync_state WHERE source_kind = %s""", (source,))
     state = cur.fetchone()
     cur.execute("""SELECT source_window_end, finished_at FROM sync_runs
@@ -807,7 +870,8 @@ def billing_dates(cur, source, account, start, stop):
 def local_billing(profile, credential, q, limit, seconds):
     source = q.get("source", "standard")
     table = BILLING_TABLES[source]
-    start, stop = (parse_time(q[key]).date() for key in ("start", "end"))
+    require(profile["database"] == "uk_aq_gcp_billing_test", "Billing evidence requires the TEST reporting database")
+    start, stop = billing_window_dates(q)
     group = {"day": "usage_date", "service": "service_id", "sku": "sku_id",
              "resource": "resource_name"}[q.get("group_by", "service")]
     filters, args = billing_filters(profile, q)
@@ -822,12 +886,13 @@ def local_billing(profile, credential, q, limit, seconds):
         rows = cur.fetchall()
     days = {start + timedelta(days=i) for i in range((stop-start).days)}
     current = metadata["source_current"]
-    suitable = current and days == observed and stop <= datetime.now(timezone.utc).date()
+    suitable = current and days == observed and stop <= pacific_date(datetime.now(timezone.utc))
     coverage = {**state, **metadata,
                 "observed_usage_dates": len(observed), "requested_usage_dates": len(days),
                 "dates_without_facts": sorted(days - observed),
                 "history_comparison_ready": suitable}
-    return {"rows": rows[:limit], "more": len(rows) > limit, "billing_source": source, "coverage": coverage}, [
+    return {"rows": rows[:limit], "more": len(rows) > limit, "billing_source": source, "coverage": coverage,
+            **billing_evidence_metadata(q)}, [
         "Derived from the local collector's committed TEST copy. Google Cloud Billing export is authoritative.",
         "Date coverage applies to the billing account. A project or resource can have fewer billable days.",
         "A date without facts may be a valid empty day or missing data. Later provider corrections remain possible.",

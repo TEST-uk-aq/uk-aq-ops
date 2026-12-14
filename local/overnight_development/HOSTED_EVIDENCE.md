@@ -24,7 +24,7 @@ for the reviewed dependencies. The existing controller, run state and Oscar bind
 umask 077
 src="$PWD/local/overnight_development"
 od_root="$HOME/.config/uk-aq-overnight"
-od_install="$od_root/hosted-evidence-v1.3"
+od_install="$od_root/hosted-evidence-pacific-20261214"
 install -d -m 700 "$od_install" "$od_install/controller" "$od_install/profiles"
 python3 -m venv "$od_install/venv"
 "$od_install/venv/bin/python" -m pip install -r "$src/requirements-evidence.txt"
@@ -109,12 +109,28 @@ Provider references include [Supabase PostgreSQL roles](https://supabase.com/doc
 
 ## Billing interpretation and operator recovery
 
+Enable updated TEST billing evidence only after the [Pacific rebuild](../gcp_billing/PACIFIC_REBUILD.md)
+is reconciled. Install the updated controller and adapter together under the existing private versioned
+runtime conventions. Review and repin the adapter, interpreter and any edited profile before approving a
+new binding. Preserve active and historical run state. Omit billing from new runs during the rebuild.
+
+For the direct BigQuery evidence binding, set `billing_view` to the exact versioned Pacific view for the
+approved source and set `billing_reconciled_generation` to `pacific-v2-micros-csv-gzip` in the private profile
+only after the operator verifies that view and accepts the TEST rebuild. The profile digest pins that
+attestation. The separate BigQuery evidence adapter cannot read local sync state. Keep the existing view-only
+TEST query grant and bytes cap. The local evidence reader checks both sources' reconciled state on every read.
+
+Send half-open RFC3339 UTC windows for billing using exact Pacific midnights. For example, the Pacific date
+2026-11-01 is 2026-11-01T07:00:00Z through 2026-11-02T08:00:00Z. Both the data and receipt identify the
+Pacific generation and echo the UTC boundaries. Use matching receipt bounds to compare costs. Earlier receipts
+retain their original UTC date basis. Nonbilling provider operations keep their existing UTC windows.
+
 Use `local_billing` first for history. Select Standard for service and SKU totals; select Detailed independently for
 resource-level attribution. Local billing accepts an exact project filter within the configured account. The query returns separate gross charges, signed credits and net amounts in integer
 millionths by currency. The response includes the last attempt, last success, latest successful incremental cutoff,
 upstream export-time watermark, local availability bounds and requested dates with no facts. `history_comparison_ready`
 requires both a recent successful incremental run and export watermark, no reported last error, and observed facts on
-each requested UTC date before today. Coverage describes the whole billing account. The selected project or resource
+each requested Pacific date before today. Coverage describes the whole billing account. The selected project or resource
 can have fewer billable days. A date with no facts may be a genuinely empty billing day. The flag indicates
 local readiness and does not prove that billing has finalised or that every source row was imported. Report the
 watermark, dates and corrections when comparing periods. Use the independently selected bounded `billing` capability

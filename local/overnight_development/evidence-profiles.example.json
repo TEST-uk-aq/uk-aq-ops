@@ -34,9 +34,10 @@
     "credential": "/PRIVATE/PROFILE/google-service-account.json",
     "identity": "REVIEWED_SERVICE_ACCOUNT_EMAIL",
     "project": "REVIEWED-TEST-USAGE-PROJECT",
-    "billing_account": "REVIEWED-TEST-BILLING-ACCOUNT",
-    "billing_view": "REVIEWED-EXPORT-PROJECT.REVIEWED_DATASET.REVIEWED_VIEW",
+    "billing_account": "REVIEWED_TEST_BILLING_ACCOUNT",
+    "billing_view": "REVIEWED-EXPORT-PROJECT.REVIEWED_DATASET.uk_aq_billing_standard_pacific_v2",
     "billing_source": "standard",
+    "billing_reconciled_generation": "SET_ONLY_AFTER_TEST_RECONCILIATION",
     "billing_job_project": "REVIEWED-TEST-JOB-PROJECT",
     "billing_location": "REVIEWED_LOCATION"
   },
@@ -56,10 +57,10 @@
   "local_billing": {
     "provider": "local_mysql",
     "credential": "/PRIVATE/PROFILE/mysql-reader-password",
-    "database": "REVIEWED_TEST_DATABASE",
+    "database": "uk_aq_gcp_billing_test",
     "user": "REVIEWED_TEST_READER",
     "socket": "/REVIEWED/mysql.sock",
-    "account": "REVIEWED-TEST-BILLING-ACCOUNT",
+    "account": "REVIEWED_TEST_BILLING_ACCOUNT",
     "freshness_hours": 48
   }
 }

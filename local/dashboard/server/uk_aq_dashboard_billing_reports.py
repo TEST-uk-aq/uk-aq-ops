@@ -11,6 +11,8 @@ from uk_aq_dashboard_billing_store import (
     BillingError, MONEY, RESOURCE_FIELDS, TABLES, collection_state, next_schedule, recent_runs,
 )
 
+from billing_generation import PROVENANCE, pacific_date
+
 PAGE_SIZE = 25
 CSV_MAX_ROWS = 10_000
 OPTION_LIMIT = 500
@@ -337,7 +339,7 @@ def cost_types(cur, source, basis, window, where, args):
     return [{"cost_type": row["cost_type"], **money(row)} for row in rows]
 
 
-def report(cur, reader, observed, params, now, export=False):
+def report(cur, reader, params, now, export=False):
     group, basis = params.get("group", "resource"), params.get("basis", "usage")
     source = "detailed" if group == "resource" or "resource" in params else "standard"
     measure = params.get("measure", "net_cost_micros")
@@ -346,7 +348,7 @@ def report(cur, reader, observed, params, now, export=False):
     if currency and currency not in currencies:
         raise invalid("The selected currency is unavailable.")
     currency = currency or default_currency
-    today = now.date()
+    today = now.date() if basis == "invoice" else pacific_date(now)
     where, args = filters_for(reader, params, currency)
     validate_dimension_filters(cur, reader, params)
     bounds = history_bounds(cur, source, reader, basis, currency)
@@ -355,7 +357,7 @@ def report(cur, reader, observed, params, now, export=False):
     if window.count(basis) > (1200 if basis == "invoice" else 50_000):
         raise BillingError(422, "BILLING_WINDOW_LIMIT", "The report window is too long. Select a shorter range.")
     selected_coverage = coverage(cur, source, reader, window, basis, currency, today)
-    meta = {"as_of": now, "source": source, "basis": basis, "group": group, "currency": currency,
+    meta = {**PROVENANCE, "as_of": now, "source": source, "basis": basis, "group": group, "currency": currency,
             "units": "micros", "coverage": selected_coverage, "measure": measure,
             "resource_scope": "reviewed_resource" if "resource" in params else "all_resources"}
     table = breakdown(cur, reader, source, group, basis, window, comparison, where, args, params, export)
@@ -386,18 +388,18 @@ def report(cur, reader, observed, params, now, export=False):
     options["resource"] = choice_rows(cur, "resource", reader, "detailed", currency, params.get("resource"))
     return {**meta, "currencies": currencies, "table": table, "totals": selected_totals, "comparison": comparison_payload,
             "cost_types": types,
-            "account_months": month_totals, "collection": collection_state(cur, source, observed[source], now),
+            "account_months": month_totals, "collection": collection_state(cur, source, now),
             "options": options, "chart": {"granularity": granularity, "buckets": buckets,
                                           **chart(cur, reader, source, group, basis, window,
                                                   granularity, where, args, measure)}}
 
 
-def collection(cur, reader, observed, now):
+def collection(cur, reader, now):
     sources = {}
     for source in TABLES:
         bounds = history_bounds(cur, source, reader, "usage")
-        history = (coverage(cur, source, reader, Window(bounds[0], bounds[1] + DAY), "usage", None, now.date())
+        history = (coverage(cur, source, reader, Window(bounds[0], bounds[1] + DAY), "usage", None, pacific_date(now))
                    if bounds[0] else None)
-        sources[source] = {**collection_state(cur, source, observed[source], now), "history": history,
-                           "runs": recent_runs(cur, source) if observed[source] else []}
-    return {"as_of": now, "next_expected": next_schedule(now), "sources": sources}
+        sources[source] = {**collection_state(cur, source, now), "history": history,
+                           "runs": recent_runs(cur, source)}
+    return {**PROVENANCE, "as_of": now, "next_expected": next_schedule(now), "sources": sources}

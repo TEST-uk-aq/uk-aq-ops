@@ -1,6 +1,8 @@
-# Standalone TEST billing through Oscar MCP
+# Standalone billing through Oscar MCP
 
-Project ChatGPT and Oscar can read the MacBook Pro's committed billing copy over the existing Secure MCP Tunnel.
+Project ChatGPT and Oscar read the selected environment's reconciled Pacific billing copy over the existing Secure MCP Tunnel.
+Each method requires top-level `environment: "TEST"` or `environment: "LIVE"`. Install with only the independently reviewed TEST approval.
+Keep LIVE disabled by omitting `--billing-live` until the operator separately authorises that environment after both phased rebuilds and reviews the LIVE reader and resource tuples.
 Billing has its own local approval and does not require a controller run, Codex session or overnight allowance.
 Standard is the source for service and SKU totals. Detailed supplies resource attribution and overlaps Standard.
 The local collector stores integer cost micros, signed credits, net cost, currency and billing dimensions.
@@ -9,7 +11,7 @@ The canonical tables and collector projection have no billed CPU, memory or netw
 
 ## Tool arguments
 
-All arguments are named JSON fields. Dates are `YYYY-MM-DD` in UTC. A window includes `start` and excludes
+All arguments are named JSON fields. Dates are `YYYY-MM-DD` in Pacific Time. A window includes `start` and excludes
 `end`. It spans 1–31 days, subject to a smaller approved profile cap. All filters are optional and exact.
 `project`, `service` and `sku` match billing IDs. They accept up to 255 ASCII letters, digits, dots, underscores
 or hyphens, starting with a letter or digit. Detailed reports can filter by `resource_name`,
@@ -20,14 +22,14 @@ approved short names. The selected identity is applied to both comparison period
 
 | Tool | Required | Optional |
 | --- | --- | --- |
-| `billing_status` | None. Send `{}`. | None |
-| `billing_daily` | `start`, `end` | `project`, `service`, `sku`, `limit`, `cursor` |
-| `billing_resources` | `start`, `end` | `project`, `service`, `sku`, `resource_name`, `resource_global_name`, `limit`, `cursor` |
-| `billing_usage` | `source`, `start`, `end` | `project`, `service`, `sku` and the Detailed resource selectors |
-| `billing_compare` | `source`, `baseline`, `comparison`, `group_by`, `currency` | `project`, `service`, `sku`, the Detailed resource selectors, `limit`, `cursor` |
+| `billing_status` | `environment` | None |
+| `billing_daily` | `environment`, `start`, `end` | `project`, `service`, `sku`, `limit`, `cursor` |
+| `billing_resources` | `environment`, `start`, `end` | `project`, `service`, `sku`, `resource_name`, `resource_global_name`, `limit`, `cursor` |
+| `billing_usage` | `environment`, `source`, `start`, `end` | `project`, `service`, `sku` and the Detailed resource selectors |
+| `billing_compare` | `environment`, `source`, `baseline`, `comparison`, `group_by`, `currency` | `project`, `service`, `sku`, the Detailed resource selectors, `limit`, `cursor` |
 
 `source` is `standard` or `detailed`. `baseline` and `comparison` each contain `start` and `end` and
-must end no later than the current UTC date. `group_by` is `total`, `project`, `service`, `sku` or
+must end no later than the current Pacific charge date. `group_by` is `total`, `project`, `service`, `sku` or
 `resource` (Detailed only). `currency` is one three-letter uppercase currency code. Changes are comparison
 minus baseline in micros. Percentages divide that difference by the absolute baseline and are null for
 zero baselines. A missing side stays null. When durations differ, per-day values divide observed costs by
@@ -49,22 +51,21 @@ It cannot establish finality or that a selected project or resource had costs on
 
 ## Stage a version-specific private runtime
 
-Run these commands from the reviewed TEST Ops checkout after operator approval to install. The Pro currently
-runs `uk.aq.oscar-tunnel` with `~/.config/uk-aq-oscar/tunnel.yaml` and the `main` stdio command from
-runtime `287e9b90b576`. The command uses the separately managed `5771d50b4af3/oscar-mcp.json` binding and
-`287e9b90b576/candidate-review.json`. Keep those paths and the previous runtime. Review the actual existing
-audience, private plugin visibility and sensitivity of the five report types. The installed stdio hop does
-not convey independent per-user identity. Leave the approval disabled if the intended audience cannot be established.
+Run these commands from the reviewed TEST Ops checkout after the operator authorises installation. Use the
+currently installed private tunnel profile to identify the active runtime, controller settings, retained
+candidate review and TEST billing approval. Keep these files and scopes in place. Review the tunnel
+audience and sensitivity with the operator. The stdio hop conveys no independent per-user identity.
 
 ~~~bash
 umask 077
 src="$(pwd -P)/local/overnight_development"
 private_root="$HOME/.local/share/uk-aq-overnight-runtimes"
-old_runtime="$private_root/287e9b90b576"
-binding_runtime="$private_root/5771d50b4af3"
-runtime="$private_root/oscar-billing-20261213-resource-disclosure"
+old_runtime='/private/path/to/current/oscar/runtime'
+old_approval='/private/path/to/current/billing-mcp.json'
+binding_runtime='/private/path/to/current/controller-binding'
+runtime="$private_root/oscar-billing-20261214-pacific"
 settings="$binding_runtime/oscar-mcp.json"
-candidate_review="$old_runtime/candidate-review.json"
+candidate_review='/private/path/to/current/candidate-review.json'
 catalogue="$binding_runtime/catalogue.json"
 approval="$runtime/billing-mcp.json"
 profile="$HOME/.config/uk-aq-oscar/tunnel.yaml"
@@ -99,22 +100,35 @@ test -d "$old_packages/mcp" && test -d "$new_packages" &&
 If the sync or package check fails, stop staging and keep the current service. A clean lock install is also
 supported with the Pro's Python and the package build prerequisites in the [Oscar MCP runbook](OSCAR_MCP.md).
 
-Copy the reviewed `local-billing` scope from the current private capability catalogue to the new approval.
-The scope pins the existing TEST socket reader profile and password file. This copies references and existing
-pins without printing credentials. The approval starts disabled. The reports list is the approved report
-scope. Remove any reports the intended audience should not receive.
+Migrate the previously reviewed TEST approval and paired resource identities into the new private runtime.
+Supply the separately verified TEST account in `TEST_ACCOUNT`. This preserves the current profile and credential pins, the approved
+report list, and existing limits up to the report maximum. The new approval starts disabled.
 
 ~~~bash
-"$runtime/venv/bin/python" -B - "$src/billing-mcp.example.json" "$catalogue" "$approval" <<'PY'
+"$runtime/venv/bin/python" -B - "$old_approval" "$approval" "$TEST_ACCOUNT" <<'PY'
 import json
 from pathlib import Path
 import sys
 
-template, catalogue, target = map(Path, sys.argv[1:])
-approval = json.loads(template.read_bytes())
-approval["scope"] = json.loads(catalogue.read_bytes())["operations"]["local-billing"]["scope"]
+previous, target = map(Path, sys.argv[1:3])
+old = json.loads(previous.read_bytes())
+scope = old["scope"]
+if scope.get("provider") != "local_mysql" or scope.get("environment") != "test":
+    raise SystemExit("Review the existing TEST standalone approval before migration.")
+new = {
+    "environment": "TEST",
+    "enabled": False,
+    "reports": old["reports"],
+    "resource_identities": old.get("resource_identities", []),
+    "scope": {
+        **{key: scope[key] for key in ("profile", "profile_sha256", "credential_sha256")},
+        "account": sys.argv[3],
+        "max_rows": min(scope.get("max_rows", 100), 25),
+        "max_window_days": min(scope.get("max_window_days", 14), 31),
+    },
+}
 with target.open("x", encoding="utf-8") as output:
-    json.dump(approval, output, indent=2)
+    json.dump(new, output, indent=2)
     output.write("\n")
 PY
 
@@ -122,43 +136,25 @@ PY
   --settings "$settings" --candidate-review "$candidate_review" --billing "$approval" --check-config
 ~~~
 
-Expect `Oscar MCP configuration is valid.` After the audience and scope review, run
-`"${EDITOR:-/usr/bin/vi}" "$approval"`. Keep `resource_identities` empty for default withholding.
-To approve Latest Snapshot or Breathe London Communities, verify each exact tuple against the established
-private local reader and committed TEST collector facts. Add one complete entry per reviewed service.
-Replace all example values before approval.
-
-~~~json
-{
-  "project_id": "example-project",
-  "resource_name": "example-service",
-  "resource_global_name": "//run.googleapis.com/projects/example-project/locations/example-region/services/example-service"
-}
-~~~
-
-Only add tuples approved for the intended private audience. The companion names in an unapproved,
-incomplete or ambiguous tuple stay withheld. Set `"enabled": true` after review and run the same
-`--check-config` command again. This checks private files, profile pins,
-the local socket path and dependency availability without connecting to MySQL or starting MCP. Use a local
-editor that preserves the file's private permissions. The original controller settings, proposal history and
-candidate-review approval remain in use. Passing only `--billing "$approval"` is also supported for local
-billing-only acceptance without a controller binding.
-An invalid or missing billing approval causes the combined adapter to omit billing tools and log a local
-diagnostic. `--check-config` rejects the invalid approval.
+After completing TEST reconciliation and reviewing the audience and preserved resource scope, edit the
+new approval to set `"enabled": true` and rerun `--check-config`. Expect `Oscar MCP configuration is valid.`
+With the approval enabled this checks the pinned private files, canonical TEST database, account, reader,
+socket and driver without opening a MySQL session. An empty resource list withholds all Detailed aliases
+and retains the original amounts. Review any additions as complete project/short/global identity tuples.
 
 ### Prepare the profile and activate after separate authorisation
 
 The following only stages a copy beside the new runtime. It changes the interpreter and script in the single
-existing `main` command and appends the billing flag. Tunnel ID, authentication/key reference, listener,
+existing `main` command and replaces its TEST billing approval path. Tunnel ID, authentication/key reference, listener,
 other profile options and the LaunchAgent plist stay in place.
 
 ~~~bash
 install -m 600 "$profile" "$runtime/tunnel.before.yaml"
-"$runtime/venv/bin/python" -B - "$runtime" "$old_runtime" "$candidate_review" "$approval" <<'PY'
+"$runtime/venv/bin/python" -B - "$runtime" "$old_runtime" "$candidate_review" "$old_approval" "$approval" <<'PY'
 from pathlib import Path
 import sys
 
-runtime, old, review, approval = map(Path, sys.argv[1:])
+runtime, old, review, old_approval, approval = map(Path, sys.argv[1:])
 text = (runtime / "tunnel.before.yaml").read_text()
 for path in ("venv/bin/python", "controller/oscar_mcp.py"):
     before = f'"{old / path}"'
@@ -166,9 +162,10 @@ for path in ("venv/bin/python", "controller/oscar_mcp.py"):
         raise SystemExit("Existing tunnel command differs. Inspect the private profile before switching.")
     text = text.replace(before, f'"{runtime / path}"')
 before = f'--candidate-review "{review}"'
-if text.count(before) != 1 or "--billing " in text:
+old_billing = f'--billing "{old_approval}"'
+if text.count(before) != 1 or text.count(old_billing) != 1 or "--billing-live" in text:
     raise SystemExit("Existing tool approvals differ. Inspect the private profile before switching.")
-text = text.replace(before, f'{before} --billing "{approval}"')
+text = text.replace(old_billing, f'--billing "{approval}"')
 with (runtime / "tunnel.next.yaml").open("x", encoding="utf-8") as output:
     output.write(text)
 PY
@@ -201,28 +198,30 @@ and select the existing private plugin. [OpenAI custom MCP tool discovery and re
    and the tool is absent from discovery. Use the enabled approval with only `--billing` to confirm the
    same `billing_status` tool can read the data without any controller settings. Send `{"sql":"SELECT 1"}`
    to `billing_status` and use a 32-day window for `billing_daily`. Both must be invalid without a database query.
-2. From each intended client call `billing_status {}`. Review Standard and Detailed separately. Compare
+2. From each intended client call `billing_status {"environment":"TEST"}`. Review Standard and Detailed separately. Compare
    each source's last attempt, success, watermark and observed date bounds against the local reader.
-3. Call `billing_daily {"start":"2026-12-04","end":"2026-12-11","limit":2}`. Follow the cursor with the
+   Verify a missing environment, an unknown environment and an explicit LIVE request are denied.
+   The allowed response identifies TEST and the Pacific generation.
+3. Call `billing_daily {"environment":"TEST","start":"2026-12-04","end":"2026-12-11","limit":2}`. Follow the cursor with the
    same arguments. Check gross, signed credits and net, invoice months, grouping and currency.
 4. Call `billing_resources` for the same dates. Confirm that the approved Latest Snapshot and Breathe London
    Communities identities show both names. Repeat separately using each approved name and project, and
    verify that an unapproved resource selector is rejected without echoing the value. Check withheld and
    unassigned rows separately. Verify that neither the short nor global alias of the withheld Secret Manager
    resource appears anywhere in the response. [Google Detailed billing attribution](https://docs.cloud.google.com/billing/docs/how-to/export-data-bigquery-tables/detailed-usage)
-5. In `billing_compare`, use `source: detailed`, the same exact resource selector, `group_by: sku`, the
+5. In `billing_compare`, use top-level `environment: TEST`, `source: detailed`, the same exact resource selector, `group_by: sku`, the
    observed currency and the completed windows `{"start":"2026-12-01","end":"2026-12-04"}` and
    `{"start":"2026-12-04","end":"2026-12-11"}` in `baseline` and `comparison`. Check each resource
    separately. Compare matching native cost micros, missing-side behaviour, signed credits and daily rates.
    Use Standard with `group_by: service` for broader TEST comparisons. Keep sources separate.
-6. Call `billing_usage {"source":"detailed","start":"2026-12-04","end":"2026-12-11"}`. Expect explicit
+6. Call `billing_usage {"environment":"TEST","source":"detailed","start":"2026-12-04","end":"2026-12-11"}`. Expect explicit
    `unsupported`. Check a historical window with a known coverage gap. Confirm that the tool distinguishes
    stale collection, a date without local facts, unassigned attribution and an empty selector result.
 7. Record the reviewed source hashes, plugin audience and redacted results from both clients. Confirm existing
    run, proposal and candidate bindings agree with the pre-switch readback and no billing call starts Codex,
    consumes task allowance or writes controller state. Record any unexercised cases separately.
 
-Use the established v1.3 reader for local comparison with the same filters and aligned date bounds. The
+Use the rebuilt TEST evidence reader for local comparison with the same filters and aligned date bounds. The
 example below reads the existing profile in a clean environment and sends a single read-only request to
 the installed evidence adapter, without the controller or a Codex session. Leave the output on the Pro.
 Use `source: detailed`, `group_by: resource` and the exact `resource_name` to reconcile a Detailed
@@ -231,8 +230,8 @@ Where that name is ambiguous, compare the matching project totals and verify the
 the committed collector facts with the same exact identity.
 
 ~~~bash
-evidence_dir="$HOME/.config/uk-aq-overnight/hosted-evidence-v1.3"
-query='{"kind":"local_billing","source":"standard","start":"2026-12-04T00:00:00Z","end":"2026-12-11T00:00:00Z","group_by":"day","limit":50}'
+evidence_dir="$HOME/.config/uk-aq-overnight/hosted-evidence-pacific-20261214"
+query='{"kind":"local_billing","source":"standard","start":"2026-12-04T08:00:00Z","end":"2026-12-11T08:00:00Z","group_by":"day","limit":50}'
 /usr/bin/env -i "$runtime/venv/bin/python" -E -s -B - "$catalogue" "$evidence_dir" "$query" <<'PY'
 import json
 from pathlib import Path

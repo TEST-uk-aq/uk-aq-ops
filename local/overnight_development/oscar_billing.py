@@ -15,8 +15,8 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from oscar_mcp_output import REDACTED, prose
 from overnight_evidence import (
     BILLING_MONEY, BILLING_TABLES, BILLING_WINDOW, billing_dates, billing_filters, billing_metadata,
-    billing_reader_config, billing_snapshot, digest, distinct_fields, encode, fields, load_binding, private_bytes,
-    validate_scope,
+    EvidenceError, PROVENANCE, billing_reader_config, billing_snapshot, digest, distinct_fields,
+    encode, fields, load_binding, pacific_date, private_bytes,
 )
 from overnight_policy import outside_sync, redact
 
@@ -43,7 +43,7 @@ GROUPS = {
 }
 LIMITATIONS = (
     "Local committed billing copy. Google Cloud Billing export remains authoritative.",
-    "Usage dates are UTC. Invoice months are separate billing dimensions.",
+    "Usage dates are Pacific charge dates. Invoice months are separate billing dimensions.",
     "Account-level facts indicate observed dates only. A missing date or selected resource is not evidence of zero.",
     "Costs are provisional and may change after late exports or corrections. Standard and Detailed overlap.",
 )
@@ -68,6 +68,10 @@ class BillingArguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
 
+class EnvironmentSelection(BillingArguments):
+    environment: Literal["TEST", "LIVE"]
+
+
 class Window(BillingArguments):
     start: UsageDate
     end: UsageDate
@@ -79,7 +83,7 @@ class Window(BillingArguments):
     def bounded(self):
         start, end = self.dates()
         if not 1 <= (end - start).days <= MAX_DAYS:
-            raise ValueError("Use a half-open UTC window of 1 to 31 days")
+            raise ValueError("Use a half-open Pacific charge-date window of 1 to 31 days")
         return self
 
 
@@ -94,7 +98,7 @@ class Page(BillingArguments):
     cursor: Cursor | None = None
 
 
-class Daily(Window, Selectors, Page):
+class Daily(EnvironmentSelection, Window, Selectors, Page):
     pass
 
 
@@ -103,7 +107,7 @@ class Resources(Daily):
     resource_global_name: Resource | None = None
 
 
-class Usage(Window, Selectors):
+class Usage(EnvironmentSelection, Window, Selectors):
     source: SOURCE
     resource_name: Resource | None = None
     resource_global_name: Resource | None = None
@@ -115,7 +119,7 @@ class Usage(Window, Selectors):
         return self
 
 
-class Compare(Selectors, Page):
+class Compare(EnvironmentSelection, Selectors, Page):
     source: SOURCE
     baseline: Window
     comparison: Window
@@ -126,15 +130,15 @@ class Compare(Selectors, Page):
 
     @model_validator(mode="after")
     def completed(self):
-        today = datetime.now(timezone.utc).date()
+        today = pacific_date(datetime.now(timezone.utc))
         if self.baseline.dates()[1] > today or self.comparison.dates()[1] > today:
-            raise ValueError("Both usage windows must be completed in UTC")
+            raise ValueError("Both usage windows must be completed in Pacific Time")
         if self.source == "standard" and (self.group_by == "resource" or self.resource_name or self.resource_global_name):
             raise ValueError("Resource grouping and selectors require Detailed billing")
         return self
 
 
-ARGUMENTS = dict(zip(METHODS, (BillingArguments, Daily, Resources, Usage, Compare), strict=True))
+ARGUMENTS = dict(zip(METHODS, (EnvironmentSelection, Daily, Resources, Usage, Compare), strict=True))
 
 
 class BillingError(ValueError):
@@ -142,6 +146,7 @@ class BillingError(ValueError):
 
 
 BILLING_REJECTIONS = frozenset((
+    "Billing requires reconciled Pacific history for both sources.",
     "Billing continuation is invalid or stale. Begin a new report.",
     "Billing report unavailable for this approval.",
     "Billing response exceeds the page budget. Narrow the report.",
@@ -182,42 +187,54 @@ def reviewed_resources(entries):
 class BillingApproval:
     path: Path
     digest: str
+    environment: str
     reports: frozenset
     scope: dict | None
     resource_identities: frozenset = frozenset()
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, environment):
         path = Path(path)
         private_location(path)
         raw = private_bytes(path, 32_768)
         data = json.loads(raw, object_pairs_hook=distinct_fields)
-        fields(data, ("enabled",), ("reports", "scope", "resource_identities"))
-        if type(data["enabled"]) is not bool:
+        fields(data, ("enabled", "environment"), ("reports", "scope", "resource_identities"))
+        if type(data["enabled"]) is not bool or data["environment"] != environment:
             raise ValueError()
         if not data["enabled"]:
-            return cls(path, digest(raw), frozenset(), None)
+            return cls(path, digest(raw), environment, frozenset(), None)
         reports, scope = data["reports"], data["scope"]
         if type(reports) is not list or not reports or any(report not in METHODS for report in reports):
             raise ValueError()
         if len(set(reports)) != len(reports):
             raise ValueError()
-        validate_scope(scope)
-        if scope["provider"] != "local_mysql":
+        fields(scope, ("profile", "profile_sha256", "credential_sha256", "account"),
+               ("max_rows", "max_window_days"))
+        if not all(re.fullmatch(r"[a-f0-9]{64}", scope[key]) for key in ("profile_sha256", "credential_sha256")):
             raise ValueError()
+        if not re.fullmatch(r"[A-Z0-9]{6}(?:-[A-Z0-9]{6}){2}", scope["account"]):
+            raise ValueError()
+        for key, maximum in (("max_rows", MAX_ROWS), ("max_window_days", MAX_DAYS)):
+            if key in scope and (type(scope[key]) is not int or not 1 <= scope[key] <= maximum):
+                raise ValueError()
         resources = reviewed_resources(data.get("resource_identities", []))
-        return cls(path, digest(raw), frozenset(reports), scope, resources)
+        return cls(path, digest(raw), environment, frozenset(reports), scope, resources)
 
     def reader(self):
-        profile, credential = load_binding(self.scope, check_path=private_location)
+        profile, credential = load_binding({**self.scope, "provider": "local_mysql"}, check_path=private_location)
         billing_reader_config(profile)
+        database = "uk_aq_gcp_billing_" + self.environment.lower()
+        if (profile["database"] != database or profile["user"] != database + "_reader" or
+                profile["account"] != self.scope["account"] or len(credential.decode().removesuffix("\n")) < 12):
+            raise ValueError()
         return profile, credential
 
     def check(self):
         if self.reports:
             if find_spec("pymysql") is None:
                 raise ValueError()
-            self.reader()
+            _, credential = self.reader()
+            return digest(credential.decode().removesuffix("\n").encode())
 
 
 def collection(cur, source, profile, freshness):
@@ -236,7 +253,7 @@ def collection(cur, source, profile, freshness):
         "has_local_facts": metadata["first_day"] is not None,
         **({key: state[key] for key in (
             "last_attempt_at", "last_success_at", "watermark_at", "newest_export_time",
-            "earliest_usage_date", "backfill_last_date",
+            "earliest_usage_date", "backfill_last_date", "reconciled_at",
         )} if state else {}),
         "last_attempt_has_error": bool(state["last_error_code"]) if state else None,
     }
@@ -246,11 +263,11 @@ def coverage(cur, source, account, window, metadata):
     start, end = window.dates()
     requested = {start + timedelta(days=i) for i in range((end - start).days)}
     observed = billing_dates(cur, source, account, start, end)
-    completed = end <= datetime.now(timezone.utc).date()
+    completed = end <= pacific_date(datetime.now(timezone.utc))
     return {
         "start": start, "end": end, "days": len(requested), "scope": "billing_account",
         "observed_usage_dates": sorted(observed), "dates_without_facts": sorted(requested - observed),
-        "completed_utc_window": completed,
+        "completed_pacific_window": completed,
         "history_comparison_ready": completed and requested == observed and metadata["source_current"],
     }
 
@@ -428,28 +445,31 @@ def read_report(method, params, approval):
             raise BillingError("Billing window exceeds the locally approved limit.")
     selected = resource_selection(params, approval.resource_identities)
     profile, credential = approval.reader()
-    if method == "billing_usage":
-        return {"status": "unsupported", "source": params.source, "start": params.start, "end": params.end,
-                "reason": "The local billing facts store cost micros without billed usage quantities or units.",
-                "unavailable_quantities": ["cpu", "memory", "network_transfer"]}
+    result_meta = {"environment": approval.environment, **PROVENANCE}
     with billing_snapshot(profile, credential, seconds=10) as (cur, freshness):
         if method == "billing_status":
-            result = {"sources": {source: collection(cur, source, profile, freshness) for source in BILLING_TABLES},
+            result = {**result_meta,
+                      "sources": {source: collection(cur, source, profile, freshness) for source in BILLING_TABLES},
                       "limitations": LIMITATIONS}
+        elif method == "billing_usage":
+            result = {**result_meta, "status": "unsupported", "source": params.source,
+                      "start": params.start, "end": params.end,
+                      "reason": "The local billing facts store cost micros without billed usage quantities or units.",
+                      "unavailable_quantities": ["cpu", "memory", "network_transfer"]}
         else:
-            result = cost_report(cur, method, params, windows, approval, profile, freshness, selected)
+            result = cost_report(cur, method, params, windows, approval, profile, freshness, selected, result_meta)
     secret = encode(credential.decode().removesuffix("\n"))[1:-1]
     if len(secret) < 12 or secret in encode(result):
         raise BillingError("Billing response failed disclosure screening.")
     return result
 
 
-def cost_report(cur, method, params, windows, approval, profile, freshness, selected):
+def cost_report(cur, method, params, windows, approval, profile, freshness, selected, result_meta):
     compare = method == "billing_compare"
     source = params.source if compare else "detailed" if method == "billing_resources" else "standard"
     metadata = collection(cur, source, profile, freshness)
     periods = {name: coverage(cur, source, profile["account"], window, metadata) for name, window in windows.items()}
-    result = {"source": source, "amount_unit": "integer micros of row currency", "collection": metadata,
+    result = {**result_meta, "source": source, "amount_unit": "integer micros of row currency", "collection": metadata,
               "coverage": periods, "limitations": list(LIMITATIONS)}
     if source == "detailed":
         result["limitations"].append(
@@ -465,7 +485,7 @@ def cost_report(cur, method, params, windows, approval, profile, freshness, sele
             result["limitations"].append("The requested usage windows overlap.")
     else:
         result["limitations"].append("Sum invoice months by usage date when a daily total across invoice periods is needed.")
-    snapshot = digest(encode([approval.digest, method, params.model_dump(exclude={"cursor"}), metadata, periods]))
+    snapshot = digest(encode([result_meta, approval.digest, method, params.model_dump(exclude={"cursor"}), metadata, periods]))
     offset = page_offset(params.cursor, snapshot)
     limit = min(params.limit, approval.scope.get("max_rows", 100))
     identities = approval.resource_identities
@@ -478,9 +498,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approval", required=True)
     parser.add_argument("--approval-sha256", required=True)
+    parser.add_argument("--environment", required=True, choices=("TEST", "LIVE"))
     options = parser.parse_args()
     try:
-        approval = BillingApproval.load(options.approval)
+        approval = BillingApproval.load(options.approval, options.environment)
         if approval.digest != options.approval_sha256:
             raise BillingError("The local billing approval changed. Reconnect after operator review.")
         request = json.loads(sys.stdin.buffer.read(32_769))
@@ -488,9 +509,15 @@ def main():
         if method not in approval.reports:
             raise BillingError("Billing report unavailable for this approval.")
         params = ARGUMENTS[method].model_validate(request["params"])
+        if params.environment != approval.environment:
+            raise BillingError("Billing report unavailable for this approval.")
         result = {"ok": True, "result": read_report(method, params, approval)}
     except BillingError as exc:
         result = {"ok": False, "error": str(exc)}
+    except EvidenceError as exc:
+        error = str(exc) + "."
+        result = {"ok": False, "error": error if error in BILLING_REJECTIONS else
+                  "Local billing read unavailable. Review the private reader and approval."}
     except Exception:
         # Driver and validation diagnostics can include SQL, credentials or local paths.
         result = {"ok": False, "error": "Local billing read unavailable. Review the private reader and approval."}

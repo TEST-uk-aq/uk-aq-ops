@@ -12,7 +12,7 @@ import sys
 import time
 from uuid import uuid4
 
-from overnight_evidence import KINDS
+from overnight_evidence import KINDS, PROVENANCE
 from overnight_policy import (CONTROL, MANAGER_COMPLETED, MANAGER_REVIEWED, MANAGER_WAIT_REASON, REVISION, SCHEDULE_WAIT_REASONS, SHARED_FINDINGS, SLUG, PolicyError,
                               bounded_finding, bounded_json, candidate_digest, canonical, clean, contains_secret,
                               deadline, fingerprint,
@@ -329,12 +329,26 @@ def aggregate_provenance(item, receipt):
     if not scope or (not billing and item["resource"] != scope):
         return "unconfirmed", "The claim's resource alias cannot be tied to the receipt scope.", None
     if billing:
+        if any(key in metadata for key in PROVENANCE) and any(
+            metadata.get(key) != value for key, value in PROVENANCE.items()
+        ):
+            return "conflicting", "The billing receipt has an incompatible date basis or generation.", None
         if item["currency"] is None:
             return "unconfirmed", "The billing claim lacks a currency.", None
         return "compatible", "Billing query scope matches. The resource alias and currency are model-reported.", category
     if claimed != covered:
         return "compatible", "The time series or event window covers the claimed subset.", category
     return "compatible", "Receipt metadata matches the claim's scope.", category
+
+
+def billing_receipt_basis(stored):
+    if stored.get("kind") not in BILLING_KINDS:
+        return {}
+    if all(stored.get(key) == value for key, value in PROVENANCE.items()):
+        return PROVENANCE
+    if not any(key in stored for key in PROVENANCE):
+        return {"usage_date_basis": "UTC", "billing_generation": "micros-v1-csv-gzip"}
+    return {}
 
 
 def shared_receipt(row):
@@ -357,6 +371,8 @@ def shared_receipt(row):
     for key in ("category", "provider", "kind", "metric", "source", "revision"):
         if key in stored:
             result[key] = shared_token(stored[key], RECEIPT_LABEL) or SHARED_OMISSION
+    if row["status"] == "confirmed":
+        result.update(billing_receipt_basis(stored))
     if "query_sha256" in stored:
         result["query_sha256"] = shared_token(stored["query_sha256"], SHA256)
     for key in ("start", "end", "retrieved_at"):
@@ -663,8 +679,10 @@ class Store:
                 f"AND status='confirmed' AND id IN ({placeholders})", run_id, task, experiment, *refs)}
         result = []
         for item in items:
-            status, detail, category = aggregate_provenance(item, receipts.get(item["receipt_id"]))
-            result.append({**item, "receipt_id": item["receipt_id"] if status == "compatible" else None,
+            receipt = receipts.get(item["receipt_id"])
+            status, detail, category = aggregate_provenance(item, receipt)
+            basis = billing_receipt_basis(receipt_metadata(receipt)) if status == "compatible" else {}
+            result.append({**item, **basis, "receipt_id": item["receipt_id"] if status == "compatible" else None,
                            "limitations": shared_prose(item["limitations"], 220),
                            "provenance_status": status, "provenance_detail": detail,
                            "evidence_category": category})
@@ -1059,6 +1077,8 @@ class Store:
                 op["candidate"] = None
                 if op["evidence"]:
                     op["evidence"].pop("continuation", None)
+                    if op["status"] == "confirmed":
+                        op["evidence"].update(billing_receipt_basis(op["evidence"]))
         deployed = self.rows("SELECT resource,target,revision,operation,last_known,recorded FROM deployed "
                              "WHERE resource IN (SELECT resource FROM operations WHERE run=? AND class!='evidence')", run_id)
         deployed_by_resource = {row["resource"]: row for row in deployed}

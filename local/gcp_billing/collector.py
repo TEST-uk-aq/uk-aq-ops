@@ -5,13 +5,15 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import sys
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from billing_generation import DATE_BASIS, GENERATION, PROVENANCE, pacific_date
 from configuration import SafeError, identity, load, require
-from publication import Publication, atomic
+from publication import Publication, atomic, fsync_dir
 from queries import (MONEY, TABLES, aggregate_sql, dimensions,
                      expected_view_schema, view_ddl, view_sql_tokens)
 from reports import daily_archive, scalar, summaries
@@ -120,14 +122,27 @@ def safe_credentials(runtime):
         require(p.stat().st_mode & 0o077 == 0, 'CREDENTIAL_PERMISSIONS')
 
 
+def verify_database_generation(db, c):
+    states = {row['source_kind']: row for row in sql(db, 'SELECT * FROM sync_state')}
+    for source, table in TABLES.items():
+        state = states.get(source)
+        if state is None:
+            require(not sql(db, f'SELECT 1 FROM {table} LIMIT 1') and
+                    not sql(db, 'SELECT 1 FROM sync_runs WHERE source_kind=%s LIMIT 1', (source,)),
+                    'UNBOUND_BILLING_DATA')
+            continue
+        require(state['identity_hash'] == identity(c, source) and state.get('usage_date_basis') == DATE_BASIS and
+                state.get('billing_generation') == GENERATION and
+                state.get('billing_account_id') == c['billing_account_id'], 'STATE_IDENTITY_MISMATCH')
+    return states
+
+
 def acquire_state(db, c, source):
-    binding = identity(c, source)
-    sql(db, '''INSERT IGNORE INTO sync_state
-        (source_kind,identity_hash,earliest_usage_date) VALUES (%s,%s,%s)''',
-        (source, binding, c['earliest_usage_date']))
-    state = sql(db, 'SELECT * FROM sync_state WHERE source_kind=%s', (source,))[0]
-    require(state['identity_hash'] == binding, 'STATE_IDENTITY_MISMATCH')
-    return state
+    sql(db, """INSERT INTO sync_state
+        (source_kind,identity_hash,earliest_usage_date,usage_date_basis,billing_generation,billing_account_id)
+        VALUES (%s,%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE source_kind=source_kind""",
+        (source, identity(c, source), c['earliest_usage_date'], DATE_BASIS, GENERATION, c['billing_account_id']))
+    return sql(db, 'SELECT * FROM sync_state WHERE source_kind=%s', (source,))[0]
 
 
 def day_rows(queries, c, source, day, cutoff):
@@ -180,10 +195,9 @@ def select_window(db, queries, c, source, mode, state, args):
                 account=c['billing_account_id'], cutoff=cutoff)[0]
             require(meta['wrong_account'] == 0, 'SOURCE_ACCOUNT_MISMATCH')
             require(meta['first_day'] is not None, 'EMPTY_SOURCE')
-            require(meta['first_day'] >= date.fromisoformat(c['earliest_usage_date']) and
-                    meta['last_day'] <= cutoff.date(), 'SOURCE_HISTORY_MISMATCH')
+            require(meta['last_day'] <= pacific_date(cutoff), 'SOURCE_HISTORY_MISMATCH')
             if source == 'standard':
-                require(meta['first_day'] == date.fromisoformat(c['earliest_usage_date']),
+                require(meta['first_day'] <= date.fromisoformat(c['earliest_usage_date']),
                         'STANDARD_HISTORY_MISMATCH')
             sql(db, '''UPDATE sync_state SET earliest_usage_date=%s, backfill_cutoff=%s,
                 backfill_next_date=%s, backfill_last_date=%s, newest_export_time=%s
@@ -206,7 +220,7 @@ def select_window(db, queries, c, source, mode, state, args):
     require(prior is not None, 'BACKFILL_REQUIRED')
     if mode == 'refresh':
         require(args.start and args.end, 'REFRESH_DATES_REQUIRED')
-        require(date.fromisoformat(c['earliest_usage_date']) <= args.start <= args.end <= cutoff.date(),
+        require(state['earliest_usage_date'] <= args.start <= args.end <= pacific_date(cutoff),
                 'REFRESH_DATE_BOUNDARY')
         require((args.end - args.start).days < cap, 'REFRESH_TOO_LARGE')
         days = [args.start + timedelta(days=i) for i in range((args.end - args.start).days + 1)]
@@ -216,7 +230,7 @@ def select_window(db, queries, c, source, mode, state, args):
         FROM `{view}` WHERE export_time >= @start AND export_time <= @cutoff
           AND billing_account_id = @account GROUP BY usage_date ORDER BY usage_date''',
         start=start, cutoff=cutoff, account=c['billing_account_id'])
-    require(all(date.fromisoformat(c['earliest_usage_date']) <= r['usage_date'] <= cutoff.date()
+    require(all(r['usage_date'] <= pacific_date(cutoff)
                 for r in changed), 'SOURCE_HISTORY_MISMATCH')
     # Do not truncate this list: doing so could advance past an unprocessed correction.
     # Bound with query budgets instead; if exceeded, the complete unit is retried.
@@ -261,26 +275,27 @@ def collect(db, queries, c, runtime, source, args):
             base = Path('daily') if source == 'standard' else Path('detailed/daily')
             relative = base / day.strftime('%Y/%m') / (day.isoformat() + '.csv.gz')
             files.append(pub.stage(relative, daily_archive(source, rows)))
-        for name, data in summaries(db, source, cutoff, history_complete=watermark is not None,
-                                    environment=c['environment']):
+        for name, data in summaries(db, source, cutoff, environment=c['environment']):
             files.append(pub.stage(Path('reports') / source / name, data))
+        state = sql(db, 'SELECT * FROM sync_state WHERE source_kind=%s', (source,))[0]
+        earliest = min(state['earliest_usage_date'], min(days, default=state['earliest_usage_date']))
         evidence = dict(run_id=run_id, environment=c['environment'], source_kind=source,
                         source_view=c['dataset'] + '.' + c['sources'][source]['view'],
                         billing_account_id=c['billing_account_id'], identity_hash=identity(c, source),
                         started_at=scalar(started), cutoff=scalar(cutoff),
                         prior_watermark=scalar(state['watermark_at']), resulting_watermark=scalar(watermark),
                         affected_dates=[d.isoformat() for d in days], rows_written=total, files=files,
-                        query_bytes_reserved=queries.reserved - initial_bytes,
-                        earliest_available_usage_date=scalar(sql(db,
-                            'SELECT earliest_usage_date FROM sync_state WHERE source_kind=%s',
-                            (source,))[0]['earliest_usage_date']))
+                        query_bytes_reserved=queries.reserved - initial_bytes, **PROVENANCE,
+                        earliest_available_usage_date=scalar(earliest),
+                        backfill_last_usage_date=scalar(state['backfill_last_date']),
+                        history_backfill_complete=watermark is not None)
         pub.evidence(Path('_sync') / started.strftime('%Y/%m') / (run_id + '.json'), evidence)
         pub.publish()
         finished = utcnow()
         sql(db, '''UPDATE sync_state SET last_success_at=%s, watermark_at=%s,
-            newest_export_time=%s, last_error_code=NULL,
+            newest_export_time=%s, earliest_usage_date=%s, last_error_code=NULL,
             backfill_next_date=COALESCE(%s,backfill_next_date) WHERE source_kind=%s''',
-            (finished, watermark, newest, next_day, source))
+            (finished, watermark, newest, earliest, next_day, source))
         sql(db, '''UPDATE sync_runs SET status='success', finished_at=%s,
             resulting_watermark=%s,source_window_start=%s,source_window_end=%s,
             affected_dates=%s,rows_written=%s,files_written=%s,query_bytes_reserved=%s WHERE run_id=%s''',
@@ -317,6 +332,108 @@ def collect(db, queries, c, runtime, source, args):
                   'days': len(days), 'rows': total, 'watermark': watermark}), flush=True)
 
 
+def reset_derived(db, c, root, runtime, args):
+    """Clear the offline, account-bound derived copy using the existing locks."""
+    require(args.confirm_account == c['billing_account_id'] and
+            args.confirm_archive == root, 'RESET_DESTINATION_CONFIRMATION_REQUIRED')
+    session = sql(db, 'SELECT DATABASE() AS db_name, CURRENT_USER() AS identity')[0]
+    require(session == {'db_name': c['mysql_database'], 'identity': c['mysql_user'] + '@localhost'},
+            'MYSQL_BOUNDARY')
+    require(not (runtime / 'publication.json').exists() and
+            not sql(db, "SELECT 1 FROM sync_runs WHERE status='running' LIMIT 1"),
+            'SETTLE_PUBLICATION_BEFORE_RESET')
+    states = sql(db, 'SELECT source_kind, identity_hash FROM sync_state')
+    for table in TABLES.values():
+        require(not sql(db, f'SELECT 1 FROM {table} WHERE BINARY billing_account_id <> %s LIMIT 1',
+                        (c['billing_account_id'],)), 'FACT_ACCOUNT_MISMATCH')
+    if root.exists():
+        require(root.is_dir() and root.resolve() == root, 'ARCHIVE_BOUNDARY')
+        clear_archive(root, c, states)
+    db.begin()
+    try:
+        for table in (*TABLES.values(), 'sync_runs', 'sync_state'):
+            sql(db, f'DELETE FROM {table}')
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    print(encode({'status': 'reset', 'environment': c['environment']}))
+
+
+def clear_archive(root, c, states):
+    # Inventory the whole archive before removing anything. Unknown entries need
+    # operator review. Do not follow directory symlinks or remove the root.
+    binding = root / 'archive-identity.json'
+    files, directories = [], []
+    dir_pattern = re.compile(r'(?:detailed|(?:detailed/)?daily(?:/[0-9]{4}(?:/[0-9]{2})?)?|'
+                             r'_sync(?:/[0-9]{4}(?:/[0-9]{2})?)?|reports(?:/standard|/detailed)?)')
+    file_pattern = re.compile(
+        r'(?:(?:detailed/)?daily/[0-9]{4}/[0-9]{2}/[0-9]{4}-[0-9]{2}-[0-9]{2}\.csv\.gz|'
+        r'_sync/[0-9]{4}/[0-9]{2}/[0-9a-f]{32}\.json|'
+        r'reports/(?:standard|detailed)/(?:daily|monthly-usage|monthly-invoice|services|skus)\.md|'
+        r'reports/detailed/cloud-run-resources\.md)'
+    )
+
+    def unreadable(_error):
+        raise SafeError('ARCHIVE_INVENTORY_UNAVAILABLE')
+
+    for directory, children, names in os.walk(root, onerror=unreadable, followlinks=False):
+        for name in children + names:
+            path = Path(directory) / name
+            require(not path.is_symlink(), 'UNEXPECTED_ARCHIVE_ENTRY')
+            relative = path.relative_to(root).as_posix()
+            if name in children:
+                require(dir_pattern.fullmatch(relative) is not None, 'UNEXPECTED_ARCHIVE_ENTRY')
+                directories.append(path)
+            else:
+                require(path.is_file() and path.stat().st_nlink == 1 and
+                        (path == binding or file_pattern.fullmatch(relative) is not None),
+                        'UNEXPECTED_ARCHIVE_ENTRY')
+                if path != binding:
+                    files.append(path)
+    if binding.exists():
+        marker = json.loads(binding.read_text())
+        sources = marker.get('sources', {})
+        require(marker.get('environment') == c['environment'] and set(sources) == set(TABLES) and
+                bool(states) and all(sources[row['source_kind']] == row['identity_hash'] for row in states),
+                'ARCHIVE_IDENTITY_MISMATCH')
+    else:
+        require(not files and not directories, 'NONEMPTY_UNBOUND_ARCHIVE')
+    for path in files:
+        path.unlink()
+    for path in reversed(directories):
+        path.rmdir()
+    binding.unlink(missing_ok=True)
+    fsync_dir(root)
+
+
+def mark_reconciled(db, c, root, states, args):
+    require(args.confirm_account == c['billing_account_id'] and args.reviewed_run and
+            len(args.reviewed_run) == len(TABLES), 'RECONCILIATION_CONFIRMATION_REQUIRED')
+    reviewed = set(args.reviewed_run)
+    for source in TABLES:
+        state = states.get(source)
+        require(state and state['watermark_at'] is not None and not state['last_error_code'] and
+                state['backfill_cutoff'] is not None and state['backfill_next_date'] is not None and
+                state['backfill_last_date'] is not None and state['backfill_next_date'] > state['backfill_last_date'] and
+                sql(db, f'SELECT 1 FROM {TABLES[source]} LIMIT 1'),
+                'INCOMPLETE_BILLING_HISTORY')
+        runs = sql(db, """SELECT run_id, mode, status, started_at FROM sync_runs WHERE source_kind=%s
+                          ORDER BY started_at DESC, run_id DESC LIMIT 1""", (source,))
+        require(runs and runs[0]['mode'] == 'incremental' and runs[0]['status'] == 'success' and
+                runs[0]['run_id'] in reviewed, 'REVIEW_LATEST_INCREMENTAL_RUNS')
+        run = runs[0]
+        manifest = json.loads((root / '_sync' / run['started_at'].strftime('%Y/%m') /
+                               (run['run_id'] + '.json')).read_text())
+        require(all(manifest.get(key) == value for key, value in PROVENANCE.items()) and
+                manifest.get('run_id') == run['run_id'] and manifest.get('status') == 'success' and
+                manifest.get('identity_hash') == state['identity_hash'],
+                'RECONCILIATION_MANIFEST_MISMATCH')
+        reviewed.remove(run['run_id'])
+    sql(db, 'UPDATE sync_state SET reconciled_at=%s', (utcnow(),))
+    print(encode({'status': 'reconciled', 'environment': c['environment'], **PROVENANCE}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--environment', required=True, choices=['TEST', 'LIVE'])
@@ -325,9 +442,13 @@ def main():
     config_input.add_argument('--env-file', type=Path, help='Private per-environment .env settings')
     parser.add_argument('--runtime-root', required=True, type=Path)
     parser.add_argument('--source', choices=['standard', 'detailed', 'all'], default='standard')
-    parser.add_argument('command', choices=['validate', 'render-views', 'backfill', 'incremental', 'refresh'])
+    parser.add_argument('command', choices=['validate', 'render-views', 'backfill', 'incremental', 'refresh',
+                                            'reset-derived', 'mark-reconciled'])
     parser.add_argument('--start', type=date.fromisoformat)
     parser.add_argument('--end', type=date.fromisoformat)
+    parser.add_argument('--confirm-account')
+    parser.add_argument('--confirm-archive', type=Path)
+    parser.add_argument('--reviewed-run', action='append')
     args = parser.parse_args()
     c = load(args.env_file or args.config, args.runtime_root, args.environment)
     sources = list(c['sources']) if args.source == 'all' else [args.source]
@@ -353,13 +474,19 @@ def main():
                              ('uk_aq_gcp_billing_' + c['environment'].lower() + '_collector',))[0]
             require(got['acquired'] == 1, 'DATABASE_COLLECTOR_ALREADY_RUNNING')
             root = Path(c['archive_root'])
+            if args.command == 'reset-derived':
+                reset_derived(db, c, root, runtime, args)
+                return 0
+            states = verify_database_generation(db, c)
             root.mkdir(parents=True, exist_ok=True)
-            binding = {'environment': c['environment'], 'sources': {s: identity(c, s) for s in c['sources']}}
+            binding = {'environment': c['environment'], **PROVENANCE,
+                       'sources': {s: identity(c, s) for s in c['sources']}}
             binding_file = root / 'archive-identity.json'
             if binding_file.exists():
                 require(json.loads(binding_file.read_text()) == binding, 'ARCHIVE_IDENTITY_MISMATCH')
             else:
                 require(not any(root.iterdir()), 'NONEMPTY_UNBOUND_ARCHIVE')
+                require(not states and not (runtime / 'publication.json').exists(), 'ARCHIVE_IDENTITY_REQUIRED')
                 atomic(binding_file, (encode(binding) + '\n').encode())
             Publication.recover(runtime, root, db)
             # An interrupted attempt with no committed decision is safe to retry.
@@ -368,6 +495,9 @@ def main():
             sql(db, '''UPDATE sync_state s SET last_error_code='INTERRUPTED'
                 WHERE EXISTS (SELECT 1 FROM sync_runs r WHERE r.source_kind=s.source_kind
                 AND r.started_at=s.last_attempt_at AND r.error_code='INTERRUPTED')''')
+            if args.command == 'mark-reconciled':
+                mark_reconciled(db, c, root, states, args)
+                return 0
             queries = Queries(c, runtime)
             failures = []
             for source in sources:

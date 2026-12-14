@@ -13,11 +13,11 @@ import time
 from urllib import parse, request, error
 from uuid import uuid4
 
-from overnight_evidence import EvidenceError, WIRE_LIMIT, validate_query
+from overnight_evidence import EvidenceError, WIRE_LIMIT, billing_evidence_metadata, validate_query
 from overnight_isolation import capture, minimal_env
 from overnight_policy import (PolicyError, REVISION, allows_baseline_advance, canonical, clean, controller_fingerprint, redact, file_hash, keys,
                               load_json, private_file, relative, contains_secret, evidence_profile, fingerprint, slug, utc)
-from overnight_state import evidence_category, lock
+from overnight_state import BILLING_KINDS, evidence_category, lock
 
 
 AUTHORITY_MARKER = "<!-- uk-aq-overnight-authority: system_docs/overnight_development/contract.md -->"
@@ -1059,6 +1059,11 @@ class Operations:
                     any(not isinstance(item, str) for item in receipt["limitations"])):
                 raise PolicyError("Invalid evidence response structure")
             rows = receipt["data"]
+            if kind in BILLING_KINDS:
+                billing_meta = billing_evidence_metadata(query)
+                if any(rows.get(key) != value for key, value in billing_meta.items()):
+                    raise PolicyError("Billing evidence generation or exact window differs from the admitted query")
+                provenance.update(billing_meta)
             continuation = rows.pop("next_cursor", None)
             if continuation and (not isinstance(continuation, str)
                                  or not re.fullmatch(r"[A-Za-z0-9_./+=:-]{1,4096}", continuation)):

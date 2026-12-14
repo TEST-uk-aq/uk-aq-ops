@@ -1,4 +1,4 @@
-"""UTC usage and invoice calendar windows for local billing reports."""
+"""Pacific usage and invoice calendar windows for local billing reports."""
 
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -98,7 +98,7 @@ def comparison_windows(params, basis, selected, today):
         return (selected, baseline), None
 
     completed = Window(min(selected.start, today), min(selected.stop, today))
-    note = "The partial current UTC day is excluded from the comparison." if completed != selected else None
+    note = "The partial current Pacific day is excluded from the comparison." if completed != selected else None
     # Calendar comparisons also apply when a custom range is exactly a month.
     current_month = month_start(today)
     calendar = completed.start.day == 1 and completed.stop == shift_month(completed.start, 1)
@@ -115,7 +115,7 @@ def comparison_windows(params, basis, selected, today):
 
     if baseline.stop > today:
         baseline = Window(min(baseline.start, today), today)
-        note = "The partial current UTC day is excluded from both comparison windows."
+        note = "The partial current Pacific day is excluded from both comparison windows."
     return (completed, baseline), note
 
 

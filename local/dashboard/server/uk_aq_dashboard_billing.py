@@ -105,13 +105,13 @@ def csv_report(result):
     selected, baseline = ((comparison[key]["coverage"] for key in ("selected", "baseline"))
                           if comparison else ({}, {}))
     writer.writerow([
-        "date_basis", "source", "group_by", "currency", "units", "start_inclusive", "end_inclusive",
+        "date_basis", "usage_date_basis", "billing_generation", "source", "group_by", "currency", "units", "start_inclusive", "end_inclusive",
         "snapshot_read_started_at_utc", "account_periods_with_facts", "requested_periods",
-        "partial_current_utc_day", "resource_scope", "record_type", "group", *MONEY,
+        "partial_current_pacific_day", "resource_scope", "record_type", "group", *MONEY,
         "comparison_start_inclusive", "comparison_end_inclusive", "baseline_start_inclusive",
         "baseline_end_inclusive", "matched_net_cost_micros", "baseline_net_cost_micros",
     ])
-    fixed = [result["basis"], result["source"], result["group"], result["currency"], result["units"],
+    fixed = [result["basis"], result["usage_date_basis"], result["billing_generation"], result["source"], result["group"], result["currency"], result["units"],
              meta["start"], meta["end"], result["as_of"].isoformat(), meta["observed"], meta["requested"],
              meta["partial_today"], result["resource_scope"]]
     comparison_bounds = (selected.get("start"), selected.get("end"), baseline.get("start"), baseline.get("end"))
@@ -148,11 +148,11 @@ def serve_billing_request(handler, parsed):
             raise BillingError(503, "BILLING_BUSY", "Billing is busy. Reload this report shortly.")
         try:
             reader = read_configuration()
-            with billing_snapshot(reader) as (cur, observed, now):
+            with billing_snapshot(reader) as (cur, now):
                 if is_collection:
-                    result = collection(cur, reader, observed, now)
+                    result = collection(cur, reader, now)
                 else:
-                    result = report(cur, reader, observed, params, now, export=export)
+                    result = report(cur, reader, params, now, export=export)
         finally:
             REQUEST_SLOTS.release()
         if export:

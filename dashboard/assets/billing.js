@@ -91,7 +91,7 @@
   }
 
   function coverageDetails(coverage, basis) {
-    const unit = basis === "invoice" ? "invoice months" : "UTC days";
+    const unit = basis === "invoice" ? "invoice months" : "Pacific days";
     const section = element("div", undefined, "billing-status");
     if (!coverage) {
       section.append(element("p", "No account facts are available.", "billing-note"));
@@ -99,7 +99,7 @@
     }
     section.append(element("p",
       `${range(coverage)} · ${coverage.observed}/${coverage.requested} ${unit} with account facts`
-      + (coverage.partial_today ? " · current UTC day is partial" : ""), "billing-note"));
+      + (coverage.partial_today ? " · current Pacific day is partial" : ""), "billing-note"));
     if (coverage.last_observed) {
       section.append(element("p", `Observed ${range({start: coverage.first_observed, end: coverage.last_observed})}`, "billing-note"));
     }
@@ -292,7 +292,7 @@
         metrics(MONEY.map(([field, title]) => [title, money(totals[field], currency)])));
       if (basis === "usage") {
         const normalised = average(totals.net_cost_micros, coverage.requested);
-        section.append(element("p", `Net per requested UTC day ${money(normalised, currency)}`, "billing-note"));
+        section.append(element("p", `Net per requested Pacific day ${money(normalised, currency)}`, "billing-note"));
         measures.push([totals.net_cost_micros, coverage.requested]);
       } else {
         measures.push([totals.net_cost_micros, coverage.requested ? 1 : 0]);
@@ -381,7 +381,7 @@
     const {currency, coverage, totals, account_months: months} = data;
     const summary = card("Selected period");
     const scope = data.resource_scope === "reviewed_resource" ? "reviewed resource filter" : "selected filters";
-    const basis = data.basis === "invoice" ? "Invoice month" : "UTC usage date";
+    const basis = data.basis === "invoice" ? "Invoice month" : "Pacific charge date";
     summary.append(element("p", `${SOURCE[data.source]} · ${scope} · ${basis} · ${currency || "no currency available"} · provisional`),
       coverageDetails(coverage, data.basis), metrics(MONEY.map(([key, label]) => [label, money(totals[key], currency)])));
     if (data.basis === "usage") {
@@ -465,14 +465,14 @@
     <form class="billing-form">
       <div class="billing-filters">
         <label>Date basis
-          <select name="basis"><option value="usage">UTC usage date</option><option value="invoice">Invoice month</option></select>
+          <select name="basis"><option value="usage">Pacific charge date</option><option value="invoice">Invoice month</option></select>
         </label>
         <label>Period
           <select name="preset">
             <option value="current">Current month</option><option value="previous">Previous month</option>
-            <option value="last7" data-usage>Last 7 completed UTC days</option>
-            <option value="last30" data-usage>Last 30 completed UTC days</option>
-            <option value="last90" data-usage>Last 90 completed UTC days</option>
+            <option value="last7" data-usage>Last 7 completed Pacific days</option>
+            <option value="last30" data-usage>Last 30 completed Pacific days</option>
+            <option value="last90" data-usage>Last 90 completed Pacific days</option>
             <option value="all">All available history</option><option value="custom">Custom range</option>
           </select>
         </label>
@@ -493,7 +493,7 @@
         <label>Chart interval
           <select name="granularity">
             <option value="auto">Automatic</option><option value="daily">Daily</option>
-            <option value="weekly">Weekly (Monday UTC)</option><option value="monthly">Monthly</option>
+            <option value="weekly">Weekly (Monday Pacific)</option><option value="monthly">Monthly</option>
           </select>
         </label>
         <label>Currency <select name="currency"><option value="">Default currency</option></select></label>
@@ -548,7 +548,7 @@
     });
     state.formNote.textContent = invoice
       ? "Invoice reports use whole months and monthly bars."
-      : "Usage reports use inclusive UTC dates. Current-day costs are partial.";
+      : "Usage reports use inclusive Pacific dates. Current-day costs are partial.";
   }
 
   function setSelect(select, entries, value, emptyLabel) {

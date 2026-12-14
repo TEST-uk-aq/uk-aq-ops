@@ -1,4 +1,5 @@
 {
+  "environment": "TEST",
   "enabled": false,
   "resource_identities": [],
   "reports": [
@@ -7,5 +8,13 @@
     "billing_resources",
     "billing_usage",
     "billing_compare"
-  ]
+  ],
+  "scope": {
+    "profile": "/PRIVATE/BILLING/reader.json",
+    "profile_sha256": "REVIEWED_PROFILE_SHA256",
+    "credential_sha256": "REVIEWED_CREDENTIAL_SHA256",
+    "account": "REVIEWED-BILLING-ACCOUNT",
+    "max_rows": 25,
+    "max_window_days": 14
+  }
 }

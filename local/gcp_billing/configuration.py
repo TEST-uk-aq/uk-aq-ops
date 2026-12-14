@@ -5,6 +5,8 @@ import re
 from datetime import date
 from pathlib import Path
 
+from billing_generation import PROVENANCE
+
 ENV_PREFIX = 'UK_AQ_BILLING_'
 ENV_FIELDS = {
     'ENVIRONMENT', 'QUERY_PROJECT', 'DATASET', 'LOCATION', 'BILLING_ACCOUNT_ID',
@@ -74,11 +76,11 @@ def _env_config(path):
         'sources': {
             'standard': {
                 'raw_table': 'gcp_billing_export_v1_' + raw_suffix,
-                'view': 'uk_aq_billing_standard_v1',
+                'view': 'uk_aq_billing_standard_pacific_v2',
             },
             'detailed': {
                 'raw_table': 'gcp_billing_export_resource_v1_' + raw_suffix,
-                'view': 'uk_aq_billing_detailed_v1',
+                'view': 'uk_aq_billing_detailed_pacific_v2',
             },
         },
     }
@@ -109,7 +111,7 @@ def load(path, runtime, expected_environment):
                 'ENV_FILE_BOUNDARY')
         c = _env_config(path)
     else:
-        # Existing deployed TEST config.json remains supported unchanged.
+        # Preserve the existing TEST JSON shape with explicitly versioned view names.
         require(path.suffix == '.json', 'CONFIG_FILE_FORMAT')
         c = json.loads(path.read_text(encoding='utf-8'))
 
@@ -148,7 +150,7 @@ def load(path, runtime, expected_environment):
         prefix = 'gcp_billing_export_' + ('resource_' if source == 'detailed' else '') + 'v1_'
         require(cfg['raw_table'] == prefix + c['billing_account_id'].replace('-', '_'),
                 'EXPORT_TABLE_ACCOUNT')
-        require(cfg['view'] == f'uk_aq_billing_{source}_v1', 'VIEW_IDENTITY')
+        require(cfg['view'] == f'uk_aq_billing_{source}_pacific_v2', 'VIEW_IDENTITY')
     for key, low, high in [
         ('overlap_seconds', 3600, 604800), ('settling_seconds', 60, 86400),
         ('maximum_bytes_billed', 1, 10**12), ('maximum_run_bytes', 1, 10**13),
@@ -164,5 +166,5 @@ def identity(c, source):
     # Account/source/environment/destination bindings fail closed on later changes.
     value = {k: c[k] for k in ('environment', 'dataset', 'billing_account_id',
                              'earliest_usage_date', 'archive_root', 'mysql_database')}
-    value.update(source_kind=source, source=c['sources'][source], generation='micros-v1-csv-gzip')
+    value.update(source_kind=source, source=c['sources'][source], **PROVENANCE)
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()

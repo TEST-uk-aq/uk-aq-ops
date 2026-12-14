@@ -292,6 +292,8 @@ def operation(value):
             "start": timestamp, "end": timestamp, "retrieved_at": timestamp,
             "rows_returned": integer, "more": boolean, "revision": ident,
             "limitations": lambda items: rows(items, prose, 8),
+            "usage_date_basis": literal(r"UTC|America/Los_Angeles"),
+            "billing_generation": literal(r"micros-v1-csv-gzip|pacific-v2-micros-csv-gzip"),
             "billing_coverage": lambda item: record(item, {
                 "source_current": boolean, "history_comparison_ready": boolean,
                 "watermark_at": nullable(timestamp), "last_success_at": nullable(timestamp),

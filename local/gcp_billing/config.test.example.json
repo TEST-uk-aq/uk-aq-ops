@@ -18,11 +18,11 @@
   "sources": {
     "standard": {
       "raw_table": "REPLACE_WITH_STANDARD_EXPORT_TABLE_NAME",
-      "view": "uk_aq_billing_standard_v1"
+      "view": "uk_aq_billing_standard_pacific_v2"
     },
     "detailed": {
       "raw_table": "REPLACE_WITH_DETAILED_EXPORT_TABLE_NAME",
-      "view": "uk_aq_billing_detailed_v1"
+      "view": "uk_aq_billing_detailed_pacific_v2"
     }
   }
 }

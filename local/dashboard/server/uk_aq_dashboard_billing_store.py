@@ -9,9 +9,12 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 from zoneinfo import ZoneInfo
 
-TABLES = {"standard": "daily_costs", "detailed": "resource_daily_costs"}
+sys.path.append(str(Path(__file__).resolve().parents[2] / "gcp_billing"))
+from billing_generation import TABLES, billing_ready
+
 MONEY = ("gross_cost_micros", "credit_micros", "net_cost_micros")
 RESOURCE_FIELDS = ("project_id", "resource_name", "resource_global_name")
 FRESHNESS_HOURS = 48
@@ -125,14 +128,10 @@ def billing_snapshot(reader):
         cur.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
         try:
             snapshot_at = utc_now()
-            observed = {}
-            for source, table in TABLES.items():
-                cur.execute(f"SELECT DISTINCT billing_account_id FROM {table} LIMIT 2")
-                accounts = {row["billing_account_id"] for row in cur.fetchall()}
-                if accounts - {reader.account}:
-                    raise BillingError(503, "BILLING_ACCOUNT_MISMATCH", "Local billing facts do not match the configured account.")
-                observed[source] = bool(accounts)
-            yield cur, observed, snapshot_at
+            if not billing_ready(cur, reader.account):
+                raise BillingError(503, "BILLING_HISTORY_UNAVAILABLE",
+                                   "Billing requires reconciled Pacific history for both sources.")
+            yield cur, snapshot_at
         finally:
             db.rollback()
 
@@ -141,14 +140,10 @@ def safe_error(value):
     return value if isinstance(value, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", value) else None
 
 
-def collection_state(cur, source, verified, now):
-    # The metadata tables have no account column. Only expose metadata for
-    # sources with locally committed facts that matched the configured account.
-    if not verified:
-        return {"status": "No account facts available"}
+def collection_state(cur, source, now):
     cur.execute("""SELECT last_attempt_at, last_success_at, watermark_at, newest_export_time,
                           earliest_usage_date, backfill_cutoff, backfill_next_date,
-                          backfill_last_date, last_error_code
+                          backfill_last_date, reconciled_at, last_error_code
                    FROM sync_state WHERE source_kind = %s""", (source,))
     state = cur.fetchone()
     if not state:
