@@ -204,7 +204,9 @@ export function dropboxTransport(destination, env, lock, progress) {
         await response.body?.cancel();
         throw new Error(`Dropbox evidence read failed (HTTP ${response.status}): ${key}`);
       }
-      const returned = identity(JSON.parse(response.headers.get("dropbox-api-result")), key);
+      const metadata = JSON.parse(response.headers.get("dropbox-api-result"));
+      // Download returns concrete FileMetadata, without the Metadata union tag.
+      const returned = identity({ ".tag": "file", ...metadata }, key);
       requireThat(returned.id === pin.id && returned.rev === pin.rev && returned.size === pin.size &&
         returned.hash === pin.hash && pin.size <= bodyLimit, `Dropbox changed during evidence read: ${key}`);
       const body = await responseBody(response, bodyLimit);
@@ -246,7 +248,8 @@ export function dropboxTransport(destination, env, lock, progress) {
         return { status: "failed", code: entry.failure[".tag"] };
       }
       requireThat(entry?.[".tag"] === "success", "Dropbox returned an unknown deletion result");
-      const removed = identity(entry.success?.metadata, row.key);
+      // Dropbox inlines the success payload alongside the entry's union tag.
+      const removed = identity(entry.metadata, row.key);
       requireThat(removed.id === row.id && removed.rev === row.rev && removed.size === row.size &&
         removed.hash === row.hash, `Dropbox deletion acknowledgement changed identity: ${row.key}`);
       return { status: "deleted" };
