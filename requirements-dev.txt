@@ -7,3 +7,4 @@ psycopg2-binary
 shapely
 pyproj
 duckdb
+-r hosted/gcp_billing/requirements.txt
