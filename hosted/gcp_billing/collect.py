@@ -46,9 +46,12 @@ def instant(value):
 
 
 def configure():
+    environment = os.environ.get('UK_AQ_ENV_NAME')
+    require(environment in ('TEST', 'LIVE'), 'ENVIRONMENT_INVALID')
     c = json.loads(os.environ['HOSTED_BILLING_SOURCE_CONFIG'])
-    c['environment'] = os.environ['UK_AQ_ENV_NAME']
-    require(c['environment'] in ('TEST', 'LIVE'), 'ENVIRONMENT_INVALID')
+    store = json.loads(os.environ['HOSTED_BILLING_R2_CONFIG'])
+    require(c.get('environment') == environment, 'SOURCE_ENVIRONMENT_MISMATCH')
+    require(store.get('environment') == environment, 'R2_ENVIRONMENT_MISMATCH')
     require(re.fullmatch(r'[a-z][a-z0-9-]{4,61}[a-z0-9]', c['query_project'])
             and re.fullmatch(r'[a-z][a-z0-9-]{4,61}[a-z0-9]\.[A-Za-z0-9_]+', c['dataset'])
             and re.fullmatch(r'[A-Za-z0-9-]+', c['location']), 'SOURCE_CONFIG_INVALID')
@@ -70,7 +73,6 @@ def configure():
     raw_policy = os.environ['HOSTED_BILLING_DISCLOSURE_POLICY'].encode()
     c['policy_digest'] = digest(raw_policy)
     policy = disclosure(raw_policy)
-    store = json.loads(os.environ['HOSTED_BILLING_R2_CONFIG'])
     endpoint = urlsplit(store['endpoint'])
     require(endpoint.scheme == 'https' and endpoint.netloc and endpoint.path in ('', '/')
             and not (endpoint.username or endpoint.query or endpoint.fragment), 'R2_ENDPOINT_INVALID')
@@ -84,8 +86,8 @@ def configure():
 
 
 def source_identity(c, source):
-    binding = {key: c[key] for key in ('environment', 'dataset', 'location', 'billing_account_id')}
-    return digest(json_bytes({**binding, **c['sources'][source], **PROVENANCE}))
+    binding = {key: c[key] for key in ('environment', 'query_project', 'dataset', 'location', 'billing_account_id')}
+    return digest(json_bytes({**c['sources'][source], **binding, **PROVENANCE}))
 
 
 def plan(queries, c, source, state, args):
