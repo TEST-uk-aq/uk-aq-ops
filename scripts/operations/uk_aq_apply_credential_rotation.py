@@ -21,6 +21,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import warnings
 from pathlib import Path
 
 import uk_aq_rotate_credentials as inventory
@@ -609,8 +610,10 @@ def main():
                         "Replacement file must be private and outside both repository trees")
                 new.update(read_env(path, (*PAIR, SUPABASE)))
             else:
-                for key in (*PAIR, SUPABASE):
-                    new[key] = getpass.getpass("New TEST " + key + ": ")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    for key in (*PAIR, SUPABASE):
+                        new[key] = getpass.getpass("New TEST " + key + ": ")
         require(set(new) == set(keys) and all(SAFE_VALUE.fullmatch(v) for v in new.values()),
                 "Missing or unsupported replacement credential format")
         other = "LIVE" if scope == "TEST" else "TEST"
@@ -681,6 +684,11 @@ def main():
         _, backup, rclone_cfg = backup_config(state)
         require(all(backup["env"][k] == state["new"][k] for k in PAIR),
                 "Local backup credential readback failed")
+        rclone_readback = configparser.ConfigParser(interpolation=None)
+        rclone_readback.read(rclone_cfg, encoding="utf-8")
+        require(rclone_readback.get("uk_aq_r2", "access_key_id") == state["new"][R2_ID]
+                and rclone_readback.get("uk_aq_r2", "secret_access_key") == state["new"][R2_SECRET],
+                "Local backup rclone credential readback failed")
     print("\nRotation writes completed. Provider authentication and runtime acceptance")
     print("remain separate: exercise website sessions, R2 metrics, snapshot publication,")
     print("scheduled workflows and history backup. Do not revoke old provider credentials")
