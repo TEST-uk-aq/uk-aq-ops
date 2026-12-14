@@ -433,7 +433,7 @@
     state.overview.replaceChildren();
     state.summary = null;
     state.monthly = null;
-    state.vatSelect.disabled = true;
+    state.vatButtons.forEach((control) => { control.disabled = true; });
     state.vatNote.textContent = "";
     state.results.replaceChildren();
   }
@@ -471,15 +471,15 @@
       state.monthly = monthly;
       state.monthlyKey = monthlyKey;
     }
-    state.vatSelect.disabled = data.basis === "invoice";
+    state.vatButtons.forEach((control) => { control.disabled = data.basis === "invoice"; });
     if (data.vat.mode === "invoice_export") {
-      state.vatNote.textContent = "Invoice totals, tables and CSV keep exported tax, adjustments and rounding. The chart excludes tax and rounding.";
+      state.vatNote.textContent = "Invoice totals use exported charges. The chart excludes tax and rounding.";
     } else if (data.vat.mode === "calculated_uk_standard") {
-      state.vatNote.textContent = "Calculated VAT adjusts regular GBP charges and signed credits. Other adjustments retain their exported values. Use Invoice month for exported invoice charges.";
+      state.vatNote.textContent = "Estimated VAT on regular GBP charges and credits.";
     } else if (data.vat.mode === "unavailable") {
-      state.vatNote.textContent = "Calculated VAT is available for GBP only after the account’s standard UK treatment is confirmed. Showing operational costs without calculated VAT.";
+      state.vatNote.textContent = "VAT estimate unavailable. Showing costs excluding VAT.";
     } else {
-      state.vatNote.textContent = "Operational costs exclude tax and invoice rounding. Use Invoice month for exported invoice charges.";
+      state.vatNote.textContent = "Operational costs exclude tax and invoice rounding.";
     }
     renderResults(state, data);
   }
@@ -771,7 +771,7 @@
     state.request?.abort();
     state.exportController?.abort();
     const requestController = new AbortController();
-    const params = {...state.applied, vat: state.vatSelect.value};
+    const params = {...state.applied, vat: state.vatMode};
     state.request = requestController;
     const isCurrent = () => panel === state && state.request === requestController
       && !requestController.signal.aborted;
@@ -910,17 +910,29 @@
     state.overview = element("div", undefined, "billing-page billing-overview");
     state.results = element("div", undefined, "billing-page");
     state.vatControl = element("div", undefined, "billing-actions billing-vat");
-    const vatLabel = element("label", "VAT display ");
-    state.vatSelect = element("select");
-    state.vatSelect.add(new Option("Including VAT", "include", true, true));
-    state.vatSelect.add(new Option("Excluding VAT", "exclude"));
-    state.vatSelect.disabled = true;
+    const vatGroup = element("div", undefined, "billing-vat-segments");
+    vatGroup.setAttribute("role", "group");
+    vatGroup.setAttribute("aria-label", "VAT display");
     state.vatNote = element("p", "", "billing-note");
     state.vatNote.id = "billing-vat-note";
-    state.vatSelect.setAttribute("aria-describedby", state.vatNote.id);
-    vatLabel.append(state.vatSelect);
-    state.vatControl.append(vatLabel, state.vatNote);
-    state.vatSelect.addEventListener("change", () => void loadReport(state));
+    vatGroup.setAttribute("aria-describedby", state.vatNote.id);
+    state.vatMode = "include";
+    state.vatButtons = new Map();
+    for (const [mode, label] of [["include", "Including VAT"], ["exclude", "Excluding VAT"]]) {
+      const control = button(label, () => {
+        if (state.vatMode === mode) return;
+        state.vatMode = mode;
+        state.vatButtons.forEach((segment, value) => {
+          segment.setAttribute("aria-pressed", String(value === mode));
+        });
+        void loadReport(state);
+      });
+      control.setAttribute("aria-pressed", String(mode === state.vatMode));
+      control.disabled = true;
+      state.vatButtons.set(mode, control);
+      vatGroup.append(control);
+    }
+    state.vatControl.append(vatGroup, state.vatNote);
     root.append(state.status, state.signIn, state.overview, state.form, state.vatControl, state.results);
     state.form.addEventListener("change", () => {
       state.dirty = true;

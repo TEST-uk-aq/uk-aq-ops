@@ -46,6 +46,12 @@
   color: #fff;
 }
 
+.billing-vat-segments { display: inline-flex; }
+.billing-vat-segments button { padding: 5px 9px; font-size: .88rem; white-space: nowrap; }
+.billing-vat-segments button:first-child { border-radius: 8px 0 0 8px; }
+.billing-vat-segments button:last-child { border-radius: 0 8px 8px 0; margin-inline-start: -1px; }
+.billing-vat-segments button:focus-visible { position: relative; z-index: 1; }
+
 .billing-filters, .billing-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
