@@ -6,6 +6,7 @@
 }
 
 .billing-page [hidden] { display: none !important; }
+.billing-overview:empty { display: none; }
 .billing-page h2, .billing-page h3, .billing-page p { margin: 0; }
 
 .billing-card {
@@ -64,7 +65,8 @@
 .billing-note { color: var(--muted, #50493f); font-size: .88rem; }
 .billing-error { color: #8c2417; overflow-wrap: anywhere; }
 .billing-scroll { max-width: 100%; overflow: auto; }
-.billing-scroll svg { display: block; height: 280px; }
+.billing-chart-scroll { width: 100%; min-width: 0; }
+.billing-chart-scroll svg { display: block; height: 280px; max-width: none; }
 .billing-legend { padding-block: 4px; }
 .billing-legend button {
   display: inline-flex;

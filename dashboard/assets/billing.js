@@ -194,12 +194,13 @@
 
   function chart(data, state) {
     const chartSection = card("Cost by " + GROUPS[data.group].toLowerCase());
+    state.results.append(chartSection);
     const {buckets, series, cells, granularity} = data.chart;
     const measureLabel = MONEY.find(([id]) => id === data.measure)[1];
     chartSection.append(element("p", `${measureLabel} · ${granularity} · ${data.currency || "currency unavailable"}`, "billing-note"));
     if (!cells.length) {
       chartSection.append(element("p", "No local facts match these filters."));
-      return chartSection;
+      return;
     }
 
     const chartData = new Map(buckets.map((bucket) => [bucket, new Map()]));
@@ -219,65 +220,83 @@
       if (negative < negativeMin) negativeMin = negative;
     });
 
-    const shortDaily = granularity === "daily" && buckets.length <= 31;
-    const width = Math.max(700, buckets.length * (shortDaily ? 42 : 14) + 120);
     const left = 106;
+    const right = 28;
     const height = 280;
     const top = 18;
     const bottom = height - 34;
-    const plotWidth = width - left - 14;
-    const barStep = plotWidth / buckets.length;
+    const minimumWidth = left + right + buckets.length * 14;
     const {lower, upper, step, fractionDigits} = chartScale(negativeMin, positiveMax);
     const span = (upper - lower) || 1n;
     const y = (value) => bottom - Number(((value - lower) * 1000000n) / span) * (bottom - top) / 1000000;
+    const scroll = element("div", undefined, "billing-scroll billing-chart-scroll");
     const svg = svgNode("svg", {
-      viewBox: `0 0 ${width} ${height}`, width, height, role: "img",
+      height, role: "img",
       "aria-label": `${granularity} stacked ${measureLabel.toLowerCase()} in ${data.currency}`,
     });
-    for (let value = lower; value <= upper; value += step) {
-      const level = y(value);
-      svg.append(
-        svgNode("line", {x1: left, x2: width - 14, y1: level, y2: level, stroke: value === 0n ? "#776f66" : "#e4ddd5"}),
-        svgNode("text", {x: left - 8, y: level + 4, "text-anchor": "end", "font-size": 11, fill: "#50493f"},
-          money(value, data.currency, fractionDigits)),
-      );
-    }
-
-    const labelSpacing = granularity === "monthly" ? 82 : 42;
-    const labelStep = Math.max(1, Math.ceil(labelSpacing / barStep));
-    const dateFormat = granularity === "monthly" ? chartMonthFormat : chartDayFormat;
-    buckets.forEach((bucket, index) => {
-      const entries = chartData.get(bucket);
-      const x = left + index * barStep + barStep / 2;
-      let positive = 0n;
-      let negative = 0n;
-      series.forEach(({key}) => {
-        const cell = entries.get(key);
-        if (!cell) return;
-        const value = BigInt(cell[data.measure]);
-        const start = value < 0n ? negative : positive;
-        const stop = start + value;
-        if (value < 0n) negative = stop;
-        else positive = stop;
-        const bar = svgNode("rect", {
-          x: x - Math.min(24, barStep * 0.8) / 2, y: Math.min(y(start), y(stop)),
-          width: Math.min(24, barStep * 0.8), height: Math.max(1, Math.abs(y(start) - y(stop))),
-          fill: colour(key), opacity: state.focus && state.focus !== key ? 0.23 : 1,
-        });
-        bar.append(svgNode("title", {}, [bucket, labels.get(key),
-          ...MONEY.map(([field, label]) => `${label} ${money(cell[field], data.currency)}`)].join(" · ")));
-        svg.append(bar);
-      });
-      if (index % labelStep === 0) {
-        svg.append(svgNode("text", {
-          x, y: bottom + 19, "text-anchor": "middle", "font-size": 10, fill: "#50493f",
-        }, dateFormat.format(new Date(`${bucket}T00:00:00Z`))));
-      }
-    });
-
-    const scroll = element("div", undefined, "billing-scroll");
     scroll.append(svg);
     chartSection.append(scroll);
+
+    let plottedWidth;
+    function draw() {
+      const width = Math.max(scroll.clientWidth, minimumWidth);
+      if (width === plottedWidth) return;
+      plottedWidth = width;
+      const plotWidth = width - left - right;
+      const barStep = plotWidth / buckets.length;
+      const barWidth = Math.min(24, barStep * 0.8);
+      svg.setAttribute("width", width);
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      const content = document.createDocumentFragment();
+      for (let value = lower; value <= upper; value += step) {
+        const level = y(value);
+        content.append(
+          svgNode("line", {x1: left, x2: width - right, y1: level, y2: level, stroke: value === 0n ? "#776f66" : "#e4ddd5"}),
+          svgNode("text", {x: left - 8, y: level + 4, "text-anchor": "end", "font-size": 11, fill: "#50493f"},
+            money(value, data.currency, fractionDigits)),
+        );
+      }
+
+      const labelSpacing = granularity === "monthly" ? 82 : 42;
+      const labelStep = Math.max(1, Math.ceil(labelSpacing / barStep));
+      const dateFormat = granularity === "monthly" ? chartMonthFormat : chartDayFormat;
+      buckets.forEach((bucket, index) => {
+        const entries = chartData.get(bucket);
+        const x = left + index * barStep + barStep / 2;
+        let positive = 0n;
+        let negative = 0n;
+        series.forEach(({key}) => {
+          const cell = entries.get(key);
+          if (!cell) return;
+          const value = BigInt(cell[data.measure]);
+          const start = value < 0n ? negative : positive;
+          const stop = start + value;
+          if (value < 0n) negative = stop;
+          else positive = stop;
+          const bar = svgNode("rect", {
+            x: x - barWidth / 2, y: Math.min(y(start), y(stop)),
+            width: barWidth, height: Math.max(1, Math.abs(y(start) - y(stop))),
+            fill: colour(key), opacity: state.focus && state.focus !== key ? 0.23 : 1,
+          });
+          bar.append(svgNode("title", {}, [bucket, labels.get(key),
+            ...MONEY.map(([field, label]) => `${label} ${money(cell[field], data.currency)}`)].join(" · ")));
+          content.append(bar);
+        });
+        if (index % labelStep === 0) {
+          content.append(svgNode("text", {
+            x, y: bottom + 19, "text-anchor": "middle", "font-size": 10, fill: "#50493f",
+          }, dateFormat.format(new Date(`${bucket}T00:00:00Z`))));
+        }
+      });
+      svg.replaceChildren(content);
+    }
+
+    draw();
+    if (typeof ResizeObserver === "function") {
+      state.chartObserver = new ResizeObserver(draw);
+      state.chartObserver.observe(scroll);
+    }
+
     const legend = element("div", undefined, "billing-legend");
     series.forEach(({key, label}) => {
       const entry = button("", () => focusSeries(state, key));
@@ -291,7 +310,6 @@
     if (labels.has("other")) {
       chartSection.append(element("p", "Other groups contains all remaining chart groups. Every group is available in the table.", "billing-note"));
     }
-    return chartSection;
   }
 
   function focusSeries(state, key) {
@@ -391,9 +409,16 @@
     return section;
   }
 
+  function clearReport(state) {
+    state.chartObserver?.disconnect();
+    state.chartObserver = null;
+    state.overview.replaceChildren();
+    state.results.replaceChildren();
+  }
+
   function renderReport(state) {
     const data = state.report;
-    state.results.replaceChildren();
+    clearReport(state);
     if (!data) return;
     const {currency, coverage, totals, account_months: months} = data;
     const summary = card("Selected period");
@@ -416,11 +441,12 @@
     monthly.append(element("p", `${basis} · net · all account projects and services · ${currency || "no currency available"}`, "billing-note"));
 
     if (state.reportStale) {
-      state.results.append(element("p", "Stale report. These amounts are from the last successful read.", "billing-error"));
+      state.overview.append(element("p", "Stale report. These amounts are from the last successful read.", "billing-error"));
     }
-    state.results.append(summary, monthly);
+    state.overview.append(summary, monthly);
+    chart(data, state);
     if (data.comparison) state.results.append(comparisonCard(data));
-    state.results.append(chart(data, state), breakdownTable(data, state));
+    state.results.append(breakdownTable(data, state));
     if (data.cost_types.length) {
       const types = card("Cost types");
       types.append(table(["Type", ...MONEY.map(([, label]) => label)],
@@ -653,7 +679,7 @@
     state.exportButton.disabled = true;
     if (!state.report || state.reportKey !== readKey(state.applied)) {
       state.report = null;
-      state.results.replaceChildren();
+      clearReport(state);
     }
     setStatus(state, state.report ? "Reading MySQL. The previous result is still displayed." : "Reading local billing facts…");
     try {
@@ -671,10 +697,7 @@
       state.exportButton.disabled = state.dirty;
     } catch (error) {
       if (requestController.signal.aborted || panel !== state) return;
-      if (error.signIn) {
-        state.report = null;
-        state.results.replaceChildren();
-      }
+      if (error.signIn) state.report = null;
       state.reportStale = Boolean(state.report);
       renderReport(state);
       setStatus(state, error.message, true, error.signIn);
@@ -723,7 +746,7 @@
       if (controller.signal.aborted || panel !== state) return;
       if (error.signIn) {
         state.report = null;
-        state.results.replaceChildren();
+        clearReport(state);
       }
       setStatus(state, error.message, true, error.signIn);
     } finally {
@@ -737,7 +760,7 @@
     state.report = null;
     state.collectionLoaded = false;
     state.exportController?.abort();
-    state.results.replaceChildren();
+    clearReport(state);
     state.form.hidden = key !== "reports";
     state.pages.forEach((entry, id) => entry.setAttribute("aria-pressed", String(id === key)));
     if (key === "reports") void loadReport(state);
@@ -785,8 +808,9 @@
     state.signIn.hidden = true;
     state.status = element("p", "", "billing-note");
     state.status.setAttribute("role", "status");
+    state.overview = element("div", undefined, "billing-page billing-overview");
     state.results = element("div", undefined, "billing-page");
-    root.append(state.form, state.status, state.signIn, state.results);
+    root.append(state.status, state.signIn, state.overview, state.form, state.results);
     state.form.addEventListener("change", () => {
       state.dirty = true;
       state.exportController?.abort();
@@ -819,6 +843,7 @@
     if (!panel) return;
     panel.request?.abort();
     panel.exportController?.abort();
+    panel.chartObserver?.disconnect();
     panel.container.replaceChildren();
     panel = null;
   }

@@ -22,7 +22,16 @@ DIMENSIONS = {
     "service": ("service_id", "service_description"),
     "sku": ("sku_id", "sku_description"),
 }
+# Stable service IDs verified against the Standard and Detailed billing summaries.
+RESOURCE_SERVICE_CATEGORIES = {
+    "EE82-7A5E-871C": ("secret-manager", "Secret Manager"),
+    "24E6-581D-38E5": ("bigquery", "BigQuery"),
+    "A1E8-BE35-7EBC": ("cloud-pubsub", "Cloud Pub/Sub"),
+    "5490-F7B7-8DF6": ("cloud-logging", "Cloud Logging"),
+}
+RESOURCE_SERVICE_LABELS = dict(RESOURCE_SERVICE_CATEGORIES.values())
 SPECIAL_LABELS = {
+    **RESOURCE_SERVICE_LABELS,
     "unassigned": "Unassigned resource",
     "withheld": "Withheld resources",
     "account": "Account-level charges",
@@ -31,7 +40,8 @@ SPECIAL_LABELS = {
     "total": "Total",
     "other": "Other groups",
 }
-CHART_SPECIALS = ("unassigned", "withheld", "account", "account-unassigned", "account-withheld")
+CHART_SPECIALS = ("unassigned", "withheld", "account", "account-unassigned", "account-withheld",
+                  *RESOURCE_SERVICE_LABELS)
 CHART_SPECIAL_SQL = ", ".join(f"'{key}'" for key in CHART_SPECIALS)
 CHART_MAX_CELLS = 480 * (CHART_GROUPS + len(CHART_SPECIALS) + 1)
 
@@ -139,14 +149,18 @@ def group_projection(group, reader):
     if group == "total":
         return "'total'", "''", ()
     condition = " AND ".join(f"BINARY {column} = BINARY %s" for column in RESOURCE_FIELDS)
-    branches = [f"WHEN {condition} THEN %s" for _ in reader.resources]
+    identity_branches = " ".join(f"WHEN {condition} THEN %s" for _ in reader.resources)
+    service_branches = " ".join("WHEN BINARY service_id = BINARY %s THEN %s"
+                                for _ in RESOURCE_SERVICE_CATEGORIES)
     unassigned = "NULLIF(resource_name, '') IS NULL AND NULLIF(resource_global_name, '') IS NULL"
     account = "NULLIF(project_id, '') IS NULL"
     key = (f"CASE WHEN {account} AND {unassigned} THEN 'account-unassigned' "
-           f"WHEN {unassigned} THEN 'unassigned' WHEN {account} THEN 'account-withheld' "
-           f"{' '.join(branches)} ELSE 'withheld' END")
-    args = tuple(value for key, identity in reader.resources.items() for value in (*identity, key))
-    return key, "''", args
+           f"WHEN {account} THEN 'account-withheld' {service_branches} "
+           f"WHEN {unassigned} THEN 'unassigned' {identity_branches} ELSE 'withheld' END")
+    service_args = tuple(value for service_id, (category, _) in RESOURCE_SERVICE_CATEGORIES.items()
+                         for value in (service_id, category))
+    identity_args = tuple(value for key, identity in reader.resources.items() for value in (*identity, key))
+    return key, "''", service_args + identity_args
 
 
 def label_for(group, row, reader):
@@ -263,7 +277,7 @@ def breakdown(cur, reader, source, group, basis, selected, compare, where, args,
     direction = params.get("direction", "desc").upper()
     order = f"({sort} IS NULL), {sort} {direction}, group_key ASC"
     if sort == "label" and group == "resource":
-        # Both display and sorting use the exact reviewed tuple label.
+        # Sort by the same category or reviewed tuple label used for display.
         clauses = [f"WHEN '{name}' THEN %s" for name in CHART_SPECIALS]
         labels = [SPECIAL_LABELS[name] for name in CHART_SPECIALS]
         for key, identity in reader.resources.items():
@@ -319,7 +333,12 @@ def chart(cur, reader, source, group, basis, window, granularity, where, args, m
     if len(rows) > CHART_MAX_CELLS:
         raise BillingError(422, "BILLING_CHART_LIMIT", "The chart exceeds capacity. Narrow the report.")
     groups = {row["group_key"]: label_for(group, {**row, "label": row["display_label"]}, reader) for row in rows}
-    ordered = sorted(groups.keys() - SPECIAL_LABELS.keys()) + [key for key in SPECIAL_LABELS if key in groups]
+    # Retain observed zero buckets, but omit category series with no gross, credit or net amounts.
+    nonzero_groups = {row["group_key"] for row in rows if any(row[column] for column in MONEY)}
+    ordered = sorted(groups.keys() - SPECIAL_LABELS.keys()) + [
+        key for key in SPECIAL_LABELS if key in groups
+        and (key not in RESOURCE_SERVICE_LABELS or key in nonzero_groups)
+    ]
     return {"series": [{"key": key, "label": groups[key]} for key in ordered],
             "cells": [{"bucket": row["bucket"], "group_key": row["group_key"], **money(row)} for row in rows]}
 
