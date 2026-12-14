@@ -55,7 +55,7 @@ All provisioning and rollout below require separate operator authorisation. Run 
 
    Run these commands from `workers/uk_aq_dashboard_online_api_worker`. Leave public development URLs and custom R2 domains disabled. Under R2 API Tokens create two Object Read & Write keys, each scoped to exactly one bucket. The collector receives both scoped keys. The Worker receives only the native serving-bucket binding and has fixed GET routes. The Worker has no collector bucket binding or S3 keys. Keep the dashboard Worker on Free, its workers.dev and preview routes disabled, and the existing hosted Access application covering the complete admin hostname including `/api/billing/*`. Confirm Cache Rules bypass Billing and no other route can expose the serving bucket.
 
-3. Complete `source.example.json` with the reviewed TEST source values, including the BigQuery query project, and the established overlap, settling and byte limits. The known earliest Pacific dates are preconditions for a full historical bootstrap. Complete `r2.example.json` with the private S3 API endpoint and the two TEST bucket names. Set `environment` explicitly in each JSON from the environment that owns its configured resources, using the exact uppercase name (`TEST` for this rollout). The collector requires both declarations to match the independently configured `UK_AQ_ENV_NAME` before creating its provider clients or accessing BigQuery or R2. Resolve any mismatch by reviewing the configured resources and credentials. Use separate environment-owned credentials and buckets. Each private key JSON contains `access_key_id` and `secret_access_key` and is scoped to its corresponding bucket.
+3. Complete `source.example.json` with the reviewed TEST source values, including the BigQuery query project, and the established overlap, settling and byte limits. The known earliest Pacific dates are preconditions for a full historical bootstrap. Complete `r2.example.json` with the private S3 API endpoint and the two TEST bucket names. Set `environment` explicitly in each JSON from the environment that owns its configured resources, using the exact uppercase name (`TEST` for this rollout). The collector requires both declarations to match the independently configured `UK_AQ_ENV_NAME` before creating its provider clients or accessing BigQuery or R2. Resolve any mismatch by reviewing the configured resources and credentials. Use a separate environment-owned credential pair scoped to each bucket. Store each Access Key ID and its corresponding secret access key as individual scalar secrets.
 
    Complete and review `disclosure.example.json`. Advance the integer policy `revision` for reviewed data or disclosure-code changes. Entries in `resource_identities` contain exactly `project_id`, `resource_name` and `resource_global_name`. The sample empty list withholds all individually named resources. Set `uk_standard_vat` to the reviewed TEST preference. Only add separately reviewed labels under `labels.project`, `labels.service` or `labels.sku`.
 
@@ -73,15 +73,17 @@ All provisioning and rollout below require separate operator authorisation. Run 
    | `HOSTED_BILLING_SOURCE_CONFIG` | Reviewed source JSON |
    | `HOSTED_BILLING_DISCLOSURE_POLICY` | Compact `policy` JSON |
    | `HOSTED_BILLING_R2_CONFIG` | Reviewed R2 configuration JSON |
-   | `HOSTED_BILLING_R2_STATE_KEY` | Private state-bucket key JSON |
-   | `HOSTED_BILLING_R2_SERVING_KEY` | Private serving-bucket key JSON |
+   | `HOSTED_BILLING_R2_STATE_KEY` | State-bucket R2 Access Key ID |
+   | `HOSTED_BILLING_R2_STATE_SECRET_ACCESS_KEY` | State-bucket R2 secret access key |
+   | `HOSTED_BILLING_R2_SERVING_KEY` | Serving-bucket R2 Access Key ID |
+   | `HOSTED_BILLING_R2_SERVING_SECRET_ACCESS_KEY` | Serving-bucket R2 secret access key |
    | `HOSTED_BILLING_POLICY_SHA256` | `policy_sha` above |
    | `HOSTED_BILLING_SERVING_BUCKET` | Dedicated serving bucket name |
    | `HOSTED_BILLING_ACCESS_AUD` | Existing hosted admin Access application's audience |
    | `HOSTED_BILLING_ACCESS_EMAIL` | Personal administrator's exact email |
    | `HOSTED_BILLING_ENABLED` | `false` for initial rollout |
 
-   From the TEST Ops root, use the existing sync script. For a Billing-only sync, point `billing_env_file` to a private mode-0600 env file containing the assignments above. The target map routes the eleven secrets and the `HOSTED_BILLING_ENABLED` variable to TEST Ops. Keep Billing entries out of `.env.supabase` and keep hosted Access values separate from local Access and service-token identities.
+   From the TEST Ops root, use the existing sync script. For a Billing-only sync, point `billing_env_file` to a private mode-0600 env file containing the assignments above. The target map routes the thirteen secrets and the `HOSTED_BILLING_ENABLED` variable to TEST Ops. Keep Billing entries out of `.env.supabase` and keep hosted Access values separate from local Access and service-token identities. When migrating an existing setup, finish any active collector runs and pause dispatches while updating the repository secrets and workflow together. Replace the former JSON values in the two `_KEY` repository secrets with the Access Key IDs when applying the four-secret configuration.
 
    ```bash
    scripts/uk_aq_sync_github_secrets.sh --repo "$repo" --env-file "$billing_env_file" \
@@ -142,6 +144,8 @@ All provisioning and rollout below require separate operator authorisation. Run 
    ```
 
 ## Recovery and policy changes
+
+If R2 credentials need replacement, finish active runs and pause dispatches. Update both members of the affected bucket's pair in the managed environment-specific configuration, then sync that pair to the intended repository before resuming. Confirm the state and serving Access Key IDs are distinct and each pair is scoped to its own bucket. Preserve the bucket names, committed pointers and objects. To roll back to a collector revision that expects JSON credentials, restore its matching workflow and the former JSON secret format together before resuming dispatches.
 
 The BigQuery query project is part of each source's durable identity. Changing it or opening a commit written by a collector that omitted it will fail the state identity check. If any such commits exist, preserve their pointers and objects and obtain a reviewed recovery plan before resuming collection.
 

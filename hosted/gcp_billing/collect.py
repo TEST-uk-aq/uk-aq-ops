@@ -79,7 +79,16 @@ def configure():
     names = [store[f'{role}_bucket'] for role in ('state', 'serving')]
     require(names[0] != names[1] and all(re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', n)
                                        for n in names), 'R2_ISOLATION_REQUIRED')
-    credentials = [json.loads(os.environ[f'HOSTED_BILLING_R2_{role}_KEY']) for role in ('STATE', 'SERVING')]
+    credentials = [
+        {
+            'access_key_id': os.environ.get(f'HOSTED_BILLING_R2_{role}_KEY', ''),
+            'secret_access_key': os.environ.get(f'HOSTED_BILLING_R2_{role}_SECRET_ACCESS_KEY', ''),
+        }
+        for role in ('STATE', 'SERVING')
+    ]
+    require(all(all(value and value == value.strip() for value in keys.values())
+                and not keys['access_key_id'].startswith('{') for keys in credentials),
+            'R2_CREDENTIALS_INVALID')
     require(credentials[0]['access_key_id'] != credentials[1]['access_key_id'], 'R2_ISOLATION_REQUIRED')
     buckets = [Bucket(store['endpoint'], name, keys) for name, keys in zip(names, credentials)]
     return c, policy, *buckets
