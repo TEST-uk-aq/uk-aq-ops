@@ -3,6 +3,7 @@ import { PilotError, readConfig } from "./config.mjs";
 import { r2Access, sameObject } from "./io.mjs";
 import { pubsubClient, readServiceAccount } from "./pubsub.mjs";
 import { publish } from "./publication.mjs";
+import { RetentionLease } from "./retention.mjs";
 import { applyAndPersist, loadCheckpoint, loadMetadata } from "./state.mjs";
 
 const RUN_BUDGET_MS = 50_000;
@@ -17,6 +18,36 @@ export class LatestSnapshotPilot extends DurableObject {
   #running = false;
   #cache = new Map();
   #google = {};
+  #instanceId = crypto.randomUUID();
+  #hasHandledEvent = false;
+  #latestScheduledTime = -Infinity;
+  #retention = new RetentionLease(this.env, this.ctx.storage, (retention) => {
+    console.log(JSON.stringify({
+      event: "latest_snapshot_retention_summary",
+      trigger_mode: "timer_expiry",
+      instance_id: this.#instanceId,
+      retention,
+    }));
+  });
+
+  #instanceStart() {
+    const instanceStart = this.#hasHandledEvent ? "warm" : "cold";
+    this.#hasHandledEvent = true;
+    return { instance_id: this.#instanceId, instance_start: instanceStart };
+  }
+
+  async alarm(alarmInfo) {
+    const instance = this.#instanceStart();
+    const retention = await this.#retention.onAlarm(alarmInfo, instance.instance_start === "cold");
+    if (retention) {
+      console.log(JSON.stringify({
+        event: "latest_snapshot_retention_summary",
+        trigger_mode: "alarm",
+        ...instance,
+        retention,
+      }));
+    }
+  }
 
   async run(scheduledTime) {
     const startedAt = new Date();
@@ -25,10 +56,19 @@ export class LatestSnapshotPilot extends DurableObject {
       trigger_mode: "scheduler",
       invocation_id: crypto.randomUUID(),
       scheduled_at_ms: scheduledTime,
+      ...this.#instanceStart(),
     };
-    if (this.#running || !Number.isSafeInteger(scheduledTime) ||
-      startedAt.getTime() - scheduledTime >= 60_000) {
-      console.log(JSON.stringify({ ...context, outcome: this.#running ? "overlap_skipped" : "stale_schedule_skipped" }));
+    const fresh = Number.isSafeInteger(scheduledTime) && startedAt.getTime() - scheduledTime < 60_000;
+    // A repeat delivery of a slot seen by this instance may still process
+    // observations as before, but cannot extend retention for that slot.
+    const mayRenew = fresh && scheduledTime <= startedAt.getTime() && scheduledTime > this.#latestScheduledTime;
+    if (mayRenew) this.#latestScheduledTime = scheduledTime;
+    if (this.#running || !fresh) {
+      console.log(JSON.stringify({
+        ...context,
+        outcome: this.#running ? "overlap_skipped" : "stale_schedule_skipped",
+        retention: { mode: this.#retention.configuredMode() },
+      }));
       return;
     }
 
@@ -134,9 +174,16 @@ export class LatestSnapshotPilot extends DurableObject {
       // Only controlled error codes go to provider invocation logs.
       throw new Error("latest_snapshot_pilot:" + summary.failure_phase + ":" + summary.failure_reason);
     } finally {
-      this.#running = false;
-      summary.duration_ms = Date.now() - startedAt.getTime();
-      console.log(JSON.stringify(summary));
+      const finishedAt = Date.now();
+      summary.duration_ms = finishedAt - startedAt.getTime();
+      try {
+        summary.retention = await this.#retention.afterRun(
+          summary.outcome === "completed" && mayRenew ? finishedAt : null,
+        );
+      } finally {
+        this.#running = false;
+        console.log(JSON.stringify(summary));
+      }
     }
   }
 }

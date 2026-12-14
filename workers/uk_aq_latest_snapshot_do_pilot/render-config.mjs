@@ -28,11 +28,13 @@ const replacements = {
 };
 const mode = JSON.stringify(targets.reportMode);
 const seconds = JSON.stringify(String(targets.ttlMs / 1000));
+const keepaliveMode = JSON.stringify(args.length ? targets.keepaliveMode : "off");
 let rendered = template;
 for (const [placeholder, value] of Object.entries(replacements)) {
   rendered = rendered.replace(JSON.stringify(placeholder), () => JSON.stringify(value));
 }
 rendered = rendered.replace("[vars]\n", `[vars]\nUK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_MODE = ${mode}\n` +
-  `UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS = ${seconds}\n`);
+  `UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS = ${seconds}\n` +
+  `UK_AQ_LATEST_SNAPSHOT_PILOT_KEEPALIVE_MODE = ${keepaliveMode}\n`);
 if (!args.length) rendered = rendered.replace('crons = ["* * * * *"]', "crons = []");
 process.stdout.write(rendered);

@@ -3,7 +3,15 @@ export const JSON_CONTENT_TYPE = "application/json; charset=utf-8";
 
 export class PilotError extends Error {}
 
+export function readKeepaliveMode(env) {
+  const mode = env.UK_AQ_LATEST_SNAPSHOT_PILOT_KEEPALIVE_MODE;
+  if (mode === undefined) return "off";
+  if (mode === "off" || mode === "timer" || mode === "alarm") return mode;
+  throw new PilotError("invalid_keepalive_mode");
+}
+
 export function readTargets(env) {
+  const keepaliveMode = readKeepaliveMode(env);
   const root = env.UK_AQ_LATEST_SNAPSHOT_PILOT_R2_PREFIX;
   const subscription = env.UK_AQ_LATEST_SNAPSHOT_PILOT_PUBSUB_SUBSCRIPTION;
   const core = env.UK_AQ_LATEST_SNAPSHOT_CORE_METADATA_PREFIX;
@@ -43,6 +51,7 @@ export function readTargets(env) {
     core,
     ttlMs: ttlSeconds * 1000,
     reportMode,
+    keepaliveMode,
     seedKey: statePrefix + "/pilot_seed.json",
     stateKey: statePrefix + "/latest_state.json",
     metadataKey: statePrefix + "/core_metadata_cache_v2.json",
