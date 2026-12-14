@@ -1,6 +1,6 @@
 # Independent hosted GCP Billing
 
-This TEST implementation follows the approved System Docs revision `9e996c44895c2c9603be96e70964bda75959ce2b`. The collector is dispatched on a standard GitHub-hosted Linux runner and writes to two dedicated private R2 buckets. The existing API Worker serves sanitised data to the shared dashboard. The MacBook Pro continues its own collection and reporting.
+This TEST implementation follows the approved System Docs revision `11a0244613003fdff3b09ee51e96d665cdadf3db`. The collector is dispatched on a standard GitHub-hosted Linux runner and writes to two dedicated private R2 buckets. The existing API Worker serves sanitised data to the shared dashboard. The MacBook Pro continues its own collection and reporting.
 
 ## Publication and reporting
 
@@ -13,32 +13,36 @@ This TEST implementation follows the approved System Docs revision `9e996c44895c
 
 ## TEST provisioning
 
-All provisioning and rollout below require separate operator authorisation. Run commands with TEST credentials and environment-specific shell variables. Keep JSON, keys and downloaded billing objects in a private directory with mode 0700. Use the existing GitHub repo variable `UK_AQ_ENV_NAME=TEST` and existing dashboard deployment configuration, including `UK_AQ_OPS_ADMIN_HOSTNAME`.
+All provisioning and rollout below require separate operator authorisation. Run commands with TEST credentials and environment-specific shell variables in a dedicated Bash session with shell tracing disabled. Keep JSON, keys and downloaded billing objects in a private directory with mode 0700. Use the existing GitHub repo variable `UK_AQ_ENV_NAME=TEST` and existing dashboard deployment configuration, including `UK_AQ_OPS_ADMIN_HOSTNAME`. Hosted Billing uses repository-level Actions secrets and variables managed by the central UK AQ sync. Repository secrets are available to eligible workflows across the repository.
 
-1. In GitHub, create the `hosted-billing` Environment in TEST Ops with deployment restricted to the default branch. Use dedicated GCP Workload Identity Federation and a dedicated service account. Bind the provider to the numeric TEST repository and owner IDs, workflow ref, protected branch and `hosted-billing` GitHub Environment subject. For an existing approved pool, the operator can add a dedicated provider and identity with the following commands. All input values are TEST-local.
+1. Use dedicated Google Workload Identity Federation and a dedicated service account. Create a fresh pool exclusively for this provider. IAM subjects are scoped to a pool, so keep this provider as the pool's sole provider and restrict who can administer it. If a previous configuration exists, review and remove its superseded impersonation binding before rollout. Keep the dedicated service account if it is already provisioned. Use the commands below with TEST-local inputs and stop if any provisioning command fails.
 
    ```bash
    repo='TEST-uk-aq/uk-aq-ops'
-   repo_id=$(gh api "repos/$repo" --jq '.id')
-   repo_owner_id=$(gh api "repos/$repo" --jq '.owner.id')
+   repo_id=$(gh api "repos/$repo" --jq '.id | numbers')
+   repo_owner_id=$(gh api "repos/$repo" --jq '.owner.id | numbers')
+   [[ "$repo_id" =~ ^[0-9]+$ && "$repo_owner_id" =~ ^[0-9]+$ ]] || exit 1
    billing_workflow="uk_aq_hosted_billing_collect.yml"
+   billing_subject="repo:$repo:ref:refs/heads/main"
    wif_number=$(gcloud projects describe "$wif_project" --format='value(projectNumber)')
    gcloud iam service-accounts create "$billing_sa_name" --project "$billing_sa_project"
    billing_sa="$billing_sa_name@$billing_sa_project.iam.gserviceaccount.com"
+   gcloud iam workload-identity-pools create "$billing_pool" \
+     --project "$wif_project" --location global --display-name 'Hosted Billing' || exit 1
    gcloud iam workload-identity-pools providers create-oidc "$billing_provider" \
      --project "$wif_project" --location global --workload-identity-pool "$billing_pool" \
      --issuer-uri https://token.actions.githubusercontent.com \
-     --attribute-mapping 'google.subject=assertion.sub,attribute.repository_id=assertion.repository_id' \
-     --attribute-condition "assertion.repository_id=='$repo_id' && assertion.repository_owner_id=='$repo_owner_id' && assertion.ref=='refs/heads/main' && assertion.workflow_ref=='$repo/.github/workflows/$billing_workflow@refs/heads/main' && assertion.sub=='repo:$repo:environment:hosted-billing'"
+     --attribute-mapping 'google.subject=assertion.sub' \
+     --attribute-condition "assertion.repository_id=='$repo_id' && assertion.repository_owner_id=='$repo_owner_id' && assertion.ref=='refs/heads/main' && assertion.workflow_ref=='$repo/.github/workflows/$billing_workflow@refs/heads/main' && assertion.event_name=='workflow_dispatch' && assertion.sub=='$billing_subject'" || exit 1
    gcloud iam service-accounts add-iam-policy-binding "$billing_sa" --project "$billing_sa_project" \
      --role roles/iam.workloadIdentityUser \
-     --member "principal://iam.googleapis.com/projects/$wif_number/locations/global/workloadIdentityPools/$billing_pool/subject/repo:$repo:environment:hosted-billing"
+     --member "principal://iam.googleapis.com/projects/$wif_number/locations/global/workloadIdentityPools/$billing_pool/subject/$billing_subject"
    gcloud projects add-iam-policy-binding "$billing_query_project" \
      --role roles/bigquery.jobUser --member "serviceAccount:$billing_sa"
    provider_path="projects/$wif_number/locations/global/workloadIdentityPools/$billing_pool/providers/$billing_provider"
-   printf '%s' "$provider_path" | gh secret set HOSTED_BILLING_GCP_WIF_PROVIDER --repo "$repo" --env hosted-billing
-   printf '%s' "$billing_sa" | gh secret set HOSTED_BILLING_GCP_SERVICE_ACCOUNT --repo "$repo" --env hosted-billing
    ```
+
+   Before running the provisioning commands, confirm the TEST repository's OIDC subject format in GitHub settings. For immutable subjects, set `billing_subject` to `repo:TEST-uk-aq@$repo_owner_id/uk-aq-ops@$repo_id:ref:refs/heads/main` in the command block. Use the same exact subject in the provider condition and the service-account binding. [GitHub OIDC subject formats](https://docs.github.com/en/actions/reference/security/oidc#immutable-subject-claims) · [Google workload identity pool guidance](https://docs.cloud.google.com/iam/docs/best-practices-for-using-workload-identity-federation)
 
    In BigQuery grant `roles/bigquery.dataViewer` on the two exact Pacific v2 views to the dedicated service account. Inspect their existing source-access setup. If the views already authorise underlying reads, prefer that boundary. With ordinary views, grant only the additional exact raw-table reads required for these two views. Use view/table Sharing > Permissions and add the service account with BigQuery Data Viewer at those resources. Confirm the query project, source dataset, BigQuery location, account, exact tables and historical boundaries from approved TEST configuration before dispatch. No schema or view DDL change is required.
 
@@ -56,22 +60,33 @@ All provisioning and rollout below require separate operator authorisation. Run 
    Complete and review `disclosure.example.json`. Advance the integer policy `revision` for reviewed data or disclosure-code changes. Entries in `resource_identities` contain exactly `project_id`, `resource_name` and `resource_global_name`. The sample empty list withholds all individually named resources. Set `uk_standard_vat` to the reviewed TEST preference. Only add separately reviewed labels under `labels.project`, `labels.service` or `labels.sku`.
 
    ```bash
-   gh secret set HOSTED_BILLING_SOURCE_CONFIG --repo "$repo" --env hosted-billing < "$source_file"
-   gh secret set HOSTED_BILLING_R2_CONFIG --repo "$repo" --env hosted-billing < "$r2_file"
-   gh secret set HOSTED_BILLING_R2_STATE_KEY --repo "$repo" --env hosted-billing < "$state_key_file"
-   gh secret set HOSTED_BILLING_R2_SERVING_KEY --repo "$repo" --env hosted-billing < "$serving_key_file"
-   policy=$(jq -c . "$policy_file")
-   printf '%s' "$policy" | gh secret set HOSTED_BILLING_DISCLOSURE_POLICY --repo "$repo" --env hosted-billing
+   policy=$(jq -ce . "$policy_file")
    policy_sha=$(printf '%s' "$policy" | shasum -a 256 | cut -d' ' -f1)
-   unset policy
-   printf '%s' "$policy_sha" | gh secret set HOSTED_BILLING_POLICY_SHA256 --repo "$repo"
-   printf '%s' "$billing_serving_bucket" | gh secret set HOSTED_BILLING_SERVING_BUCKET --repo "$repo"
-   printf '%s' "$hosted_admin_aud" | gh secret set HOSTED_BILLING_ACCESS_AUD --repo "$repo"
-   printf '%s' "$hosted_admin_email" | gh secret set HOSTED_BILLING_ACCESS_EMAIL --repo "$repo"
-   gh variable set HOSTED_BILLING_ENABLED --repo "$repo" --body false
    ```
 
-   Copy the audience from the existing hosted admin Access application. Set the personal administrator's exact email. Keep these values separate from the local Access application and from any service-token identity. The target catalogue marks protected GitHub Environment secrets as local to the repository-wide sync tool so they are provisioned in the dedicated Environment.
+   Record the TEST values in the private `env-vars-master.csv` and populate the managed TEST Ops sync input using the mapping below. Store each JSON value as a single compact JSON object on its own assignment line. Use the exact compact policy bytes used to compute `policy_sha`.
+
+   | Repository setting | TEST value source |
+   | --- | --- |
+   | `HOSTED_BILLING_GCP_WIF_PROVIDER` | `provider_path` from step 1 |
+   | `HOSTED_BILLING_GCP_SERVICE_ACCOUNT` | `billing_sa` from step 1 |
+   | `HOSTED_BILLING_SOURCE_CONFIG` | Reviewed source JSON |
+   | `HOSTED_BILLING_DISCLOSURE_POLICY` | Compact `policy` JSON |
+   | `HOSTED_BILLING_R2_CONFIG` | Reviewed R2 configuration JSON |
+   | `HOSTED_BILLING_R2_STATE_KEY` | Private state-bucket key JSON |
+   | `HOSTED_BILLING_R2_SERVING_KEY` | Private serving-bucket key JSON |
+   | `HOSTED_BILLING_POLICY_SHA256` | `policy_sha` above |
+   | `HOSTED_BILLING_SERVING_BUCKET` | Dedicated serving bucket name |
+   | `HOSTED_BILLING_ACCESS_AUD` | Existing hosted admin Access application's audience |
+   | `HOSTED_BILLING_ACCESS_EMAIL` | Personal administrator's exact email |
+   | `HOSTED_BILLING_ENABLED` | `false` for initial rollout |
+
+   From the TEST Ops root, use the existing sync script. For a Billing-only sync, point `billing_env_file` to a private mode-0600 env file containing the assignments above. The target map routes the eleven secrets and the `HOSTED_BILLING_ENABLED` variable to TEST Ops. Keep Billing entries out of `.env.supabase` and keep hosted Access values separate from local Access and service-token identities.
+
+   ```bash
+   scripts/uk_aq_sync_github_secrets.sh --repo "$repo" --env-file "$billing_env_file" \
+     --supabase-env-file /dev/null --targets-file config/uk_aq_github_env_targets.csv
+   ```
 
 ## TEST rollout and acceptance
 
@@ -107,10 +122,9 @@ All provisioning and rollout below require separate operator authorisation. Run 
 
    Each successful publication records readiness for that source. Reconciliation is an explicit operator attestation recorded against the previous version by CAS. The command itself does not perform reconciliation queries. If a version changed after review, check the new commit before making the attestation. Wait for each workflow to finish before dispatching the next.
 
-4. After both reconciliations succeed, enable and deploy the existing API Worker and Pages with the same capability.
+4. After both reconciliations succeed, set `HOSTED_BILLING_ENABLED=true` in the managed TEST configuration and apply it through the same repository sync. Then deploy the existing API Worker and Pages with the same capability.
 
    ```bash
-   gh variable set HOSTED_BILLING_ENABLED --repo "$repo" --body true
    gh workflow run uk_aq_ops_dashboard_api_worker_deploy.yml --repo "$repo" --ref main
    gh run watch "$worker_deploy_run_id" --repo "$repo" --exit-status
    gh workflow run uk_aq_ops_dashboard_pages_deploy.yml --repo "$repo" --ref main
@@ -146,7 +160,7 @@ To roll back hosted delivery, disable the capability, redeploy the existing Work
 - The two existing dashboard deployment workflows, `config/uk_aq_github_env_targets.csv`. The local, git-ignored `env-vars-master.csv` has the matching catalogue entries. Apply those entries with environment-owned values preserved.
 - TEST-only job in `cloudflare/scheduler/jobs.toml`. Pre-change TEST snapshots use `archive/2026-12-14/`.
 
-For eventual operator-owned LIVE promotion after TEST acceptance, use the reviewed complete shared code, templates and workflows above. Preserve LIVE-specific catalogue values and provision its GitHub environment, GCP identity, buckets, policy, Access and scheduler entry independently. Exclude TEST archives and TEST `jobs.toml`. Use LIVE's own history bootstrap and separate approval before deploying or scheduling.
+For eventual operator-owned LIVE promotion after TEST acceptance, use the reviewed complete shared code, templates and workflows above. Preserve LIVE-specific catalogue values and independently provision its repository-level Actions configuration, dedicated Google pool, provider and service account, buckets, scoped keys, policy, Access and scheduler entry. Exclude TEST archives and TEST `jobs.toml`. Use LIVE's own history bootstrap and separate approval before deploying or scheduling.
 
 
 ## Local structural validation and archive receipts

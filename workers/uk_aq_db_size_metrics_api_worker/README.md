@@ -121,7 +121,7 @@ Behavior:
 - Reads R2-domain size rows from ingestdb public view:
   - `uk_aq_public.uk_aq_r2_domain_size_metrics_hourly`
 - PostgREST reads are paginated (`limit`/`offset`, 1000 rows per page) so larger lookback windows still include newest buckets when the project row cap is 1000.
-- For `/v1/r2-history-days`, a central R2 history layout resolver uses `UK_AQ_R2_HISTORY_VERSION` (or the `read_version` request query parameter override) to select the active calendar layout.
+- The history-days and history-counts routes use `UK_AQ_R2_HISTORY_VERSION` to resolve the active layout. With v3 active, authenticated requests for `read_version=v1` or `read_version=v2` return HTTP 410 with `history_generation_retired` before storage access. Absent `read_version` or explicit `v3` selects the normal v3 layout. The older v1/v2 configurations retain their version overrides.
 - For `v1`, the calendar day checks use:
   - `history/_index/observations_latest.json`
   - `history/_index/aqilevels_latest.json`

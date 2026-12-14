@@ -1,6 +1,6 @@
 # UK AQ AQI History R2 API Worker
 
-Cloudflare Worker for AQI history reads with stitched sources:
+Legacy v1/v2 compatibility Worker for stored AQI reads. Its deploy job requires v1 or v2. V3 environments retire any previously deployed instance using the [operational closure runbook](../../docs/runbooks/inactive-v2-operational-closure.md).
 
 - primary source: R2 History
 - fallback/repair source for recent gaps: `obs_aqidb` (`uk_aq_public.uk_aq_timeseries_aqi_hourly`)
