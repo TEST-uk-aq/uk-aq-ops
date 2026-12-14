@@ -8,6 +8,7 @@ export class AccountsError extends Error {
 // this invocation. Caller-supplied headers never populate the context.
 export type AccountsAccessContext = {
   access?: {
+    aud?: string;
     getIdentity(): Promise<{
       email?: string;
       user_uuid?: string;
@@ -17,7 +18,7 @@ export type AccountsAccessContext = {
   };
 };
 
-export async function authorizeAccountsRequest(ctx: AccountsAccessContext): Promise<void> {
+export async function authorizeAccountsRequest(ctx: AccountsAccessContext) {
   if (!ctx.access) {
     throw new AccountsError('UNAUTHORIZED', 'A verified personal Access session is required', 401);
   }
@@ -29,6 +30,7 @@ export async function authorizeAccountsRequest(ctx: AccountsAccessContext): Prom
         !/^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(identity.email.trim())) {
       throw new Error('No personal Access identity');
     }
+    return identity;
   } catch {
     throw new AccountsError('UNAUTHORIZED', 'A verified personal Access session is required', 401);
   }

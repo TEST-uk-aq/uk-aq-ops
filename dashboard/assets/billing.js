@@ -104,9 +104,12 @@
     if (coverage.last_observed) {
       section.append(element("p", `Observed ${range({start: coverage.first_observed, end: coverage.last_observed})}`, "billing-note"));
     }
+    if (coverage.missing_detail_in_reports) {
+      section.append(element("p", "Open a date range in Reports for gap details.", "billing-note"));
+    }
     if (coverage.missing.length) {
       const details = element("details");
-      details.append(element("summary", "Dates without local account facts"));
+      details.append(element("summary", "Dates without account facts"));
       const ranges = coverage.missing.map(([start, end]) => range({start, end}));
       details.append(element("p", ranges.join(" · "), "billing-note"));
       section.append(details);
@@ -205,7 +208,7 @@
     const chartBasis = data.basis === "invoice" ? "Operational costs by invoice month" : costBasis(data.vat);
     chartSection.append(element("p", `${measureLabel} · ${granularity} · ${data.currency || "currency unavailable"} · ${chartBasis}`, "billing-note"));
     if (!cells.length) {
-      chartSection.append(element("p", "No local facts match these filters."));
+      chartSection.append(element("p", "No billing facts match these filters."));
       return {section: chartSection};
     }
 
@@ -450,8 +453,8 @@
     if (data.basis === "usage") {
       summary.append(element("p", `Average net per requested day ${money(average(totals.net_cost_micros, coverage.requested), currency)}`, "billing-note"));
     }
-    summary.append(element("p", `Collection ${data.collection.status.toLowerCase()} · export watermark ${dateTime(data.collection.watermark_at)} · read ${dateTime(data.as_of)}`, "billing-note"));
-    summary.append(element("p", "Account date coverage describes local facts. Costs for individual resources may be absent on observed dates.", "billing-note"));
+    summary.append(element("p", `Collection ${data.collection.status.toLowerCase()} · export watermark ${dateTime(data.collection.watermark_at)} · ${state.adapter ? "snapshot cutoff" : "read"} ${dateTime(data.as_of)}`, "billing-note"));
+    summary.append(element("p", "Account date coverage describes observed source facts. Costs for individual resources may be absent on observed dates.", "billing-note"));
     if (data.basis === "invoice") summary.append(element("p", "Exported invoice months remain provisional and can include later adjustments.", "billing-note"));
 
     if (state.summary) state.summary.replaceWith(summary);
@@ -507,7 +510,8 @@
   function collectionView(data) {
     const content = [];
     const schedule = card("Collection schedule");
-    schedule.append(element("p", `Daily at 13:00 Europe/London · next expected ${dateTime(data.next_expected)}`));
+    const zone = data.hosted ? "UTC" : "Europe/London";
+    schedule.append(element("p", `Daily at 13:00 ${zone} · next expected ${dateTime(data.next_expected)}`));
     schedule.append(element("p", `Schedule information only. Read ${dateTime(data.as_of)}.`, "billing-note"));
     content.push(schedule);
     for (const [source, info] of Object.entries(data.sources)) {
@@ -537,15 +541,20 @@
       section.append(element("h3", "Recent runs"));
       if (info.runs.length) {
         section.append(element("p", "Up to 20 runs per source. Byte reservations are query limits, separate from billed bytes and costs.", "billing-note"));
+        const actualHeaders = data.hosted
+          ? ["Bytes processed", "Bytes billed", "Cache hits", "Jobs", "Missing processed / billed / cache stats"] : [];
         section.append(table(
           ["Mode", "Started", "Finished", "Status", "Affected days", "Rows", "Files",
-           "Prior watermark", "Resulting watermark", "Bytes reserved", "Error code"],
+           "Prior watermark", "Resulting watermark", "Bytes reserved", ...actualHeaders, "Error code"],
           info.runs.map((run) => [run.mode, dateTime(run.started_at), dateTime(run.finished_at), run.status,
             run.affected_days ?? "—", run.rows_written, run.files_written,
             dateTime(run.prior_watermark), dateTime(run.resulting_watermark),
-            run.query_bytes_reserved, run.error_code || "—"]), `${SOURCE[source]} collection runs`));
+            run.query_bytes_reserved, ...(data.hosted ? [
+              run.query_bytes_processed, run.query_bytes_billed, run.query_cache_hits, run.query_jobs,
+              [run.query_processed_missing, run.query_billed_missing, run.query_cache_missing].join(" / "),
+            ] : []), run.error_code || "—"]), `${SOURCE[source]} collection runs`));
       } else {
-        section.append(element("p", "No local run history is available."));
+        section.append(element("p", "No run history is available."));
       }
       content.push(section);
     }
@@ -779,11 +788,12 @@
       setReportLoading(state, true);
       setStatus(state, state.report
         ? "Updating report. The previous results are still displayed."
-        : "Reading local billing facts…");
+        : state.adapter ? "Reading hosted billing snapshots…" : "Reading local billing facts…");
     });
     try {
-      const response = await request("/report", params, requestController.signal, "application/json");
-      const data = await response.json();
+      const data = state.adapter
+        ? await state.adapter.report(params, requestController.signal)
+        : await (await request("/report", params, requestController.signal, "application/json")).json();
       if (!isCurrent()) return;
       if (!params.currency && data.currency) params.currency = data.currency;
       keepScroll(() => {
@@ -794,7 +804,8 @@
         if (state.focus && !data.chart.series.some(({key}) => key === state.focus)) state.focus = null;
         if (!state.dirty) updateChoices(state, data);
         renderReport(state);
-        setStatus(state, state.dirty ? "Apply filter changes to update this report." : "");
+        setStatus(state, state.dirty ? "Apply filter changes to update this report."
+          : state.adapter && data.collection.status !== "Current" ? "Stale data. The last committed snapshot is displayed." : "");
       });
     } catch (error) {
       if (!isCurrent()) return;
@@ -808,10 +819,13 @@
     state.request?.abort();
     const requestController = new AbortController();
     state.request = requestController;
-    setStatus(state, state.collectionLoaded ? "Reading MySQL. The previous collection result is still displayed." : "Reading local collection history…");
+    setStatus(state, state.adapter ? "Reading hosted collection status…"
+      : state.collectionLoaded ? "Reading MySQL. The previous collection result is still displayed."
+      : "Reading local collection history…");
     try {
-      const response = await request("/collection", {}, requestController.signal, "application/json");
-      const data = await response.json();
+      const data = state.adapter
+        ? await state.adapter.collection(requestController.signal)
+        : await (await request("/collection", {}, requestController.signal, "application/json")).json();
       if (requestController.signal.aborted || panel !== state) return;
       state.results.replaceChildren(...collectionView(data));
       state.collectionLoaded = true;
@@ -829,8 +843,9 @@
     state.exportController = controller;
     state.exportButton.disabled = true;
     try {
-      const response = await request("/export.csv", state.reportParams, controller.signal, "text/csv");
-      const blob = await response.blob();
+      const blob = state.adapter
+        ? await state.adapter.export(controller.signal)
+        : await (await request("/export.csv", state.reportParams, controller.signal, "text/csv")).blob();
       if (controller.signal.aborted || panel !== state) return;
       const url = URL.createObjectURL(blob);
       const link = element("a");
@@ -863,19 +878,20 @@
     else void loadCollection(state);
   }
 
-  function mount(container, enabled) {
+  function mount(container, enabled, hosted) {
     if (panel?.container === container) return;
     const root = element("div", undefined, "billing-page");
     const title = card();
     title.append(element("h2", "Billing"));
     root.append(title);
     container.replaceChildren(root);
-    if (!enabled) {
-      title.append(element("p", "Billing is available on the local dashboard."));
+    if (!enabled && !(hosted && window.UKAQHostedBilling)) {
+      title.append(element("p", "Hosted Billing is unavailable. Billing is available on the local dashboard."));
       return;
     }
 
-    const state = {container, applied: {}, pages: new Map(), active: null};
+    const state = {container, applied: {}, pages: new Map(), active: null,
+      adapter: !enabled && hosted ? window.UKAQHostedBilling.makeAdapter() : null};
     panel = state;
     const nav = element("nav", undefined, "billing-actions");
     nav.setAttribute("aria-label", "Google Cloud Billing");

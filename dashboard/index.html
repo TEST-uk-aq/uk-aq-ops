@@ -1926,6 +1926,7 @@
     <script src="assets/config.js"></script>
     <script src="assets/media.js"></script>
     <script src="assets/accounts.js"></script>
+    <script src="assets/billing-hosted.js"></script>
     <script src="assets/billing.js"></script>
     <script>
       const DEFAULT_CONFIG = {
@@ -2001,6 +2002,7 @@
       const modeMediaBottomBtn = document.getElementById("mode-media-bottom");
       const modeAccountsBottomBtn = document.getElementById("mode-accounts-bottom");
       const localBilling = runtimeConfig.localBilling === true;
+      const hostedBilling = !localBilling && runtimeConfig.hostedBilling === true;
       const billingModeButtons = document.querySelectorAll('button[data-mode="billing"]');
       const DASHBOARD_REFRESH_INGEST_STORAGE_KEY = "uk_aq_dashboard_refresh_ingest_seconds";
       const DASHBOARD_REFRESH_OPERATIONS_STORAGE_KEY = "uk_aq_dashboard_refresh_operations_seconds";
@@ -6961,7 +6963,7 @@
           modeMediaBottomBtn.setAttribute("aria-selected", isActive ? "true" : "false");
         }
         billingModeButtons.forEach((button) => {
-          button.hidden = !localBilling;
+          button.hidden = !(localBilling || hostedBilling);
           button.classList.toggle("is-active", activeMode === "billing");
           button.setAttribute("aria-selected", String(activeMode === "billing"));
         });
@@ -7094,7 +7096,7 @@
         showModeContainer(activeMode);
         clearOperationsDropboxPollTimer();
         if (activeMode === "billing") {
-          window.UKAQBillingDashboard.mount(getModeContainer("billing"), localBilling);
+          window.UKAQBillingDashboard.mount(getModeContainer("billing"), localBilling, hostedBilling);
           return;
         }
         if (activeMode === "accounts") {

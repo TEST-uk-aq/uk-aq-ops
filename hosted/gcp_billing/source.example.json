@@ -1,0 +1,23 @@
+{
+  "query_project": "REPLACE_WITH_QUERY_PROJECT",
+  "dataset": "REPLACE_WITH_EXPORT_PROJECT.REPLACE_WITH_EXPORT_DATASET",
+  "location": "REPLACE_WITH_BIGQUERY_LOCATION",
+  "billing_account_id": "REPLACE_WITH_BILLING_ACCOUNT",
+  "overlap_seconds": 7200,
+  "settling_seconds": 120,
+  "maximum_bytes_billed": 1073741824,
+  "maximum_run_bytes": 8589934592,
+  "maximum_days_per_batch": 7,
+  "sources": {
+    "standard": {
+      "view": "uk_aq_billing_standard_pacific_v2",
+      "raw_table": "gcp_billing_export_v1_REPLACE_WITH_ACCOUNT_USING_UNDERSCORES",
+      "earliest_usage_date": "REPLACE_WITH_REVIEWED_PACIFIC_START_DATE"
+    },
+    "detailed": {
+      "view": "uk_aq_billing_detailed_pacific_v2",
+      "raw_table": "gcp_billing_export_resource_v1_REPLACE_WITH_ACCOUNT_USING_UNDERSCORES",
+      "earliest_usage_date": "REPLACE_WITH_REVIEWED_PACIFIC_START_DATE"
+    }
+  }
+}

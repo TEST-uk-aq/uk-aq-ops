@@ -32,6 +32,11 @@ jobs:
       SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY || '' }}
       OBS_AQIDB_SUPABASE_URL: ${{ vars.OBS_AQIDB_SUPABASE_URL || '' }}
       OBS_AQIDB_SECRET_KEY: ${{ secrets.OBS_AQIDB_SECRET_KEY || '' }}
+      HOSTED_BILLING_ENABLED: ${{ vars.HOSTED_BILLING_ENABLED || 'false' }}
+      HOSTED_BILLING_SERVING_BUCKET: ${{ secrets.HOSTED_BILLING_SERVING_BUCKET }}
+      HOSTED_BILLING_POLICY_SHA256: ${{ secrets.HOSTED_BILLING_POLICY_SHA256 }}
+      HOSTED_BILLING_ACCESS_AUD: ${{ secrets.HOSTED_BILLING_ACCESS_AUD }}
+      HOSTED_BILLING_ACCESS_EMAIL: ${{ secrets.HOSTED_BILLING_ACCESS_EMAIL }}
       UK_AQ_ENV_NAME: ${{ vars.UK_AQ_ENV_NAME }}
       UK_AQ_SERVICE_EGRESS_METRICS_ENABLED: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_ENABLED || 'false' }}
       UK_AQ_CORE_SCHEMA: ${{ vars.UK_AQ_CORE_SCHEMA || 'uk_aq_core' }}
@@ -196,6 +201,22 @@ jobs:
           EOF
           fi
 
+          if [[ "${HOSTED_BILLING_ENABLED}" != "true" && "${HOSTED_BILLING_ENABLED}" != "false" ]]; then
+            echo "HOSTED_BILLING_ENABLED must be true or false."
+            exit 1
+          fi
+          if [[ "${HOSTED_BILLING_ENABLED}" == "true" ]]; then
+            if [[ ! "${HOSTED_BILLING_SERVING_BUCKET}" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ||
+                  ! "${HOSTED_BILLING_POLICY_SHA256}" =~ ^[a-f0-9]{64}$ ||
+                  ! "${HOSTED_BILLING_ACCESS_AUD}" =~ ^[a-f0-9]{64}$ ||
+                  -z "${HOSTED_BILLING_ACCESS_EMAIL}" ]]; then
+              echo "Hosted Billing is enabled but its serving configuration is incomplete."
+              exit 1
+            fi
+            printf '\n[[r2_buckets]]\nbinding = "HOSTED_BILLING_SERVING"\nbucket_name = "%s"\n' \
+              "${HOSTED_BILLING_SERVING_BUCKET}" >> workers/uk_aq_dashboard_online_api_worker/wrangler.deploy.toml
+          fi
+
       - name: Deploy Worker with secrets
         working-directory: workers/uk_aq_dashboard_online_api_worker
         env:
@@ -224,6 +245,7 @@ jobs:
             --arg SB_SECRET_KEY "${SB_SECRET_KEY}" \
             --arg OBS_AQIDB_SUPABASE_URL "${OBS_AQIDB_SUPABASE_URL}" \
             --arg OBS_AQIDB_SECRET_KEY "${OBS_AQIDB_SECRET_KEY}" \
+            --arg HOSTED_BILLING_ACCESS_EMAIL "${HOSTED_BILLING_ACCESS_EMAIL}" \
             --arg UK_AQ_ENV_NAME "${UK_AQ_ENV_NAME}" \
             --arg UK_AQ_SERVICE_EGRESS_METRICS_ENABLED "${UK_AQ_SERVICE_EGRESS_METRICS_ENABLED}" \
             --arg UK_AQ_CORE_SCHEMA "${UK_AQ_CORE_SCHEMA}" \
@@ -270,6 +292,7 @@ jobs:
               SB_SECRET_KEY: $SB_SECRET_KEY,
               OBS_AQIDB_SUPABASE_URL: $OBS_AQIDB_SUPABASE_URL,
               OBS_AQIDB_SECRET_KEY: $OBS_AQIDB_SECRET_KEY,
+              HOSTED_BILLING_ACCESS_EMAIL: $HOSTED_BILLING_ACCESS_EMAIL,
               UK_AQ_ENV_NAME: $UK_AQ_ENV_NAME,
               UK_AQ_SERVICE_EGRESS_METRICS_ENABLED: $UK_AQ_SERVICE_EGRESS_METRICS_ENABLED,
               UK_AQ_CORE_SCHEMA: $UK_AQ_CORE_SCHEMA,
@@ -304,9 +327,18 @@ jobs:
 
           printf '%s' "${secrets_json}" > "${secrets_file}"
 
+          billing_vars=(--var "HOSTED_BILLING_ENABLED:${HOSTED_BILLING_ENABLED}")
+          if [[ "${HOSTED_BILLING_ENABLED}" == "true" ]]; then
+            billing_vars+=(
+              --var "HOSTED_BILLING_POLICY_SHA256:${HOSTED_BILLING_POLICY_SHA256}"
+              --var "HOSTED_BILLING_ACCESS_AUD:${HOSTED_BILLING_ACCESS_AUD}"
+              --var "HOSTED_BILLING_ACCESS_HOST:${UK_AQ_OPS_ADMIN_HOSTNAME}"
+            )
+          fi
           for attempt in 1 2 3; do
             if ./node_modules/.bin/wrangler deploy --config wrangler.deploy.toml \
               --name "${UK_AQ_OPS_DASHBOARD_API_WORKER_NAME}" --secrets-file "${secrets_file}" \
+              "${billing_vars[@]}" \
               --var "UK_AQ_R2_BILLING_SUBSCRIPTION_ID:${UK_AQ_R2_BILLING_SUBSCRIPTION_ID}"; then
               exit 0
             fi

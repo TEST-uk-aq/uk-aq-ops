@@ -2,6 +2,16 @@ import type { HistoryResolution } from "./history_generation";
 import type { CoverageRequestBudget } from "./coverage_request_budget";
 import { errorEnvelope, withCorsAndCacheControl, withCorsAndNoStore } from "./http";
 
+// Billing uses only the R2 binding's read surface.
+export type HostedBillingBucket = {
+  get(key: string): Promise<{
+    size: number;
+    body: ReadableStream<Uint8Array>;
+    customMetadata?: Record<string, string>;
+    json(): Promise<unknown>;
+  } | null>;
+};
+
 export type WorkerEnv = {
   UK_AQ_MEDIA_CLOUDFLARE_ACCOUNT_ID?: string;
   UK_AQ_MEDIA_CFLARE_D1DB_ID?: string;
@@ -21,6 +31,12 @@ export type WorkerEnv = {
   OBS_AQIDB_SUPABASE_URL?: string;
   OBS_AQIDB_SECRET_KEY?: string;
   UK_AQ_ENV_NAME?: string;
+  HOSTED_BILLING_SERVING?: HostedBillingBucket;
+  HOSTED_BILLING_ENABLED?: string;
+  HOSTED_BILLING_POLICY_SHA256?: string;
+  HOSTED_BILLING_ACCESS_AUD?: string;
+  HOSTED_BILLING_ACCESS_EMAIL?: string;
+  HOSTED_BILLING_ACCESS_HOST?: string;
   UK_AQ_SERVICE_EGRESS_METRICS_ENABLED?: string;
   UK_AQ_CORE_SCHEMA?: string;
   UK_AQ_PUBLIC_SCHEMA?: string;

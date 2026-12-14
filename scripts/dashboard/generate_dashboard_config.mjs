@@ -27,7 +27,13 @@ const defaultRefreshSeconds = Number.parseInt(
   10,
 );
 
+const hostedBilling = process.env.HOSTED_BILLING_ENABLED || "false";
+if (hostedBilling !== "false" && hostedBilling !== "true") {
+  throw new Error("HOSTED_BILLING_ENABLED must be true or false.");
+}
+
 const config = {
+  hostedBilling: hostedBilling === "true",
   envName: stripWrappingQuotes(process.env.UK_AQ_ENV_NAME || "local"),
   apiBaseUrl: stripWrappingQuotes(process.env.UKAQ_API_BASE_URL || "/api"),
   dashboardTitle: stripWrappingQuotes(process.env.UKAQ_DASHBOARD_TITLE || "UK AQ Dashboard"),

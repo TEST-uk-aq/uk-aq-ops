@@ -207,3 +207,18 @@ github_ref = "main"
 dry_run = false
 recovery_lookback_minutes = 360
 notes = "08:00 UTC BC/UV370 14-day R2 reconciliation followed by 2024-onwards diurnal publication"
+
+[jobs.uk_aq_hosted_billing_collect]
+enabled = false
+cron_expr = "0 13 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_hosted_billing_collect.yml"
+github_ref = "main"
+dry_run = false
+github_dispatch_retry_enabled = false
+notes = "Independent hosted GCP Billing. Operator enables after TEST acceptance."
+
+[jobs.uk_aq_hosted_billing_collect.github_inputs]
+mode = "incremental"
+source = "both"

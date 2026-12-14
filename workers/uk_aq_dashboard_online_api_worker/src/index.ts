@@ -14,6 +14,7 @@ import { handleStationSnapshotV2Rows, handleStationSnapshotV2Search } from "./li
 import { flushDashboardServiceEgressMetrics } from "./lib/service_egress_metrics";
 import { handleMediaRoute, isMediaRoute } from "./routes/media";
 import { handleAccountsRoute, isAccountsPath } from "./routes/accounts";
+import { handleBillingRoute, isBillingPath } from "./routes/billing";
 import type { AccountsAccessContext } from "./lib/accounts_auth";
 import { handleMediaD1Usage } from "./routes/media_d1_usage";
 
@@ -31,8 +32,9 @@ function isApiRoute(pathname: string): boolean {
 
 export default {
   async fetch(request: Request, env: WorkerEnv, ctx: WorkerExecutionContext): Promise<Response> {
+    const pathname = getPathname(request);
+    if (isBillingPath(pathname)) return handleBillingRoute(request, env, ctx);
     try {
-      const pathname = getPathname(request);
 
       if (pathname === '/api/media/d1-usage') {
         return await handleMediaD1Usage(request, env, ctx);

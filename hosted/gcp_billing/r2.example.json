@@ -1,0 +1,5 @@
+{
+  "endpoint": "https://REPLACE_WITH_R2_ACCOUNT_ENDPOINT",
+  "state_bucket": "REPLACE_WITH_PRIVATE_COLLECTOR_BUCKET",
+  "serving_bucket": "REPLACE_WITH_PRIVATE_DASHBOARD_BUCKET"
+}

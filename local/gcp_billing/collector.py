@@ -28,14 +28,21 @@ def encode(value):
 
 
 class Queries:
-    def __init__(self, config, runtime):
+    def __init__(self, config, runtime=None, *, labels=None, job_metrics=None):
         from google.cloud import bigquery
         import google.auth
         self.bq = bigquery
         self.config = config
+        credentials_file = (
+            runtime / 'credentials/google-application-credentials.json' if runtime is not None
+            else Path(os.environ['GOOGLE_APPLICATION_CREDENTIALS'])
+        )
         credentials, _ = google.auth.load_credentials_from_file(
-            str(runtime / 'credentials/google-application-credentials.json'),
-            scopes=['https://www.googleapis.com/auth/bigquery'])
+            str(credentials_file), scopes=['https://www.googleapis.com/auth/bigquery'])
+        self.labels = {'uk_aq_environment': config['environment'].lower(),
+                       'uk_aq_collector': 'gcp_billing', **(labels or {})}
+        self.job_metrics = job_metrics
+        self.query_options = {'timeout': 30, 'retry': None} if job_metrics is not None else {}
         self.client = bigquery.Client(project=config['query_project'], credentials=credentials,
                                       location=config['location'])
         self.reserved = 0
@@ -50,7 +57,7 @@ class Queries:
                 value = value.replace(tzinfo=timezone.utc)
             params.append(self.bq.ScalarQueryParameter(key, kind, value))
         dry = self.client.query(sql, job_config=self.bq.QueryJobConfig(
-            dry_run=True, use_query_cache=False, query_parameters=params), job_retry=None)
+            dry_run=True, use_query_cache=False, query_parameters=params), job_retry=None, **self.query_options)
         estimate = dry.total_bytes_processed
         require(estimate is not None, 'QUERY_ESTIMATE_UNAVAILABLE')
         # BigQuery rounds billing to MB, with a minimum 10 MB per referenced table.
@@ -59,26 +66,34 @@ class Queries:
         limit = min(self.config['maximum_bytes_billed'], remaining)
         require(reserve <= limit, 'QUERY_BUDGET_EXCEEDED')
         self.reserved += reserve
-        job = self.client.query(sql, job_config=self.bq.QueryJobConfig(
-            maximum_bytes_billed=reserve, query_parameters=params,
-            labels={'uk_aq_environment': self.config['environment'].lower(), 'uk_aq_collector': 'gcp_billing'}),
-            job_retry=None)
+        job = None
+        job_id = uuid.uuid4().hex if self.job_metrics is not None else None
+        job_options = {**self.query_options, 'job_id': job_id} if job_id else self.query_options
+        failed = True
         try:
-            rows = [dict(row.items()) for row in job.result(timeout=300)]
+            job = self.client.query(sql, job_config=self.bq.QueryJobConfig(
+                maximum_bytes_billed=reserve, query_parameters=params, labels=self.labels),
+                job_retry=None, **job_options)
+            result_options = {'retry': None} if self.job_metrics is not None else {}
+            rows = [dict(row.items()) for row in job.result(timeout=300, **result_options)]
+            failed = False
         except Exception:
-            # Cancellation is best effort; the full job reservation is retained
-            # even if its final billing result is unavailable.
-            try:
-                job.cancel()
-            except Exception:
-                pass
+            # Cancellation is best effort; retain the reservation even if final billing is unknown.
+            if job is not None:
+                try:
+                    job.cancel(**self.query_options)
+                except Exception:
+                    pass
             raise
+        finally:
+            if self.job_metrics is not None:
+                self.job_metrics(job, job_id, reserve, failed)
         self.reserved += max(0, (job.total_bytes_billed or 0) - reserve)
         return rows
 
     def verify_view(self, source):
         cfg = self.config['sources'][source]
-        table = self.client.get_table(self.config['dataset'] + '.' + cfg['view'])
+        table = self.client.get_table(self.config['dataset'] + '.' + cfg['view'], **self.query_options)
         require(table.table_type == 'VIEW', 'VIEW_TYPE_MISMATCH')
         require(table.location.casefold() == self.config['location'].casefold(), 'VIEW_LOCATION')
         actual_fields = [(f.name.casefold(), 'INTEGER' if f.field_type.upper() == 'INT64'
