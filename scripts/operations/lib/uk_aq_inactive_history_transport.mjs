@@ -312,12 +312,12 @@ export function dropboxTransport(destination, env, lock, progress) {
     },
     read,
     async poll(job, rows) {
-      const deadline = performance.now() + 120_000;
+      const deadline = performance.now() + 15 * 60_000;
       do {
         await lock.assertOwned();
         const value = await rpc("files/delete_batch/check", { async_job_id: job });
         if (value?.[".tag"] === "in_progress") {
-          await pause(1000, undefined, { signal: lock.signal });
+          await pause(5000, undefined, { signal: lock.signal });
           continue;
         }
         if (value?.[".tag"] === "failed") {
