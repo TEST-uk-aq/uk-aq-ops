@@ -4,5 +4,6 @@
   "user": "uk_aq_gcp_billing_test_dash_ro",
   "billing_account_id": "REVIEW-TEST00-ACCT00",
   "password": "",
-  "resource_identities": []
+  "resource_identities": [],
+  "uk_standard_vat": false
 }

@@ -45,6 +45,7 @@ class Reader:
     account: str
     password: str = field(repr=False)
     resources: dict
+    uk_standard_vat: bool = False
 
 
 def read_configuration():
@@ -62,7 +63,11 @@ def read_configuration():
         if len(raw) > 131_072:
             raise ValueError()
         data = json.loads(raw, object_pairs_hook=distinct_fields)
-        if set(data) != {"socket", "database", "user", "billing_account_id", "password", "resource_identities"}:
+        required = {"socket", "database", "user", "billing_account_id", "password", "resource_identities"}
+        if set(data) - {"uk_standard_vat"} != required:
+            raise ValueError()
+        uk_standard_vat = data.get("uk_standard_vat", False)
+        if type(uk_standard_vat) is not bool:
             raise ValueError()
         database = f"uk_aq_gcp_billing_{environment}"
         user = f"{database}_dash_ro"
@@ -94,7 +99,7 @@ def read_configuration():
             if key in resources:
                 raise ValueError()
             resources[key] = identity
-        return Reader(str(socket), database, user, account, password, resources)
+        return Reader(str(socket), database, user, account, password, resources, uk_standard_vat)
     except (KeyError, ValueError, TypeError, OSError):
         raise configuration_error() from None
 

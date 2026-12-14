@@ -144,6 +144,22 @@ dashboard venv, local listener and personal-admin Access application.
    `/billing` on the existing Access-protected local TEST hostname. The
    report and Collection reload controls read the local billing copy.
 
+### Calculated VAT for operational reports
+
+The Billing VAT selector defaults to Including VAT. The dashboard can calculate
+standard-rate VAT for regular GBP charges and signed credits once the operator
+has confirmed the billing account’s UK standard treatment. The local billing
+copy does not identify tax jurisdiction or per-charge VAT treatment. In the
+existing private Billing reader JSON, set `"uk_standard_vat": true` only for an
+account whose regular GBP charges are eligible for this estimate. The default
+is false. Keep the file private. Reload the Billing report after editing it.
+
+Operational totals exclude exported tax and invoice rounding records. Eligible
+gross and credit components round to integer micros per stored fact, and net is
+their sum. Other adjustments keep their exported values. Invoice month retains
+all exported cost types in totals, tables and CSV for reconciliation. Its chart
+shows operational amounts before calculated VAT and excludes tax and rounding.
+
 ### Real TEST acceptance
 
 Check direct navigation, reload and browser Back/Forward. Exercise current and

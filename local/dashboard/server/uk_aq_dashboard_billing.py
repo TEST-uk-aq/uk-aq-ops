@@ -17,6 +17,7 @@ from uk_aq_dashboard_billing_store import BillingError, MONEY, billing_snapshot,
 ROUTES = {"/api/billing/report", "/api/billing/collection", "/api/billing/export.csv"}
 CHOICES = {
     "basis": {"usage", "invoice"},
+    "vat": {"include", "exclude"},
     "preset": PRESETS,
     "group": {"resource", "project", "service", "sku", "total"},
     "measure": set(MONEY),
@@ -104,14 +105,16 @@ def csv_report(result):
     comparison = result["comparison"]
     selected, baseline = ((comparison[key]["coverage"] for key in ("selected", "baseline"))
                           if comparison else ({}, {}))
+    vat = result["vat"]
     writer.writerow([
+        "cost_basis", "vat_requested", "calculated_vat_rate_percent",
         "date_basis", "usage_date_basis", "billing_generation", "source", "group_by", "currency", "units", "start_inclusive", "end_inclusive",
         "snapshot_read_started_at_utc", "account_periods_with_facts", "requested_periods",
         "partial_current_pacific_day", "resource_scope", "record_type", "group", *MONEY,
         "comparison_start_inclusive", "comparison_end_inclusive", "baseline_start_inclusive",
         "baseline_end_inclusive", "matched_net_cost_micros", "baseline_net_cost_micros",
     ])
-    fixed = [result["basis"], result["usage_date_basis"], result["billing_generation"], result["source"], result["group"], result["currency"], result["units"],
+    fixed = [vat["mode"], vat["requested"], vat["rate_percent"], result["basis"], result["usage_date_basis"], result["billing_generation"], result["source"], result["group"], result["currency"], result["units"],
              meta["start"], meta["end"], result["as_of"].isoformat(), meta["observed"], meta["requested"],
              meta["partial_today"], result["resource_scope"]]
     comparison_bounds = (selected.get("start"), selected.get("end"), baseline.get("start"), baseline.get("end"))

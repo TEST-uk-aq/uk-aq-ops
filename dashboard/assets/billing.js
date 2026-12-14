@@ -192,15 +192,21 @@
     return {lower, upper, step, fractionDigits};
   }
 
+  function costBasis(vat) {
+    if (vat.mode === "invoice_export") return "Exported invoice charges";
+    if (vat.mode === "calculated_uk_standard") return `Operational costs including calculated VAT (${vat.rate_percent}%)`;
+    return "Operational costs excluding VAT";
+  }
+
   function chart(data, state) {
     const chartSection = card("Cost by " + GROUPS[data.group].toLowerCase());
-    state.results.append(chartSection);
     const {buckets, series, cells, granularity} = data.chart;
     const measureLabel = MONEY.find(([id]) => id === data.measure)[1];
-    chartSection.append(element("p", `${measureLabel} · ${granularity} · ${data.currency || "currency unavailable"}`, "billing-note"));
+    const chartBasis = data.basis === "invoice" ? "Operational costs by invoice month" : costBasis(data.vat);
+    chartSection.append(element("p", `${measureLabel} · ${granularity} · ${data.currency || "currency unavailable"} · ${chartBasis}`, "billing-note"));
     if (!cells.length) {
       chartSection.append(element("p", "No local facts match these filters."));
-      return;
+      return {section: chartSection};
     }
 
     const chartData = new Map(buckets.map((bucket) => [bucket, new Map()]));
@@ -291,12 +297,6 @@
       svg.replaceChildren(content);
     }
 
-    draw();
-    if (typeof ResizeObserver === "function") {
-      state.chartObserver = new ResizeObserver(draw);
-      state.chartObserver.observe(scroll);
-    }
-
     const legend = element("div", undefined, "billing-legend");
     series.forEach(({key, label}) => {
       const entry = button("", () => focusSeries(state, key));
@@ -310,11 +310,18 @@
     if (labels.has("other")) {
       chartSection.append(element("p", "Other groups contains all remaining chart groups. Every group is available in the table.", "billing-note"));
     }
+    return {section: chartSection, mount() {
+      draw();
+      if (typeof ResizeObserver === "function") {
+        state.chartObserver = new ResizeObserver(draw);
+        state.chartObserver.observe(scroll);
+      }
+    }};
   }
 
   function focusSeries(state, key) {
     state.focus = state.focus === key ? null : key;
-    renderReport(state);
+    keepScroll(() => renderResults(state, state.report));
   }
 
   function comparisonCard(data) {
@@ -347,11 +354,11 @@
       return section;
     }
     const headers = [[ "label", GROUPS[data.group]], ...MONEY].map(([key, label]) => {
-      const active = (state.applied.sort || "net_cost_micros") === key;
-      const direction = state.applied.direction || "desc";
+      const active = (state.reportParams.sort || "net_cost_micros") === key;
+      const direction = state.reportParams.direction || "desc";
       return {
         control: button(label + (active ? (direction === "asc" ? " ↑" : " ↓") : ""), () => {
-          if (state.dirty) return;
+          if (!canUseReport(state)) return;
           state.applied = {...state.applied, sort: key, direction: active
             ? (direction === "asc" ? "desc" : "asc")
             : (key === "label" ? "asc" : "desc"), page: "1"};
@@ -372,6 +379,7 @@
       const actions = element("div", undefined, "billing-actions");
       if (DIMENSIONS.includes(data.group) && (/^[a-f0-9]{64}$/.test(key) || (key === "account" && data.group === "project"))) {
         const drill = button(data.group === "resource" ? "View SKU costs" : "Filter report", () => {
+          if (!canUseReport(state)) return;
           state.back = {...state.applied};
           const next = {...state.applied, [data.group]: key, page: "1"};
           if (data.group === "resource") next.group = "sku";
@@ -395,11 +403,13 @@
     const nav = element("div", undefined, "billing-actions");
     const pages = Math.ceil(tableData.total / tableData.page_size);
     const previous = button("Previous page", () => {
+      if (!canUseReport(state)) return;
       state.applied = {...state.applied, page: String(tableData.page - 1)};
       void loadReport(state);
     });
     previous.disabled = tableData.page < 2 || state.dirty;
     const next = button("Next page", () => {
+      if (!canUseReport(state)) return;
       state.applied = {...state.applied, page: String(tableData.page + 1)};
       void loadReport(state);
     });
@@ -409,22 +419,33 @@
     return section;
   }
 
+  function keepScroll(update) {
+    const {scrollX, scrollY} = window;
+    update();
+    if (window.scrollX !== scrollX || window.scrollY !== scrollY) {
+      window.scrollTo({left: scrollX, top: scrollY, behavior: "instant"});
+    }
+  }
+
   function clearReport(state) {
     state.chartObserver?.disconnect();
     state.chartObserver = null;
     state.overview.replaceChildren();
+    state.summary = null;
+    state.monthly = null;
+    state.vatSelect.disabled = true;
+    state.vatNote.textContent = "";
     state.results.replaceChildren();
   }
 
   function renderReport(state) {
     const data = state.report;
-    clearReport(state);
-    if (!data) return;
     const {currency, coverage, totals, account_months: months} = data;
     const summary = card("Selected period");
     const scope = data.resource_scope === "reviewed_resource" ? "reviewed resource filter" : "selected filters";
     const basis = data.basis === "invoice" ? "Invoice month" : "Pacific charge date";
-    summary.append(element("p", `${SOURCE[data.source]} · ${scope} · ${basis} · ${currency || "no currency available"} · provisional`),
+    const amountBasis = costBasis(data.vat);
+    summary.append(element("p", `${SOURCE[data.source]} · ${scope} · ${basis} · ${currency || "no currency available"} · ${amountBasis} · provisional`),
       coverageDetails(coverage, data.basis), metrics(MONEY.map(([key, label]) => [label, money(totals[key], currency)])));
     if (data.basis === "usage") {
       summary.append(element("p", `Average net per requested day ${money(average(totals.net_cost_micros, coverage.requested), currency)}`, "billing-note"));
@@ -433,27 +454,54 @@
     summary.append(element("p", "Account date coverage describes local facts. Costs for individual resources may be absent on observed dates.", "billing-note"));
     if (data.basis === "invoice") summary.append(element("p", "Exported invoice months remain provisional and can include later adjustments.", "billing-note"));
 
-    const monthly = card("Account-wide Standard totals");
-    monthly.append(metrics([
-      [`Current month · ${range(months.current.period)}`, money(months.current.net_cost_micros, currency)],
-      [`Previous month · ${range(months.previous.period)}`, money(months.previous.net_cost_micros, currency)],
-    ]));
-    monthly.append(element("p", `${basis} · net · all account projects and services · ${currency || "no currency available"}`, "billing-note"));
+    if (state.summary) state.summary.replaceWith(summary);
+    else state.overview.append(summary);
+    state.summary = summary;
 
-    if (state.reportStale) {
-      state.overview.append(element("p", "Stale report. These amounts are from the last successful read.", "billing-error"));
+    const monthlyKey = JSON.stringify([currency, data.basis, amountBasis, months]);
+    if (!state.monthly || state.monthlyKey !== monthlyKey) {
+      const monthly = card("Account-wide Standard totals");
+      monthly.append(metrics([
+        [`Current month · ${range(months.current.period)}`, money(months.current.net_cost_micros, currency)],
+        [`Previous month · ${range(months.previous.period)}`, money(months.previous.net_cost_micros, currency)],
+      ]));
+      monthly.append(element("p", `${basis} · net · all account projects and services · ${currency || "no currency available"} · ${amountBasis}`, "billing-note"));
+      if (state.monthly) state.monthly.replaceWith(monthly);
+      else state.overview.append(monthly);
+      state.monthly = monthly;
+      state.monthlyKey = monthlyKey;
     }
-    state.overview.append(summary, monthly);
-    chart(data, state);
-    if (data.comparison) state.results.append(comparisonCard(data));
-    state.results.append(breakdownTable(data, state));
+    state.vatSelect.disabled = data.basis === "invoice";
+    if (data.vat.mode === "invoice_export") {
+      state.vatNote.textContent = "Invoice totals, tables and CSV keep exported tax, adjustments and rounding. The chart excludes tax and rounding.";
+    } else if (data.vat.mode === "calculated_uk_standard") {
+      state.vatNote.textContent = "Calculated VAT adjusts regular GBP charges and signed credits. Other adjustments retain their exported values. Use Invoice month for exported invoice charges.";
+    } else if (data.vat.mode === "unavailable") {
+      state.vatNote.textContent = "Calculated VAT is available for GBP only after the account’s standard UK treatment is confirmed. Showing operational costs without calculated VAT.";
+    } else {
+      state.vatNote.textContent = "Operational costs exclude tax and invoice rounding. Use Invoice month for exported invoice charges.";
+    }
+    renderResults(state, data);
+  }
+
+  function renderResults(state, data) {
+    const {currency} = data;
+    const plot = chart(data, state);
+    const content = document.createDocumentFragment();
+    content.append(plot.section);
+    if (data.comparison) content.append(comparisonCard(data));
+    content.append(breakdownTable(data, state));
     if (data.cost_types.length) {
       const types = card("Cost types");
       types.append(table(["Type", ...MONEY.map(([, label]) => label)],
         data.cost_types.map((row) => [row.cost_type, ...MONEY.map(([key]) => money(row[key], currency))]),
         "Cost types"));
-      state.results.append(types);
+      content.append(types);
     }
+    state.chartObserver?.disconnect();
+    state.chartObserver = null;
+    state.results.replaceChildren(content);
+    plot.mount?.();
   }
 
   function collectionView(data) {
@@ -589,16 +637,27 @@
       field.required = show;
       label.hidden = !show;
     });
-    state.formNote.textContent = invoice
+    updateFormNote(state);
+  }
+
+  function updateFormNote(state, limited = []) {
+    const note = input(state, "basis").value === "invoice"
       ? "Invoice reports use whole months and monthly bars."
       : "Usage reports use inclusive Pacific dates. Current-day costs are partial.";
+    const text = limited.length
+      ? `${note} Selectors show the first 500 choices for ${limited.join(", ")}. Use the breakdown table to filter additional groups.`
+      : note;
+    if (state.formNote.textContent !== text) state.formNote.textContent = text;
   }
 
   function setSelect(select, entries, value, emptyLabel) {
-    select.replaceChildren(new Option(emptyLabel, ""));
-    entries.forEach(({key, label}) => select.add(new Option(label, key)));
+    const choices = [{key: "", label: emptyLabel}, ...entries];
     if (value && !entries.some(({key}) => key === value)) {
-      select.add(new Option("Selected filter", value));
+      choices.push({key: value, label: "Selected filter"});
+    }
+    if (select.options.length !== choices.length || choices.some(({key, label}, index) =>
+      select.options[index].value !== key || select.options[index].text !== label)) {
+      select.replaceChildren(...choices.map(({key, label}) => new Option(label, key)));
     }
     select.value = value || "";
   }
@@ -611,9 +670,7 @@
         `All ${name === "sku" ? "SKUs" : name + "s"}`);
     });
     const limited = DIMENSIONS.filter((name) => data.options[name].limited).map((name) => GROUPS[name]);
-    if (limited.length) {
-      state.formNote.textContent += ` Selectors show the first 500 choices for ${limited.join(", ")}. Use the breakdown table to filter additional groups.`;
-    }
+    updateFormNote(state, limited);
   }
 
   function setForm(state, params) {
@@ -639,8 +696,14 @@
     state.signIn.hidden = !signIn;
   }
 
-  function readKey(params) {
-    return new URLSearchParams(Object.entries(params).filter(([key]) => !["sort", "direction", "page"].includes(key))).toString();
+  function canUseReport(state) {
+    return Boolean(state.report) && !state.dirty && !state.reportLoading && !state.reportStale;
+  }
+
+  function setReportLoading(state, loading) {
+    state.reportLoading = loading;
+    state.applyButton.setAttribute("aria-busy", String(loading));
+    state.exportButton.disabled = !canUseReport(state);
   }
 
   async function request(path, params, signal, expected) {
@@ -664,43 +727,53 @@
     return response;
   }
 
-  function applyReport(state, params) {
+  function applyReport(state, params, updateForm = true) {
     state.applied = params;
     state.dirty = false;
-    state.focus = null;
-    setForm(state, params);
+    keepScroll(() => {
+      if (updateForm) setForm(state, params);
+      else state.backButton.hidden = !state.back;
+    });
     void loadReport(state);
   }
 
   async function loadReport(state) {
     state.request?.abort();
+    state.exportController?.abort();
     const requestController = new AbortController();
+    const params = {...state.applied, vat: state.vatSelect.value};
     state.request = requestController;
-    state.exportButton.disabled = true;
-    if (!state.report || state.reportKey !== readKey(state.applied)) {
-      state.report = null;
-      clearReport(state);
-    }
-    setStatus(state, state.report ? "Reading MySQL. The previous result is still displayed." : "Reading local billing facts…");
+    const isCurrent = () => panel === state && state.request === requestController
+      && !requestController.signal.aborted;
+    keepScroll(() => {
+      setReportLoading(state, true);
+      setStatus(state, state.report
+        ? "Updating report. The previous results are still displayed."
+        : "Reading local billing facts…");
+    });
     try {
-      const response = await request("/report", state.applied, requestController.signal, "application/json");
+      const response = await request("/report", params, requestController.signal, "application/json");
       const data = await response.json();
-      if (requestController.signal.aborted || panel !== state) return;
-      if (!state.applied.currency && data.currency) state.applied.currency = data.currency;
-      state.report = data;
-      state.reportStale = false;
-      state.reportKey = readKey(state.applied);
-      if (!state.dirty) updateChoices(state, data);
-      if (state.focus && !data.chart.series.some(({key}) => key === state.focus)) state.focus = null;
-      renderReport(state);
-      setStatus(state, state.dirty ? "Apply filter changes to update this report." : "");
-      state.exportButton.disabled = state.dirty;
+      if (!isCurrent()) return;
+      if (!params.currency && data.currency) params.currency = data.currency;
+      keepScroll(() => {
+        state.applied = params;
+        state.report = data;
+        state.reportParams = params;
+        state.reportStale = false;
+        if (state.focus && !data.chart.series.some(({key}) => key === state.focus)) state.focus = null;
+        if (!state.dirty) updateChoices(state, data);
+        renderReport(state);
+        setStatus(state, state.dirty ? "Apply filter changes to update this report." : "");
+      });
     } catch (error) {
-      if (requestController.signal.aborted || panel !== state) return;
-      if (error.signIn) state.report = null;
+      if (!isCurrent()) return;
       state.reportStale = Boolean(state.report);
-      renderReport(state);
-      setStatus(state, error.message, true, error.signIn);
+      keepScroll(() => setStatus(state, state.report
+        ? `${error.message} The previous results are still displayed.`
+        : error.message, true, error.signIn));
+    } finally {
+      if (isCurrent()) setReportLoading(state, false);
     }
   }
 
@@ -727,13 +800,13 @@
   }
 
   async function exportReport(state) {
-    if (state.dirty || !state.report) return;
+    if (!canUseReport(state)) return;
     state.exportController?.abort();
     const controller = new AbortController();
     state.exportController = controller;
     state.exportButton.disabled = true;
     try {
-      const response = await request("/export.csv", state.applied, controller.signal, "text/csv");
+      const response = await request("/export.csv", state.reportParams, controller.signal, "text/csv");
       const blob = await response.blob();
       if (controller.signal.aborted || panel !== state) return;
       const url = URL.createObjectURL(blob);
@@ -750,7 +823,7 @@
       }
       setStatus(state, error.message, true, error.signIn);
     } finally {
-      if (!controller.signal.aborted && panel === state) state.exportButton.disabled = state.dirty || !state.report;
+      if (!controller.signal.aborted && panel === state) state.exportButton.disabled = !canUseReport(state);
     }
   }
 
@@ -762,6 +835,10 @@
     state.exportController?.abort();
     clearReport(state);
     state.form.hidden = key !== "reports";
+    state.vatControl.hidden = key !== "reports";
+    if (key === "reports") state.form.append(state.status, state.signIn);
+    else state.overview.before(state.status, state.signIn);
+    setReportLoading(state, false);
     state.pages.forEach((entry, id) => entry.setAttribute("aria-pressed", String(id === key)));
     if (key === "reports") void loadReport(state);
     else void loadCollection(state);
@@ -792,7 +869,9 @@
     const reload = button("Reload", () => {
       if (state.active === "collection") void loadCollection(state);
       else if (!state.dirty) void loadReport(state);
-      else setStatus(state, "Apply the pending filter changes to reload this report.");
+      else if (!state.reportStale && !state.reportLoading) {
+        setStatus(state, "Apply the pending filter changes to reload this report.");
+      }
     });
     const bar = element("div", undefined, "billing-bar");
     bar.append(nav, reload);
@@ -801,6 +880,7 @@
     formTemplate.innerHTML = FORM;
     state.form = formTemplate.content.firstElementChild;
     state.formNote = state.form.querySelector("[data-billing-form-note]");
+    state.applyButton = state.form.querySelector('[type="submit"]');
     state.exportButton = state.form.querySelector("[data-billing-export]");
     state.backButton = state.form.querySelector("[data-billing-back]");
     state.signIn = element("a", "Sign in again");
@@ -810,20 +890,35 @@
     state.status.setAttribute("role", "status");
     state.overview = element("div", undefined, "billing-page billing-overview");
     state.results = element("div", undefined, "billing-page");
-    root.append(state.status, state.signIn, state.overview, state.form, state.results);
+    state.vatControl = element("div", undefined, "billing-actions billing-vat");
+    const vatLabel = element("label", "VAT display ");
+    state.vatSelect = element("select");
+    state.vatSelect.add(new Option("Including VAT", "include", true, true));
+    state.vatSelect.add(new Option("Excluding VAT", "exclude"));
+    state.vatSelect.disabled = true;
+    state.vatNote = element("p", "", "billing-note");
+    state.vatNote.id = "billing-vat-note";
+    state.vatSelect.setAttribute("aria-describedby", state.vatNote.id);
+    vatLabel.append(state.vatSelect);
+    state.vatControl.append(vatLabel, state.vatNote);
+    state.vatSelect.addEventListener("change", () => void loadReport(state));
+    root.append(state.status, state.signIn, state.overview, state.form, state.vatControl, state.results);
     state.form.addEventListener("change", () => {
       state.dirty = true;
       state.exportController?.abort();
       state.exportButton.disabled = true;
-      syncInputs(state);
-      setStatus(state, "Apply filter changes to update this report.");
-      renderReport(state);
+      keepScroll(() => {
+        syncInputs(state);
+        if (!state.reportLoading && !state.reportStale) {
+          setStatus(state, "Apply filter changes to update this report.");
+        }
+      });
     });
     state.form.addEventListener("submit", (event) => {
       event.preventDefault();
       const params = Object.fromEntries([...new FormData(state.form)].filter(([, value]) => value));
       state.back = null;
-      applyReport(state, params);
+      applyReport(state, params, false);
     });
     state.form.querySelector("[data-billing-clear]").addEventListener("click", () => {
       state.back = null;

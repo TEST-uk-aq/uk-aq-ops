@@ -1,6 +1,7 @@
 """Server-side aggregation, disclosure and pagination for the local Billing page."""
 
 from datetime import date
+from decimal import Decimal
 import re
 
 from uk_aq_dashboard_billing_periods import (
@@ -17,6 +18,8 @@ PAGE_SIZE = 25
 CSV_MAX_ROWS = 10_000
 OPTION_LIMIT = 500
 CHART_GROUPS = 8
+UK_STANDARD_VAT_PERCENT = 20
+OPERATIONAL_COSTS = "cost_type NOT IN ('tax', 'rounding_error')"
 DIMENSIONS = {
     "project": ("project_id", "project_name"),
     "service": ("service_id", "service_description"),
@@ -55,8 +58,31 @@ def money(row):
     return {key: None if row[key] is None else str(int(row[key])) for key in MONEY}
 
 
-def sums():
-    return ", ".join(f"SUM({column}) AS {column}" for column in MONEY)
+def sums(calculated_vat=False):
+    if not calculated_vat:
+        return ", ".join(f"SUM({column}) AS {column}" for column in MONEY)
+    factor = Decimal(1) + Decimal(UK_STANDARD_VAT_PERCENT) / 100
+    # Round signed components per source fact to integer micros, then sum them.
+    # This keeps net = gross + credits and gives the same amounts at every reporting grain.
+    gross, credit = (f"CASE WHEN cost_type = 'regular' "
+                     f"THEN ROUND(CAST({column} AS DECIMAL(30, 0)) * {factor:f}, 0) ELSE {column} END"
+                     for column in MONEY[:2])
+    return (f"SUM({gross}) AS gross_cost_micros, SUM({credit}) AS credit_micros, "
+            f"SUM(({gross}) + ({credit})) AS net_cost_micros")
+
+
+def vat_metadata(reader, basis, currency, requested):
+    available = basis == "usage" and currency == "GBP" and reader.uk_standard_vat
+    if basis == "invoice":
+        mode = "invoice_export"
+    elif requested == "exclude":
+        mode = "excluded"
+    elif available:
+        mode = "calculated_uk_standard"
+    else:
+        mode = "unavailable"
+    return {"requested": requested, "mode": mode, "available": available,
+            "rate_percent": UK_STANDARD_VAT_PERCENT if mode == "calculated_uk_standard" else None}
 
 
 def basis_column(basis):
@@ -251,16 +277,16 @@ def currencies_for(cur, reader, source):
     return currencies, "GBP" if "GBP" in choices else next(iter(choices), None)
 
 
-def grouped_sql(group, reader, table, basis, window, where, args, period):
+def grouped_sql(group, reader, table, basis, window, where, args, period, calculated_vat):
     key, label, key_args = group_projection(group, reader)
-    sql = f"""SELECT {period} AS period_id, {key} AS group_key, MIN({label}) AS label, {sums()}
+    sql = f"""SELECT {period} AS period_id, {key} AS group_key, MIN({label}) AS label, {sums(calculated_vat)}
               FROM {table} WHERE {date_condition(basis)} AND {where} GROUP BY group_key"""
     return sql, (*key_args, *window.parameters(basis), *args)
 
 
-def breakdown(cur, reader, source, group, basis, selected, compare, where, args, params, export):
+def breakdown(cur, reader, source, group, basis, selected, compare, where, args, params, export, calculated_vat):
     windows = [selected, *compare] if compare else [selected]
-    components = [grouped_sql(group, reader, TABLES[source], basis, window, where, args, idx)
+    components = [grouped_sql(group, reader, TABLES[source], basis, window, where, args, idx, calculated_vat)
                   for idx, window in enumerate(windows)]
     union = " UNION ALL ".join(sql for sql, _ in components)
     sql_args = tuple(arg for _, values in components for arg in values)
@@ -303,7 +329,7 @@ def breakdown(cur, reader, source, group, basis, selected, compare, where, args,
     return {"rows": rows, "total": count, "page": 1 + offset // PAGE_SIZE, "page_size": PAGE_SIZE}
 
 
-def chart(cur, reader, source, group, basis, window, granularity, where, args, measure):
+def chart(cur, reader, source, group, basis, window, granularity, where, args, measure, calculated_vat):
     key, label, key_args = group_projection(group, reader)
     bucket = {
         "daily": "usage_date",
@@ -313,7 +339,7 @@ def chart(cur, reader, source, group, basis, window, granularity, where, args, m
     if basis == "invoice":
         bucket = "CAST(CONCAT(invoice_month, '01') AS DATE)"
     rows = fetch(cur, f"""WITH cells AS (
-        SELECT {bucket} AS bucket, {key} AS group_key, MIN({label}) AS label, {sums()}
+        SELECT {bucket} AS bucket, {key} AS group_key, MIN({label}) AS label, {sums(calculated_vat)}
         FROM {TABLES[source]} WHERE {date_condition(basis)} AND {where} GROUP BY bucket, group_key
     ), top_groups AS (
         SELECT group_key FROM cells WHERE group_key NOT IN ({CHART_SPECIAL_SQL})
@@ -343,14 +369,14 @@ def chart(cur, reader, source, group, basis, window, granularity, where, args, m
             "cells": [{"bucket": row["bucket"], "group_key": row["group_key"], **money(row)} for row in rows]}
 
 
-def totals(cur, source, basis, window, where, args):
-    row = fetch(cur, f"SELECT {sums()} FROM {TABLES[source]} WHERE {date_condition(basis)} AND {where}",
+def totals(cur, source, basis, window, where, args, calculated_vat):
+    row = fetch(cur, f"SELECT {sums(calculated_vat)} FROM {TABLES[source]} WHERE {date_condition(basis)} AND {where}",
                 (*window.parameters(basis), *args))[0]
     return money(row)
 
 
-def cost_types(cur, source, basis, window, where, args):
-    rows = fetch(cur, f"""SELECT cost_type, {sums()} FROM {TABLES[source]}
+def cost_types(cur, source, basis, window, where, args, calculated_vat):
+    rows = fetch(cur, f"""SELECT cost_type, {sums(calculated_vat)} FROM {TABLES[source]}
         WHERE {date_condition(basis)} AND {where} GROUP BY cost_type ORDER BY cost_type LIMIT 65""",
                  (*window.parameters(basis), *args))
     if len(rows) > 64:
@@ -369,6 +395,10 @@ def report(cur, reader, params, now, export=False):
     currency = currency or default_currency
     today = now.date() if basis == "invoice" else pacific_date(now)
     where, args = filters_for(reader, params, currency)
+    operational_where = f"{where} AND {OPERATIONAL_COSTS}"
+    report_where = where if basis == "invoice" else operational_where
+    vat = vat_metadata(reader, basis, currency, params.get("vat", "include"))
+    calculated_vat = vat["mode"] == "calculated_uk_standard"
     validate_dimension_filters(cur, reader, params)
     bounds = history_bounds(cur, source, reader, basis, currency)
     window = selected_window(params, basis, today, bounds)
@@ -377,19 +407,19 @@ def report(cur, reader, params, now, export=False):
         raise BillingError(422, "BILLING_WINDOW_LIMIT", "The report window is too long. Select a shorter range.")
     selected_coverage = coverage(cur, source, reader, window, basis, currency, today)
     meta = {**PROVENANCE, "as_of": now, "source": source, "basis": basis, "group": group, "currency": currency,
-            "units": "micros", "coverage": selected_coverage, "measure": measure,
+            "units": "micros", "coverage": selected_coverage, "measure": measure, "vat": vat,
             "resource_scope": "reviewed_resource" if "resource" in params else "all_resources"}
-    table = breakdown(cur, reader, source, group, basis, window, comparison, where, args, params, export)
+    table = breakdown(cur, reader, source, group, basis, window, comparison, report_where, args, params, export, calculated_vat)
     comparison_payload = None
     if comparison:
         comparison_payload = {"note": note}
         for name, part in zip(("selected", "baseline"), comparison):
             comparison_payload[name] = {
                 "coverage": coverage(cur, source, reader, part, basis, currency, today),
-                "totals": totals(cur, source, basis, part, where, args),
+                "totals": totals(cur, source, basis, part, report_where, args, calculated_vat),
             }
-    selected_totals = totals(cur, source, basis, window, where, args)
-    types = cost_types(cur, source, basis, window, where, args)
+    selected_totals = totals(cur, source, basis, window, report_where, args, calculated_vat)
+    types = cost_types(cur, source, basis, window, report_where, args, calculated_vat)
     if export:
         return {**meta, "table": table, "comparison": comparison_payload, "totals": selected_totals,
                 "cost_types": types}
@@ -397,10 +427,13 @@ def report(cur, reader, params, now, export=False):
     current = month_start(today)
     current_stop = shift_month(current, 1) if basis == "invoice" else today + DAY
     month_totals = {}
+    month_where = "billing_account_id = %s AND currency = %s"
+    if basis == "usage":
+        month_where += f" AND {OPERATIONAL_COSTS}"
     for name, part in (("current", Window(current, current_stop)), ("previous", Window(shift_month(current, -1), current))):
         month_totals[name] = {"period": display_period(part, basis, today),
                               **totals(cur, "standard", basis, part,
-                                       "billing_account_id = %s AND currency = %s", (reader.account, currency))}
+                                       month_where, (reader.account, currency), calculated_vat)}
     granularity, buckets = bucket_calendar(window, basis, params.get("granularity", "auto"),
                                             params.get("preset", "current"))
     options = {value: choice_rows(cur, value, reader, source, currency, params.get(value)) for value in DIMENSIONS}
@@ -410,7 +443,7 @@ def report(cur, reader, params, now, export=False):
             "account_months": month_totals, "collection": collection_state(cur, source, now),
             "options": options, "chart": {"granularity": granularity, "buckets": buckets,
                                           **chart(cur, reader, source, group, basis, window,
-                                                  granularity, where, args, measure)}}
+                                                  granularity, operational_where, args, measure, calculated_vat)}}
 
 
 def collection(cur, reader, now):

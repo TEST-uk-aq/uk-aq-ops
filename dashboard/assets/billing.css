@@ -3,6 +3,7 @@
   gap: 16px;
   grid-column: 1 / -1;
   min-width: 0;
+  overflow-anchor: none;
 }
 
 .billing-page [hidden] { display: none !important; }
@@ -54,6 +55,8 @@
 .billing-filters label { display: grid; gap: 5px; min-width: 0; }
 .billing-filters input, .billing-filters select { min-width: 0; width: 100%; }
 .billing-form { display: grid; gap: 12px; }
+.billing-form button[aria-busy="true"] { opacity: .72; }
+.billing-form [role="status"] { min-height: 1.3em; }
 .billing-metrics > div {
   display: grid;
   gap: 4px;
