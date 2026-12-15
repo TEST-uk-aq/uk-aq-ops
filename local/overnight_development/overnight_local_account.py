@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ import threading
 import time
 
 from overnight_codex import Codex, ProtocolError
-from overnight_policy import PolicyError, rate_observation
+from overnight_policy import PolicyError, contains_secret, rate_observation
 
 
 class LocalAccountUnavailable(PolicyError):
@@ -29,6 +30,19 @@ LOCAL_FLAGS = (
     "-c", "analytics.enabled=false",
     "-c", 'shell_environment_policy.inherit="none"',
 )
+
+# These installed-protocol notifications report passive account or local status.
+# In particular, remoteControl/status/changed does not request or enable control.
+PASSIVE_NOTIFICATIONS = frozenset((
+    "account/updated", "account/rateLimits/updated", "remoteControl/status/changed",
+))
+
+
+def screened_method(value):
+    if (isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9._/-]{0,99}", value)
+            and not contains_secret(value)):
+        return value
+    return "unrecognised"
 
 
 def metadata_protocol(schema):
@@ -115,8 +129,9 @@ class LocalAccountMetadata(Codex):
             raise LocalAccountUnavailable("Local Codex requested an unsupported callback")
         if "id" in entry:
             self.responses[entry["id"]] = entry
-        elif entry.get("method") not in {"account/updated", "account/rateLimits/updated"}:
-            raise LocalAccountUnavailable("Local Codex sent non-metadata activity")
+        elif entry.get("method") not in PASSIVE_NOTIFICATIONS:
+            raise LocalAccountUnavailable(
+                f"Unexpected Codex notification: {screened_method(entry.get('method'))}")
 
 
 def local_codex_usage():
