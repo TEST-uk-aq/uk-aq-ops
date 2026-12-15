@@ -209,7 +209,7 @@ recovery_lookback_minutes = 360
 notes = "08:00 UTC BC/UV370 14-day R2 reconciliation followed by 2024-onwards diurnal publication"
 
 [jobs.uk_aq_hosted_billing_collect]
-enabled = false
+enabled = true
 cron_expr = "0 13 * * *"
 target_type = "github_workflow"
 github_repo = "TEST-uk-aq/uk-aq-ops"
