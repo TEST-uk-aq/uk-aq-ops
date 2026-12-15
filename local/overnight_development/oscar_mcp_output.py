@@ -320,6 +320,44 @@ def diagnostics(value):
 
 def codex_turns(value):
     """Bounded, newest-first diagnostics; never expose protocol text or thread/turn IDs."""
+    def structured_validation(raw):
+        value = string(raw)
+        if len(value) > 400 or CONTROL.search(value) or redact(value) != value:
+            return REDACTED
+        if value in {"$: structured JSON response is required", "$: JSON syntax is invalid"}:
+            return value
+        prefix = "Action validation: "
+        if not value.startswith(prefix):
+            return REDACTED
+        requirement = value[len(prefix):]
+        fields = (r"action|path|content|expected|name|summary|measurements|uncertainties|"
+                  r"contract_handover|next_action|start_line|end_line|find|query|batch|"
+                  r"completion_dispositions|aggregate_measurements|criterion|status|evidence|"
+                  r"resource|metric|value|unit|currency|window_start|window_end|receipt_id|"
+                  r"limitations|classification")
+        location = rf"\$(?:(?:\.(?:{fields}))|\[(?:[0-9]|1[01])\]){{0,5}}"
+        reason = (r"required field missing|additional fields are prohibited|"
+                  r"expected (?:object|array|string|null|array or null|string or null)|"
+                  r"expected an allowed value \([a-z_, ]{1,180}\)|maximum 12 items|"
+                  r"nesting exceeds the structured action schema")
+        if re.fullmatch(rf"{location}: (?:{reason})", requirement):
+            return value
+        if re.fullmatch(r"Invalid aggregate measurement (?:resource|metric|value|unit|currency|receipt|limitations)",
+                        requirement):
+            return value
+        return value if requirement in {
+            "Invalid controller action fields", "Invalid identifier",
+            "Evidence query must be bounded JSON without sensitive data",
+            "Supply up to 12 structured aggregate measurements",
+            "Unknown measurement classification",
+            "Use two comparable UTC timestamps or dates for the measurement window",
+            "The measurement window must have an earlier start",
+            "A batch requires 1 to 12 bounded local actions",
+            "Only a batch action may carry batch entries",
+            "Only retain, complete and block may carry up to 12 completion dispositions",
+            "Invalid completion disposition", "Invalid completion evidence",
+        } else REDACTED
+
     def nonnegative(raw):
         if not 0 <= integer(raw) <= 2**53 - 1:
             raise ResponseError()
@@ -356,6 +394,7 @@ def codex_turns(value):
         "error_count": nonnegative, "errors": lambda items: rows(items, error, 5),
         "tool_requests": nonnegative,
         "structured_output": literal(r"valid|invalid"),
+        "structured_validation": structured_validation,
         "action": nullable(literal(r"list|search|read|write|edit|delete|check|shared_findings|evidence|"
                                    r"batch|operation|retain|complete|revert|continue|block")),
         "action_outcome": literal(r"finished|failed|interrupted"),

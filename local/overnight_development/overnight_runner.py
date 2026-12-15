@@ -1,5 +1,5 @@
 """Resumable development loop. Only the controller can admit actions and spend authority."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -575,20 +575,22 @@ class Runner:
 
     def record_task(self, task, status, detail):
         note = bounded_finding(detail, 1000)
-        self.store.update("UPDATE tasks SET status=?,note=?,active_turn=NULL WHERE run=? AND id=?",
-                          status, note, self.id, task["id"])
-        if status in {"blocked", "failed"}:
-            # A terminal task must not leave its current experiment in progress.
-            # Keep earlier findings and any validated working-tree edits intact.
-            row = self.store.one("SELECT detail FROM experiments WHERE run=? AND task=? AND number=? "
-                                 "AND status='in_progress'", self.id, task["id"], task["experiment"])
-            if row is not None:
-                findings = json.loads(row["detail"] or "{}")
-                findings.setdefault("summary", note)
-                self.store.update("UPDATE experiments SET status=?,detail=?,finished=? "
-                                  "WHERE run=? AND task=? AND number=? AND status='in_progress'",
-                                  status, canonical(findings), time.time(), self.id, task["id"], task["experiment"])
-        self.store.event(self.id, status, f'{task["id"]}: {detail}')
+        # Reuse finish_experiment's transaction when present; otherwise commit the
+        # task and experiment terminal states together.
+        with nullcontext() if self.store.db.in_transaction else self.store.tx():
+            self.store.update("UPDATE tasks SET status=?,note=?,active_turn=NULL WHERE run=? AND id=?",
+                              status, note, self.id, task["id"])
+            if status in {"blocked", "failed"}:
+                # Keep earlier findings and any validated working-tree edits intact.
+                row = self.store.one("SELECT detail FROM experiments WHERE run=? AND task=? AND number=? "
+                                     "AND status='in_progress'", self.id, task["id"], task["experiment"])
+                if row is not None:
+                    findings = json.loads(row["detail"] or "{}")
+                    findings.setdefault("summary", note)
+                    self.store.update("UPDATE experiments SET status=?,detail=?,finished=? "
+                                      "WHERE run=? AND task=? AND number=? AND status='in_progress'",
+                                      status, canonical(findings), time.time(), self.id, task["id"], task["experiment"])
+            self.store.event(self.id, status, f'{task["id"]}: {detail}')
         self.log.log(f'{task["id"]} {status}: {detail}')
 
     def prepare_task(self, task):
@@ -599,7 +601,8 @@ class Runner:
         previous = self.store.one("SELECT id,status FROM tasks WHERE run=? AND repo=? AND id<>? "
                                   "AND status IN ('blocked','failed') AND EXISTS "
                                   "(SELECT 1 FROM snapshots s JOIN experiments e ON e.run=s.run AND e.task=s.task AND e.number=s.experiment "
-                                  "WHERE s.run=tasks.run AND s.task=tasks.id AND e.status IN ('in_progress','blocked'))",
+                                  "WHERE s.run=tasks.run AND s.task=tasks.id "
+                                  "AND e.status IN ('in_progress','blocked','failed'))",
                                   self.id, task["repo"], task["id"])
         if previous and self.mode == "overnight":
             raise PolicyError(f'Unresolved workspace from task {previous["id"]}; continue another repository')
