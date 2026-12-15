@@ -165,6 +165,14 @@ luna usage-status
 luna promotion-check --request "$luna_settings/promotion-report.json"
 ```
 
+For a live, compact account allowance report on the full-controller Pro, run:
+
+```sh
+luna codex-usage
+```
+
+This standalone CLI command uses the existing private operator configuration, pinned dedicated Codex account, app-server rate-limit reader and execution/authentication locks. It displays the remaining percentages for the five-hour and weekly windows and the exact reset date and time in Europe/London (GMT or BST). Unknown windows are reported as unavailable with a non-zero exit status. A busy executor or unavailable account prevents a live read; no stale value is substituted, no account fallback or model turn is permitted, and the toolbox/client Air cannot run the command locally.
+
 Usage status uses stored observations and the existing accounting ledger. It can report stale or unavailable observations without opening the authentication vault. Executor token snapshots remain partial without final usage receipts. An account-level percentage can include other activity.
 
 ## Acceptance and rollback

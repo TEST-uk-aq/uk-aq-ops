@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """UK AQ Overnight Development System operator and Oscar command interface."""
 import argparse
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from uuid import uuid4
 from overnight_codex import Codex, ProtocolError, protocol_label
 from overnight_checkout import direct_diff, direct_report
 from overnight_isolation import verify_isolation
-from overnight_policy import (PolicyError, clean, integer, keys, load_json, private_dir, rate_observation,
+from overnight_policy import (LONDON, PolicyError, clean, integer, keys, load_json, private_dir, rate_observation,
                               slug, start_epoch, text, validate_config, validate_manifest)
 from overnight_runner import Runner
 from overnight_proposals import propose, summary as proposal_summary
@@ -35,6 +36,20 @@ from overnight_registration import (apply as apply_registration, refresh as refr
 
 def json_output(value):
     print(json.dumps(value, indent=2, ensure_ascii=True), flush=True)
+
+
+def print_codex_usage(observation):
+    complete = True
+    for name, label in (("five_hour", "5-hour"), ("weekly", "Weekly")):
+        window = (observation or {}).get(name)
+        if window is None:
+            print(f"{label}: unavailable (reset unknown)")
+            complete = False
+            continue
+        remaining = f'{window["remaining"]:.2f}'.rstrip("0").rstrip(".")
+        reset = datetime.fromtimestamp(window["reset_epoch"], LONDON)
+        print(f"{label}: {remaining}% remaining | resets {reset:%a %d %b %Y, %H:%M:%S %Z}")
+    return 0 if complete else 1
 
 
 def launcher(store, run_id, *, background, caffeinate):
@@ -332,6 +347,7 @@ def parser():
     rollback_reg.add_argument("--backup-sha256", required=True)
     rollback_reg.add_argument("--catalogue-sha256", required=True)
     commands.add_parser("boundary", help="run the offline macOS isolation probe")
+    commands.add_parser("codex-usage", help="read live dedicated Codex allowance and London reset times (Pro only)")
     protocol = commands.add_parser("protocol", help="check private app-server and read account metadata without a model turn")
     protocol.add_argument("--config", required=True, type=Path)
     protocol.add_argument("--bucket")
@@ -456,6 +472,13 @@ def main():
         if args.command == "boundary":
             json_output(verify_isolation(root))
             return 0
+        if args.command == "codex-usage":
+            config = validate_config(Operator(args.operator).controller_config(), root)
+            with lock(private_dir(Path(config["codex_home"])) / "overnight.lock"):
+                with Codex(config, root, lambda: None) as codex:
+                    observation = rate_observation(codex.call("account/rateLimits/read", timeout=12),
+                                                   "codex", time.time())
+                    return print_codex_usage(observation)
         if args.command == "protocol":
             config = validate_config(load_json(args.config), root)
             if (args.login_if_missing or args.reauthenticate) and "codex_account_sha256" not in config:
