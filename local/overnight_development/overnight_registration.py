@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 
 from overnight_checkout import checkout_lock
@@ -14,6 +15,7 @@ from overnight_state import LockBusy, lock
 from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, is_safe, safe_source_name
 
 MAX_INVENTORY_FILES = 12000
+MAX_REGISTRATION_TEXT_BYTES = 128_000_000
 EXCLUDED = {".git", ".venv", "venv", "node_modules", "dist", "build", "generated", "__pycache__",
             "archive", "archives", "logs", "coverage", ".cache", ".wrangler", ".terraform"}
 TEST_IDENTITIES = {
@@ -263,20 +265,53 @@ def inspect_checkout(ident, spec, root, git):
         return {"id": ident, "status": "unavailable", "reason": "checkout has no committed HEAD"}
     source_entry = {"review": {"revision": head["head"], "paths": []}}
     source = RepoSource(git, ident, source_entry, spec["read"], {})
-    tracked = set(git.tree(head["head"])) | set(git.index())
+    committed = source.entries("head")
+    index_entries = source.index
+    tracked = set(committed) | set(index_entries)
     scoped_tracked = {name for name in tracked if is_safe(name) and source.allow(name)}
     if len(scoped_tracked) > MAX_INVENTORY_FILES:
         raise PolicyError("Registration scope exceeds its bounded tracked file inventory")
     work = scope_files(root, spec["read"])
-    dirty_files = {}
-    # Registration cannot approve untracked files. Only the existing exact,
-    # independently reviewed untracked capability may expose their contents.
+    dirty_files, observed, excluded = {}, {}, {}
+    text_bytes = 0
+
+    def observe(name):
+        # Compare bounded screened local reads with existing Git object IDs,
+        # without launching cat-file for each unchanged tracked object.
+        blob = source.working_file(name)
+        if blob.state == "unavailable":
+            raise PolicyError("A tracked source could not be safely observed")
+        if blob.state == "present":
+            oid = hashlib.sha1(f"blob {len(blob.data)}".encode() + bytes(1) + blob.data,
+                               usedforsecurity=False).hexdigest()
+            identity = (blob.mode, "blob", oid)
+        else:
+            identity = None
+        return blob, identity
+
     for name in sorted(scoped_tracked):
-        base, index, current = (source.file(endpoint, name) for endpoint in ("head", "index", "worktree"))
-        if (base.state, base.digest, base.mode) != (index.state, index.digest, index.mode) or \
-                (index.state, index.digest, index.mode) != (current.state, current.digest, current.mode):
-            dirty_files[name] = {endpoint: [blob.state, blob.digest, blob.mode]
-                                 for endpoint, blob in (("head", base), ("index", index), ("worktree", current))}
+        if name in index_entries and index_entries[name] is None:
+            raise PolicyError("A scoped index entry is conflicted")
+        base, index = committed.get(name), index_entries.get(name)
+        blob, current = observe(name)
+        text_bytes += len(blob.data or b"")
+        if text_bytes > MAX_REGISTRATION_TEXT_BYTES:
+            raise PolicyError("Registration exceeds its screened text byte budget")
+        observed[name] = (blob.state, blob.mode, blob.size, blob.proof, current)
+        if blob.state not in {"present", "missing"}:
+            # Withheld content and fingerprints must not enter the proposal.
+            excluded[blob.state] = excluded.get(blob.state, 0) + 1
+            continue
+        if base != index or index != current:
+            dirty_files[name] = {"head": base, "index": index,
+                                 "worktree": [blob.state, blob.digest, blob.mode]}
+
+    # Re-observe local evidence to detect changes during review. Do not
+    # retain file bodies or disclose excluded material's internal proof.
+    for name, prior in observed.items():
+        blob, current = observe(name)
+        if prior != (blob.state, blob.mode, blob.size, blob.proof, current):
+            raise PolicyError("Tracked source changed during registration")
     instructions = instruction_identities(root, spec["read"])
     source.entry["review"]["paths"] = sorted(instructions)
     source.instructions(sorted(scoped_tracked | work))
@@ -287,6 +322,7 @@ def inspect_checkout(ident, spec, root, git):
             "status": "reviewable", "head": head["head"], "branch": head["branch"],
             "index": head["index"], "dirty_source_files": len(dirty_files),
             "untracked_source_files_excluded": len(work - tracked),
+            "tracked_nontext_or_unsafe_excluded": excluded,
             "dirty_files_sha256": digest(dirty_files), "dirty_file_identities": dirty_files,
             "instruction_files": instructions,
             "root_identity": [root_stat.st_dev, root_stat.st_ino], "git_identity": [git_stat.st_dev, git_stat.st_ino],
@@ -323,14 +359,32 @@ def inspect_all(local_path, policy_path, state):
             raise PolicyError("Use an exact optional committed-source registration")
     rows = []
     for ident, spec in policy["repositories"].items():
+        print(f"Registration: inspecting {ident}", file=sys.stderr, flush=True)
         try:
             row = inspect_test(ident, spec, local, policy, state)
         except LockBusy:
             row = {"id": ident, "status": "busy", "reason": "controller checkout reservation is active"}
-        except (PolicyError, OSError, ValueError, RuntimeError):
-            row = {"id": ident, "status": "blocked", "reason": "local identity or bounded scope validation failed"}
+        except (PolicyError, OSError, ValueError, RuntimeError) as exc:
+            safe_reasons = {
+                "Registration exceeds its screened text byte budget",
+                "Registration scope exceeds its bounded tracked file inventory",
+                "Registration scope exceeds its bounded file inventory",
+                "Registration scope exceeds its bounded inventory limit",
+                "A tracked source could not be safely observed",
+                "A scoped index entry is conflicted",
+                "Tracked source changed during registration",
+                "Applicable local instructions drifted from their reviewed revision",
+                "Applicable local instructions require operator review",
+                "Local Git output exceeded the bounded metadata limit",
+                "Local source origin differs from the registered repository identity",
+                "A reviewed source path is missing or unsafe",
+                "HEAD or the index changed during the observation",
+            }
+            reason = str(exc) if isinstance(exc, PolicyError) and str(exc) in safe_reasons else "local identity or bounded scope validation failed"
+            row = {"id": ident, "status": "blocked", "reason": reason}
         rows.append(row)
     docs = policy["authoritative_docs"]
+    print("Registration: inspecting committed TEST System Docs", file=sys.stderr, flush=True)
     try:
         docs_row = inspect_test(docs["id"], {**docs, "read": ["system_docs"]}, local, policy, state)
     except LockBusy:
