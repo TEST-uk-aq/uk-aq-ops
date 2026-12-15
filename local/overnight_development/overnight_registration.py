@@ -12,7 +12,7 @@ import tempfile
 from overnight_checkout import checkout_lock
 from overnight_policy import PolicyError, canonical, outside_sync
 from overnight_state import LockBusy, lock
-from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, is_safe, safe_source_name
+from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, is_safe, permitted_source, safe_source_name
 
 MAX_INVENTORY_FILES = 12000
 MAX_REGISTRATION_TEXT_BYTES = 128_000_000
@@ -142,7 +142,7 @@ def load_policy(path):
             raise PolicyError("The local source identity is outside the registered TEST repository catalogue")
         if ident in {"uk-aq-naei-data", "uk-aq-sensors-ingest"} and entry.get("verified") is not False:
             raise PolicyError("NAEI Data and Sensors Ingest remain unavailable until separately reviewed")
-        if set(entry["write_eligible"]) - set(entry["read"]):
+        if any(not permitted_source(path, entry["read"]) for path in entry["write_eligible"]):
             raise PolicyError("Write eligibility must be within the reviewed read scope")
         for path in (*entry["read"], *entry["write_eligible"]):
             if safe_source_name(path).as_posix() != path:
@@ -443,6 +443,7 @@ def status(local_path, policy_path, state, repository=None, *, inventory=False):
                 expected_write = (spec["write_eligible"] if selection.get("archive_enabled") is True else [])
                 permission_ok = (entry["policy"].get("read") == spec["read"]
                                  and entry["policy"].get("write") == expected_write
+                                 and entry.get("local_checkout", {}).get("archive_writes") is selection.get("archive_enabled")
                                  and expected.get("owner") == spec["owner"]
                                  and expected.get("repository") == spec["repository"])
             needs_review = not (identity_ok and permission_ok
@@ -542,10 +543,11 @@ def apply(local_path, policy_path, state, review_path, sha256):
             catalogue["local_system_docs"] = root
             catalogue["defaults"]["docs_revision"] = row["head"]
             continue
-        entry = {"local_checkout": {"root": root},
+        archive_enabled = local["registrations"].get(row["id"], {}).get("archive_enabled") is True
+        entry = {"local_checkout": {"root": root, "archive_writes": archive_enabled},
                  "review": {"revision": row["head"], "paths": sorted(row["instruction_files"])},
                  "policy": {"read": spec["read"],
-                            "write": spec["write_eligible"] if local["registrations"].get(row["id"], {}).get("archive_enabled") is True else []},
+                            "write": spec["write_eligible"] if archive_enabled else []},
                  "registration": {"environment": "TEST", "owner": spec["owner"],
                                   "repository": spec["repository"], "write_eligible": spec["write_eligible"],
                                   "root_identity": row["root_identity"], "git_identity": row["git_identity"],

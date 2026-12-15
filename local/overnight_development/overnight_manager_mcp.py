@@ -230,7 +230,7 @@ class Binding:
                                     spawn_background, caffeinate=False, automatic_client=self.client)
                 return {"job": params["job"], "approval_mode": "automatic_bounded", **result}
             if name == "job_handover":
-                from overnight_delegation_baseline import observe
+                from overnight_delegation_baseline import observe, recorded_result, verify_recorded_observation
                 job = self.job(store, params["job"])
                 if not job["run"]:
                     raise PolicyError("The exact job has not started")
@@ -242,12 +242,15 @@ class Binding:
                 repo = manifest["tasks"][0]["repo"]
                 writes = manifest["repos"][repo]["write"]
                 reads = sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
-                baseline = observe(Operator(self.operator), repo, writes, reads)
+                recorded = recorded_result(store, run)
+                baseline = observe(Operator(self.operator), repo, writes, reads,
+                                   recorded_archives=recorded["archives"])
+                verify_recorded_observation(recorded, baseline)
                 if params.get("baseline_digest"):
                     if params["baseline_digest"] != baseline["digest"]:
                         raise PolicyError("Pro working tree changed before exact handover verification")
                     return {"job": params["job"], "status": "matched"}
-                return {"job": params["job"], "baseline": baseline,
+                return {"job": params["job"], "baseline": baseline, "recorded_result": recorded,
                         "report": direct_report(store, job["run"])}
             if name == "prepare_receipt":
                 raise PolicyError("Remote preparation receipts are available only through the Air binding")

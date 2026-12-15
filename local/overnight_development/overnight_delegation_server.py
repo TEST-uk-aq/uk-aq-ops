@@ -11,7 +11,7 @@ import sys
 from overnight import spawn_background
 from overnight_checkout import direct_report
 from overnight_delegation import MARKER, MAX_FRAME, REMOTE
-from overnight_delegation_baseline import observe
+from overnight_delegation_baseline import observe, recorded_result, verify_recorded_observation
 from overnight_manager_mcp import Binding, DaytimeRequest
 from overnight_policy import PolicyError, clean, fingerprint, private_dir
 from overnight_preparation import Operator, launch_run, prepare_run, read_object
@@ -85,8 +85,11 @@ def dispatch(store, binding, method, arguments):
         repo = manifest["tasks"][0]["repo"]
         writes = manifest["repos"][repo]["write"]
         reads = sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
-        baseline = observe(operator, repo, writes, reads)
+        recorded = recorded_result(store, run)
+        baseline = observe(operator, repo, writes, reads, recorded_archives=recorded["archives"])
+        verify_recorded_observation(recorded, baseline)
         return {"job": job, "run": row["run"], "baseline": baseline,
+                "recorded_result": recorded,
                 "report": direct_report(store, row["run"])}
     return binding.call(method, arguments)
 

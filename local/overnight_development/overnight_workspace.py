@@ -40,9 +40,11 @@ def safe_name(path, *, write=False):
             raise PolicyError("Protected instructions or execution entry point")
 
 
-def archive_eligible(path):
+def archive_eligible(path, repository=None):
     source_like = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh",
                    ".sql", ".rs", ".go", ".rb", ".java", ".c", ".cpp", ".swift"}
+    if repository == "uk-aq-website":
+        source_like.update((".html", ".css"))
     return path.suffix.lower() in source_like and not any(
         part.casefold().startswith(("test", "fixture", "docs", "generated")) for part in path.parts)
 
@@ -155,7 +157,7 @@ class Workspace:
     def archive(self, path, before, mode):
         if before is None or self.run["manifest"]["mode"] == "local":
             return
-        if not archive_eligible(path):
+        if not archive_eligible(path, self.task["repo"]):
             return
         # The archive is written by the controller using the exact repository-relative path.
         archive = f'archive/{datetime.now(LONDON).date().isoformat()}/{path.as_posix()}'

@@ -45,6 +45,23 @@ def source_paths(values, *, write=False, empty=False):
     return sorted(paths)
 
 
+def website_archive_workflow(name, repository):
+    path = relative(name)
+    return (repository == "uk-aq-website" and len(path.parts) == 3
+            and path.parts[:2] == (".github", "workflows")
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.ya?ml", path.name) is not None)
+
+
+def archive_relative(name, repository, day):
+    path = relative(name)
+    destination = f"workflows/{path.name}" if website_archive_workflow(name, repository) else name
+    return relative(f"archive/{day}/{destination}")
+
+
+def actual_repository(repository):
+    return "TEST-uk-aq.github.io" if repository == "uk-aq-website" else repository
+
+
 @contextmanager
 def parent_fd(root, path, *, create=False, identity=None):
     # Each step is anchored to a descriptor; symlink swaps cannot redirect a write.
@@ -263,7 +280,22 @@ def register(catalogue, config, repo):
     keys(local, ("root", "archive_writes"), ("archive_exempt", "archive_required"))
     if type(local["archive_writes"]) is not bool:
         raise PolicyError("Archive writes require explicit local enablement")
-    identity = checkout_identity(local["root"], config["test_owner"], repo)
+    registered = (catalogue.get("toolbox", {}).get("resolved_catalogue", {})
+                  .get("repositories", {}).get(repo, {}))
+    record = registered.get("registration")
+    actual = actual_repository(repo)
+    if record:
+        if (record.get("environment") != "TEST" or record.get("owner") != config["test_owner"]
+                or record.get("repository") != actual
+                or registered.get("local_checkout", {}).get("root") != local["root"]):
+            raise PolicyError("Registered TEST checkout identity differs from the direct catalogue")
+    identity = checkout_identity(local["root"], config["test_owner"], actual)
+    if record:
+        root, root_identity = identity
+        git_info = (root / ".git").stat()
+        if (record.get("root_identity") != root_identity or
+                record.get("git_identity") != [git_info.st_dev, git_info.st_ino]):
+            raise PolicyError("Registered TEST checkout directory identity changed")
     return entry, local, *identity
 
 
@@ -313,6 +345,9 @@ def prepare_checkout(catalogue, config, repo, request):
         raise PolicyError("System Docs advanced during proposal preparation")
     staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in staged_entries.items()}
     return {"root": str(path), "identity": identity, **header, "staged": staged,
+            "registered_repository": (catalogue.get("toolbox", {}).get("resolved_catalogue", {})
+                                      .get("repositories", {}).get(repo, {}).get("registration", {})
+                                      .get("repository", actual_repository(repo))),
             "files": baseline, "instructions": applicable,
             "instruction_revision": header["head"],
             "archive_exempt": source_paths(local.get("archive_exempt", []), empty=True),
@@ -325,7 +360,8 @@ def validate_checkout(run, *, snapshots=()):
     manifest, config = run["manifest"], run["config"]
     direct = manifest["direct_checkout"]
     repo = manifest["tasks"][0]["repo"]
-    root, identity = checkout_identity(direct["root"], config["test_owner"], repo)
+    root, identity = checkout_identity(direct["root"], config["test_owner"],
+                                       direct.get("registered_repository", actual_repository(repo)))
     header = checkout_header(root, identity)
     changed = (header != {key: direct[key] for key in ("head", "head_ref", "index")}
                if "staged" not in direct else
@@ -359,14 +395,16 @@ def validate_checkout(run, *, snapshots=()):
     return root
 
 
-def archive_one(store, root, identity, name, *, action, exempt, required=(), provenance=None, expected=None):
-    path = source_path(name, write=True)
-    if name in exempt or (name not in required and not archive_eligible(path)):
+def archive_one(store, root, identity, name, *, action, exempt, required=(), provenance=None,
+                expected=None, repository=None):
+    workflow = website_archive_workflow(name, repository)
+    path = source_path(name, write=not workflow)
+    if name in exempt or (name not in required and not workflow and not archive_eligible(path, repository)):
         return {"path": name, "status": "exempt"}
     data, mode = read_at(root, path, identity=identity)
     screened_source(data)
     day = datetime.now(LONDON).date().isoformat()
-    archive = relative(f"archive/{day}/{name}")
+    archive = archive_relative(name, repository, day)
     base = {"path": name, "archive": str(archive), "date_london": day}
     digest = content_digest(data)
     base["source_sha256"] = digest
@@ -400,7 +438,8 @@ def archive_one(store, root, identity, name, *, action, exempt, required=(), pro
             try:
                 os.link(temp, archive.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             except FileExistsError:
-                return archive_one(store, root, identity, name, action="status", exempt=exempt, required=required, expected=digest)
+                return archive_one(store, root, identity, name, action="status", exempt=exempt,
+                                   required=required, expected=digest, repository=repository)
         finally:
             try:
                 os.unlink(temp, dir_fd=fd)
@@ -430,7 +469,9 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
     else:
         entry, root, identity = source.entry, source.git.root, list(source.git.identity)
         local = entry["local_checkout"]
-    paths = source_paths(files, write=True)
+    paths = source_paths(files)
+    for name in paths:
+        source_path(name, write=not website_archive_workflow(name, repo))
     expected = expected or {}
     keys(expected, (), tuple(paths))
     if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in expected.values()):
@@ -451,28 +492,33 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
         for name in paths:
             tick()
             try:
-                needed = (archive_eligible(relative(name)) or name in required) and name not in exempt
+                workflow = website_archive_workflow(name, repo)
+                needed = (archive_eligible(relative(name), repo) or workflow or name in required) and name not in exempt
                 if action == "ensure":
                     instructions(root, identity, entry["review"], [name], archive=True, current=True)
                     observed = archive_one(store, root, identity, name, action="status", exempt=exempt,
-                                           required=required)
+                                           required=required, repository=repo)
                     if observed["status"] in ("reused", "exempt") and (observed["status"] == "reused" or not needed):
                         rows.append(observed)
                         continue
                     heads, indexed = blob_index(root, [name])
-                    if name not in heads and (name not in indexed or indexed[name][0] in (b"100644", b"100755")):
-                        rows.append({"path": name, "status": "exempt", "reason": "no_prior_source"})
-                        continue
-                    data, _ = read_at(root, source_path(name, write=True), identity=identity)
+                    data, _ = read_at(root, source_path(name, write=not workflow), identity=identity)
                     if data is None:
+                        if name not in heads and name not in indexed:
+                            rows.append({"path": name, "status": "exempt", "reason": "no_prior_source"})
+                            continue
                         raise PolicyError("Established pre-change source bytes are unavailable")
+                    if name not in heads and name not in indexed:
+                        rows.append({"path": name, "status": "uncertain",
+                                     "reason": "untracked_pre_change_bytes_require_review"})
+                        continue
                     if baseline_files(root, identity, [name])[name]["dirty"]:
                         rows.append({"path": name, "status": "uncertain",
                                      "reason": "pre_change_bytes_require_review"})
                         continue
                     rows.append(archive_one(store, root, identity, name, action="prepare", exempt=exempt,
                                             required=required, provenance="matches_local_head_and_index",
-                                            expected=content_digest(data)))
+                                            expected=content_digest(data), repository=repo))
                     continue
                 before = expected.get(name)
                 clean_baseline = False
@@ -491,7 +537,8 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                 provenance = ("operator_reviewed_pre_change" if name in expected else
                               "matches_local_head_and_index" if clean_baseline else None)
                 rows.append(archive_one(store, root, identity, name, action=action, exempt=exempt,
-                                        required=required, provenance=provenance, expected=before))
+                                        required=required, provenance=provenance, expected=before,
+                                        repository=repo))
             except (PolicyError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
                 rows.append({"path": name, "status": "blocked",
                              "reason": str(exc) if isinstance(exc, PolicyError) else "unsafe_or_unreadable_file"})
@@ -559,7 +606,8 @@ class DirectWorkspace(Workspace):
         pin = self.direct["files"][name]
         receipt = archive_one(self.store, self.path, self.direct["identity"], name, action=action,
                               exempt=self.direct["archive_exempt"], required=self.direct["archive_required"],
-                              expected=expected, provenance=None if pin["dirty"] else "reviewed_checkout_baseline")
+                              expected=expected, provenance=None if pin["dirty"] else "reviewed_checkout_baseline",
+                              repository=self.task["repo"])
         if action == "prepare":
             self.store.event(self.run["id"], "direct_archive", canonical(receipt))
         return receipt

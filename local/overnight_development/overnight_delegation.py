@@ -12,7 +12,7 @@ import select
 import subprocess
 import time
 
-from overnight_delegation_baseline import compare, observe
+from overnight_delegation_baseline import compare, observe, verify_recorded_observation
 from overnight_policy import PolicyError, fingerprint
 from overnight_preparation import read_object
 
@@ -147,7 +147,11 @@ class DelegationClient:
     def handover(self, job, request):
         remote = self.call("handover", {"job": job})
         task = request["objectives"][0]["free_form"]["task"]
-        local = observe(self.operator, task["repo"], request["files"], request.get("read_files", []))
+        recorded = remote["recorded_result"]
+        local = observe(self.operator, task["repo"], request["files"], request.get("read_files", []),
+                        recorded_archives=recorded["archives"])
         match = compare(local, remote["baseline"])
+        if match["status"] == "matched":
+            verify_recorded_observation(recorded, local)
         return {"job": job, "sync": match, "pro_report": remote["report"],
                 "execution_host": "pro", "route": remote["route"]}

@@ -238,7 +238,14 @@ class Toolbox:
             raise PolicyError("Use local archive_ensure for routine toolbox-client first-copy archiving")
         repo, files = request["repository"], request["files"]
         entry, settings = self.registered(repo)
-        git = LocalGit(entry["local_checkout"]["root"], self.store.root, self.config["test_owner"], repo, self.tick)
+        registration = entry.get("registration", {})
+        if registration.get("environment") != "TEST" or not registration.get("owner") or not registration.get("repository"):
+            raise Unavailable("Archive source lacks reviewed TEST repository identity")
+        git = LocalGit(entry["local_checkout"]["root"], self.store.root,
+                       registration["owner"], registration["repository"], self.tick)
+        if (registration.get("root_identity") != list(git.identity) or
+                registration.get("git_identity") != list(git.git_identity)):
+            raise Drift("Registered archive checkout identity changed")
         source = RepoSource(git, repo, entry, entry["policy"]["write"], settings)
         return archive_operation(self.store, self.operator, repo, files, action, request.get("expected"),
                                  source=source, tick=self.tick, mirror=self.job_resolver is None)

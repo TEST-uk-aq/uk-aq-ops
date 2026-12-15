@@ -4,12 +4,14 @@ No raw Git index file or machine path is transferred. Only selected files and
 their staged object IDs, modes, instruction authority and first-copy archives
 are compared. The observation is repeated before automatic admission.
 """
-from datetime import datetime
+from datetime import date, datetime
+import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from overnight_checkout import (baseline_files, blob_index, checkout_header, checkout_identity,
-                                git, instructions, read_at, source_paths)
+from overnight_checkout import (archive_relative, baseline_files, blob_index, checkout_header,
+                                checkout_identity, git, instructions, read_at,
+                                source_paths, validate_checkout, website_archive_workflow)
 from overnight_policy import PolicyError, content_digest, fingerprint
 from overnight_workspace import archive_eligible
 from overnight_workspace import permitted
@@ -22,31 +24,45 @@ def _roots(operator, repo):
     docs = resolved.get("system_docs")
     if not entry or not docs or entry.get("registration", {}).get("environment") != "TEST":
         raise PolicyError("Both logical TEST checkout and System Docs must be registered")
-    return entry, docs["root"]
+    return entry, docs
 
 
-def observe(operator, repo, writes, read_files):
+def observe(operator, repo, writes, read_files, *, recorded_archives=None):
     writes = source_paths(writes, write=True, empty=True)
     selected = sorted(set(writes) | set(source_paths(read_files, empty=True)))
     if len(selected) > 40 or not selected:
         raise PolicyError("Select up to 40 exact shared source paths")
-    entry, docs_text = _roots(operator, repo)
+    entry, docs_entry = _roots(operator, repo)
     if (any(not permitted(Path(name), entry["policy"]["read"]) for name in selected)
             or any(not permitted(Path(name), entry["registration"]["write_eligible"]) for name in writes)):
         raise PolicyError("Shared baseline exceeds the reviewed TEST registration ceiling")
     root_text = entry["local_checkout"]["root"]
-    root, identity = checkout_identity(root_text, "TEST-uk-aq", repo)
-    docs, _ = checkout_identity(docs_text, "TEST-uk-aq", "uk-aq-system-docs")
+    registration = entry["registration"]
+    root, identity = checkout_identity(root_text, registration["owner"], registration["repository"])
+    git_info = (root / ".git").stat()
+    if (registration.get("root_identity") != identity or
+            registration.get("git_identity") != [git_info.st_dev, git_info.st_ino]):
+        raise PolicyError("Registered TEST checkout directory identity changed")
+    docs, _ = checkout_identity(docs_entry["root"], docs_entry["owner"], docs_entry["repository"])
     before = checkout_header(root, identity)
     _, staged = blob_index(root, selected)
     files = baseline_files(root, identity, selected)
     authority = instructions(root, identity, {"revision": before["head"], "paths": []}, selected, current=True)
     docs_head = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     day = datetime.now(ZoneInfo("Europe/London")).date().isoformat()
+    recorded_archives = recorded_archives or {}
+    if set(recorded_archives) - set(writes):
+        raise PolicyError("Recorded archive scope differs from the selected TEST files")
     archives = {}
     for name in writes:
-        if archive_eligible(Path(name)):
-            body, mode = read_at(root, Path(f"archive/{day}/{name}"), identity=identity)
+        if archive_eligible(Path(name), repo) or website_archive_workflow(name, repo) or name in recorded_archives:
+            selected_day = recorded_archives.get(name, {}).get("date_london", day)
+            try:
+                if date.fromisoformat(selected_day).isoformat() != selected_day:
+                    raise ValueError()
+            except (TypeError, ValueError):
+                raise PolicyError("Recorded archive date is invalid") from None
+            body, mode = read_at(root, archive_relative(name, repo, selected_day), identity=identity)
             archives[name] = {"sha256": content_digest(body), "mode": mode}
     if checkout_header(root, identity) != before:
         raise PolicyError("Shared checkout changed during logical baseline observation")
@@ -66,3 +82,61 @@ def compare(left, right):
     mismatches = [name for name in fields if left.get(name) != right.get(name)]
     return {"status": "matched" if not mismatches else "mismatch", "mismatched_fields": mismatches,
             "left_digest": left.get("digest"), "right_digest": right.get("digest")}
+
+
+def recorded_result(store, run):
+    """Bind handover to the Pro's durable broker result, not two later observations."""
+    direct = run["manifest"]["direct_checkout"]
+    rows = store.rows("SELECT path,expected,pending,mode FROM snapshots WHERE run=?", run["id"])
+    if any(row["pending"] is not None or row["path"] not in direct["files"] for row in rows):
+        raise PolicyError("Delegated source write remains unresolved")
+    if len({row["path"] for row in rows}) != len(rows):
+        raise PolicyError("Delegated result has multiple source snapshots for one path")
+    validate_checkout(run, snapshots=rows)
+    snapshots = {row["path"]: row for row in rows}
+    files = {}
+    for name, pin in direct["files"].items():
+        row = snapshots.get(name)
+        digest = row["expected"] if row else pin["sha256"]
+        files[name] = {"sha256": digest,
+                       "mode": None if digest == "missing" else (row["mode"] or 0o600) if row else pin["mode"]}
+    archives = {}
+    for item in store.rows("SELECT message FROM events WHERE run=? AND kind='direct_archive' ORDER BY id", run["id"]):
+        receipt = json.loads(item["message"])
+        name = receipt.get("path")
+        if name not in direct["files"] or receipt.get("status") not in ("created", "reused", "exempt"):
+            raise PolicyError("Recorded delegated archive outcome is incomplete")
+        if receipt["status"] == "exempt":
+            continue
+        day = receipt.get("date_london")
+        if (not isinstance(day, str) or date.fromisoformat(day).isoformat() != day or
+                receipt.get("archive") != str(archive_relative(name, run["manifest"]["tasks"][0]["repo"], day))):
+            raise PolicyError("Recorded delegated archive path is invalid")
+        digest = receipt.get("archive_sha256")
+        if not isinstance(digest, str) or len(digest) != 64:
+            raise PolicyError("Recorded delegated archive identity is incomplete")
+        prior = archives.get(name)
+        if prior and prior["sha256"] != digest:
+            raise PolicyError("Recorded delegated first-copy archive identities conflict")
+        archives[name] = {"date_london": day, "sha256": digest,
+                          "first_copy_evidence": receipt.get("first_copy_evidence", "unknown")}
+    repo = run["manifest"]["tasks"][0]["repo"]
+    for name, pin in direct["files"].items():
+        if (name in snapshots and pin["sha256"] != "missing"
+                and name not in direct["archive_exempt"]
+                and (archive_eligible(Path(name), repo) or name in direct["archive_required"])
+                and name not in archives):
+            raise PolicyError("Recorded delegated source change has no required first-copy archive")
+    return {"files": files, "archives": archives}
+
+
+def verify_recorded_observation(result, baseline):
+    if set(result["files"]) != set(baseline["files"]):
+        raise PolicyError("Handover scope differs from the recorded job")
+    for name, expected in result["files"].items():
+        actual = baseline["files"][name]
+        if (actual["sha256"], actual["mode"]) != (expected["sha256"], expected["mode"]):
+            raise PolicyError("Handover source differs from the recorded job result")
+    for name, expected in result["archives"].items():
+        if baseline["archives"].get(name, {}).get("sha256") != expected["sha256"]:
+            raise PolicyError("Handover archive differs from the recorded job receipt")
