@@ -156,6 +156,20 @@ def validate_version(target):
     return marker
 
 
+def installation_step(stage, argv, timeout):
+    # Do not expose package-manager output or credential-bearing configuration.
+    print(f"Luna installer: {stage}", file=sys.stderr, flush=True)
+    try:
+        subprocess.run(argv, check=True, timeout=timeout, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as exc:
+        raise InstallError(f"{stage} failed (exit {exc.returncode})") from None
+    except subprocess.TimeoutExpired:
+        raise InstallError(f"{stage} timed out") from None
+    except OSError:
+        raise InstallError(f"{stage} could not start") from None
+
+
 def prepare(args):
     if sys.version_info[:2] != (3, 14):
         raise InstallError("Use reviewed CPython 3.14 for the platform hash-pinned runtime")
@@ -163,6 +177,10 @@ def prepare(args):
     if args.source_sha256 != identity:
         inspect(args)
         raise InstallError("Review the exact source digest, then repeat with --source-sha256")
+    uv = shutil.which("uv")
+    if uv is None:
+        raise InstallError("Install the reviewed uv executable and make it available on PATH")
+    uv = str(Path(uv).resolve(strict=True))
     root = private_root()
     versions = version_root()
     version = f"{revision[:12]}-{args.profile}-{identity[:12]}"
@@ -180,12 +198,15 @@ def prepare(args):
             out.write_bytes(body)
             os.chmod(out, 0o700 if rel.endswith(".py") else 0o600)
         python = temp / "venv/bin/python"
-        subprocess.run([sys.executable, "-m", "venv", str(temp / "venv")], check=True, timeout=90,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        installation_step("virtual environment creation",
+                          [sys.executable, "-m", "venv", str(temp / "venv")], 90)
         requirements = [str(temp / name) for name in PROFILES[args.profile]]
-        subprocess.run([str(python), "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-                        "--require-hashes", "--only-binary=:all:", "-r", requirements[0], "-r", requirements[1]],
-                       check=True, timeout=600, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        installation_step("hash-pinned dependency synchronisation",
+                          [uv, "--no-config", "pip", "sync", "--python", str(python),
+                           "--require-hashes", "--only-binary", ":all:",
+                           "--default-index", "https://pypi.org/simple", *requirements], 600)
+        installation_step("dependency compatibility check",
+                          [uv, "--no-config", "pip", "check", "--python", str(python)], 90)
         marker = {"schema": "uk-aq-luna-installation.v1", "installer_version": VERSION,
                   "profile": args.profile, "revision": revision, "source_sha256": identity,
                   "files": hashes, "created_at": datetime.now(timezone.utc).isoformat()}
