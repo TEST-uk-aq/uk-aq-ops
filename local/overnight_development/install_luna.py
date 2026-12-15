@@ -203,7 +203,7 @@ def prepare(args):
         requirements = [str(temp / name) for name in PROFILES[args.profile]]
         installation_step("hash-pinned dependency synchronisation",
                           [uv, "--no-config", "pip", "sync", "--python", str(python),
-                           "--require-hashes", "--only-binary", ":all:",
+                           "--require-hashes",
                            "--default-index", "https://pypi.org/simple", *requirements], 600)
         installation_step("dependency compatibility check",
                           [uv, "--no-config", "pip", "check", "--python", str(python)], 90)
