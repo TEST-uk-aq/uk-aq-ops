@@ -165,13 +165,15 @@ luna usage-status
 luna promotion-check --request "$luna_settings/promotion-report.json"
 ```
 
-For a live, compact account allowance report on the full-controller Pro, run:
+For a live, compact allowance observation of the ordinary Codex account locally signed in on either Mac, run:
 
 ```sh
 luna codex-usage
 ```
 
-This argument-free CLI command reads the ordinary Codex account signed in on the Mac where it runs, on either installation profile. It uses the local installed Codex app-server's account metadata and `account/rateLimits/read` interface, without a model turn, Pro connection, controller configuration, repository registration or dedicated Luna executor vault. The output labels this local account and live London observation time, then shows the five-hour and weekly remaining percentages and exact provider reset times in Europe/London (seconds and GMT/BST). Missing windows or failed observations are explicit and exit non-zero. The command does not update or replace the Pro's executor allowance, admission, stop or accounting evidence. Use the ordinary Codex CLI sign-in already present on each Mac; no account matching or credential transfer is required.
+This argument-free command is informational and independent of the Pro: it reads the local account through that Mac's installed Codex app-server account metadata interface, without a model turn, Pro connection, SSH, controller binding, repository registration or dedicated Luna executor vault. The account may differ between Macs. It reports the five-hour and weekly remaining percentages, exact provider reset date and 24-hour time including seconds and GMT/BST in Europe/London, and the exact London live observation time. Missing windows or failed observations are explicit and exit non-zero. It does not update or replace the Pro executor's allowance, admission, stop or accounting evidence.
+
+Stored `luna usage-status` and `usage_status` reports controller observations and recorded use. The Pro remains the sole Luna executor and the authoritative source for its dedicated executor allowance and exact-job usage. Keep this stored executor evidence separate from the informational local-account result; do not use `luna codex-usage` for Luna admission, reserves, stopping or job accounting.
 
 Usage status uses stored observations and the existing accounting ledger. It can report stale or unavailable observations without opening the authentication vault. Executor token snapshots remain partial without final usage receipts. An account-level percentage can include other activity.
 

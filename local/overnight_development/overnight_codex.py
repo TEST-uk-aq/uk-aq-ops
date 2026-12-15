@@ -1,5 +1,6 @@
 """Version-checked Codex JSON-RPC, with an inert working directory and private stdio."""
 from collections import deque
+from copy import deepcopy
 from contextlib import ExitStack, contextmanager
 import hashlib
 import json
@@ -106,6 +107,13 @@ SHARED_OUTPUT_SCHEMA = {
                   "properties": AGGREGATE_PROPERTIES},
     }},
 }
+SINGLE_OUTPUT_SCHEMA = deepcopy(OUTPUT_SCHEMA)
+SINGLE_OUTPUT_SCHEMA["properties"]["action"]["enum"] = [name for name in ACTIONS if name != "shared_findings"]
+SINGLE_OUTPUT_SCHEMA["properties"]["batch"]["items"]["properties"]["action"]["enum"] = [
+    name for name in LOCAL_ACTIONS if name != "shared_findings"]
+SINGLE_TOOL_SPEC = deepcopy(TOOL_SPEC)
+SINGLE_TOOL_SPEC["inputSchema"]["properties"]["action"]["enum"] = [
+    name for name in BROKER_ACTIONS if name != "shared_findings"]
 
 
 class ProtocolError(RuntimeError):
@@ -385,7 +393,7 @@ class Codex:
                 raise ProtocolError("Codex event backlog exceeded its limit")
             self.events.append(entry)
 
-    def thread(self, existing, *, effort=None):
+    def thread(self, existing, *, effort=None, shared_findings=True):
         # No candidate paths appear in the app-server configuration or working directory.
         args = {"cwd": str(self.cwd), "approvalPolicy": "never", "sandbox": "read-only",
                 "config": {"features": {"apps": False, "plugins": False, "shell_tool": False, "hooks": False,
@@ -410,7 +418,7 @@ class Codex:
             args.update({"environments": [], "ephemeral": False})
             if (self.config.get("action_delivery") != "structured_only"
                     and "dynamicTools" in self.capabilities.get(method, ())):
-                args["dynamicTools"] = [TOOL_SPEC]
+                args["dynamicTools"] = [TOOL_SPEC if shared_findings else SINGLE_TOOL_SPEC]
         reply = self.call(method, args)
         if (reply.get("approvalPolicy") != "never" or reply.get("modelProvider") != "openai"
                 or reply.get("sandbox") != {"type": "readOnly", "networkAccess": False}
@@ -520,7 +528,7 @@ class Codex:
         args = {"threadId": thread, "cwd": str(self.cwd), "input": wire_text(content),
                 "approvalPolicy": "never", "environments": [],
                 "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
-                "outputSchema": SHARED_OUTPUT_SCHEMA if shared_findings else OUTPUT_SCHEMA}
+                "outputSchema": SHARED_OUTPUT_SCHEMA if shared_findings else SINGLE_OUTPUT_SCHEMA}
         if effort is not None:
             args["effort"] = effort
         if speed := self.config.get("codex_speed"):

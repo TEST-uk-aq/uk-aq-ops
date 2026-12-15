@@ -1,5 +1,8 @@
 """Brokered paths, reversible edits, and pinned structural checks."""
+import ast
+import difflib
 import os
+import re
 from pathlib import Path
 import stat
 from tempfile import mkdtemp
@@ -344,7 +347,9 @@ class Workspace:
                 out.chmod(0o700 if mode & 0o100 else 0o600)
             identity = self.input_digest(inputs)
             check = self.spec["checks"][name]
-            if "profile" in check:
+            if "builtin" in check:
+                code, output = self.builtin_check(check["builtin"], workspace)
+            elif "profile" in check:
                 tools = self.run["config"]["tool_profiles"][check["profile"]]
                 code, output = profile_check(workspace, temp / "scratch", check, tools, self.tick)
             else:
@@ -356,6 +361,53 @@ class Workspace:
                     "output": clean(output.decode(errors="replace"), 4000)}
         finally:
             shutil.rmtree(temp)
+
+    def builtin_check(self, kind, workspace):
+        direct = "direct_checkout" in self.run.get("manifest", {})
+        toolbox = "manifest" not in self.run
+        if kind == "scoped-diff-check" and not direct:
+            raise PolicyError("Scoped baseline whitespace checking requires a direct daytime proposal")
+        if not (direct or toolbox):
+            raise PolicyError("Built-in scoped checks require direct daytime or exact toolbox inputs")
+        problems = []
+        originals = {row["path"]: row["original"] for row in self.rows()} if kind == "scoped-diff-check" else {}
+        for name in self.spec["write"] if direct else self.spec["read"]:
+            target = workspace / name
+            data = target.read_bytes() if target.is_file() else b""
+            if kind == "python-parse" and name.lower().endswith(".py") and data:
+                try:
+                    ast.parse(data.decode("utf-8"), filename=name)
+                except (SyntaxError, UnicodeError):
+                    problems.append(f"{name}: Python parse failed")
+            elif kind == "markdown-structure" and name.lower().endswith(".md"):
+                if not data or not data.endswith(b"\n"):
+                    problems.append(f"{name}: Markdown is empty or has no final newline")
+                fence = None
+                for line in data.decode("utf-8").splitlines():
+                    match = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+                    if match:
+                        marker = match[1]
+                        if fence is None:
+                            fence = marker
+                        elif (marker[0] == fence[0] and len(marker) >= len(fence)
+                              and not line[match.end():].strip()):
+                            fence = None
+                if fence is not None:
+                    problems.append(f"{name}: Markdown fence is unclosed")
+            elif kind == "scoped-diff-check":
+                before = (originals.get(name) or b"").decode("utf-8").splitlines(keepends=True)
+                after = data.decode("utf-8").splitlines(keepends=True)
+                matcher = difflib.SequenceMatcher(None, before, after, autojunk=False)
+                for tag, _, _, first, last in matcher.get_opcodes():
+                    if tag not in ("replace", "insert"):
+                        continue
+                    for index in range(first, last):
+                        line = after[index].rstrip("\r\n")
+                        if line.endswith((" ", "\t")):
+                            problems.append(f"{name}:{index + 1}: trailing whitespace")
+                if after and after[-1].strip() == "" and len(after) > len(before):
+                    problems.append(f"{name}: added blank line at end of file")
+        return (1 if problems else 0), "\n".join(problems).encode()
 
     @staticmethod
     def walk_files(path):

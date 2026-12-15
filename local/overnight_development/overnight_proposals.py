@@ -43,7 +43,7 @@ def catalogue_review(config, catalogue, root, *, cache=False):
         raise PolicyError("Catalogue repositories and operations must be named objects")
     for name, entry in catalogue["repositories"].items():
         slug(name)
-        keys(entry, ("policy",), ("review", "local_checkout"))
+        keys(entry, ("policy",), ("review", "local_checkout", "daytime_checks"))
         if "review" not in entry:
             continue
         review = entry["review"]
@@ -202,8 +202,10 @@ def summary(store, ident):
             "development_profile": manifest.get("development_profile"), "usage_phase": manifest.get("usage_phase"),
             "manager_account": manifest.get("manager_account"), "reasoning_effort": manifest.get("reasoning_effort"),
             "shared_findings": {
-                "policy": manifest.get("shared_findings"),
-                "scope": SHARED_FINDINGS_SCOPE if manifest.get("shared_findings") else "Disabled for this legacy proposal."
+                "policy": None if manifest.get("development_profile") == "daytime" else manifest.get("shared_findings"),
+                "scope": ("Single daytime objective; no cross-objective findings are available."
+                          if manifest.get("development_profile") == "daytime" else
+                          SHARED_FINDINGS_SCOPE if manifest.get("shared_findings") else "Disabled for this legacy proposal.")
             },
             "usage": manifest["usage"], "docs_revision": manifest.get("docs_revision"), "objectives": manifest["tasks"], "exclusions": manifest["exclusions"],
             "budgets": {key: manifest[key] for key in ("turns_per_task", "experiments_per_task", "max_tasks")},

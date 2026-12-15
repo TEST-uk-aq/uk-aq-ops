@@ -5,7 +5,7 @@
   "clients": ["pro-interactive", "air-interactive"],
   "repositories": ["uk-aq-ops"],
   "paths": ["local/overnight_development"],
-  "checks": ["ops-stage2-python-parse"],
+  "checks": ["ops-daytime-python-parse", "ops-daytime-markdown-structure", "ops-daytime-scoped-diff-check"],
   "archives": true,
   "models": ["gpt-6-luna"],
   "speeds": ["standard"],

@@ -524,18 +524,37 @@ def validate_check_rules(checks, config):
         raise PolicyError("Invalid structural checks")
     for check, rule in checks.items():
         slug(check)
-        if "profile" in rule:
-            keys(rule, ("profile", "steps", "timeout"))
+        if not isinstance(rule, dict):
+            raise PolicyError("Invalid structural check rule")
+        applicability = rule.get("applies_to")
+        if applicability is not None and (not isinstance(applicability, list) or not applicability
+                or any(not isinstance(item, str) for item in applicability)
+                or len(set(applicability)) != len(applicability)
+                or not set(applicability) <= {"python", "markdown", "all"}):
+            raise PolicyError("Structural check applicability must be an exact reviewed file class")
+        optional = ("applies_to",)
+        if "builtin" in rule:
+            keys(rule, ("builtin", "timeout"), optional)
+            if rule["builtin"] not in {"python-parse", "markdown-structure", "scoped-diff-check"}:
+                raise PolicyError("Unknown deterministic structural check")
+            if rule["builtin"] == "python-parse" and applicability != ["python"]:
+                raise PolicyError("Python parse must apply exactly to Python files")
+            if rule["builtin"] == "markdown-structure" and applicability != ["markdown"]:
+                raise PolicyError("Markdown structure must apply exactly to Markdown files")
+            if rule["builtin"] == "scoped-diff-check" and applicability != ["all"]:
+                raise PolicyError("Scoped whitespace check must apply to all edited files")
+        elif "profile" in rule:
+            keys(rule, ("profile", "steps", "timeout"), optional)
             profile = config.get("tool_profiles", {}).get(rule["profile"])
             steps = rule["steps"]
             if not profile or not isinstance(steps, list) or not 1 <= len(steps) <= 12:
                 raise PolicyError("Select an approved tool profile and up to 12 steps")
             allowed = profile["executables"]
         else:
-            keys(rule, ("argv", "timeout"))
+            keys(rule, ("argv", "timeout"), optional)
             steps = [rule["argv"]]
             allowed = {"/usr/bin/python3", "/bin/sh", "/bin/bash", "/usr/bin/true", "/usr/bin/false"}
-        for argv in steps:
+        for argv in (() if "builtin" in rule else steps):
             if not isinstance(argv, list) or not argv or argv[0] not in allowed:
                 raise PolicyError("Structural check executable is outside the approved profile")
             for argument in argv:
@@ -671,6 +690,8 @@ def validate_manifest(manifest, config, root, *, provisional=False):
                 raise PolicyError("Pull request permission requires explicit push authority")
         if "checks" in spec:
             validate_check_rules(spec["checks"], config)
+            if "direct_checkout" not in manifest and any("builtin" in rule for rule in spec["checks"].values()):
+                raise PolicyError("Built-in scoped checks belong to direct daytime proposals")
     ops = manifest["operations"]
     if not isinstance(ops, dict) or len(ops) > 20:
         raise PolicyError("Authorise at most 20 named operations")

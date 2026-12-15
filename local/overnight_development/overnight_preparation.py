@@ -513,6 +513,22 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             direct, reads, writes = prepare_checkout(catalogue, config, repo, request)
             options["direct_checkout"] = direct
             options["permission_ceiling"] = deepcopy(catalogue["repositories"][repo]["policy"])
+            if writes:
+                from overnight_policy import validate_check_rules
+                rules = catalogue["repositories"][repo]["daytime_checks"]
+                validate_check_rules(rules, config)
+                if any("applies_to" not in rule for rule in rules.values()):
+                    raise PolicyError("Direct daytime checks require reviewed file applicability")
+                classes = {"markdown" if name.lower().endswith(".md") else
+                           "python" if name.lower().endswith(".py") else "all" for name in writes}
+                selected = {name: rule for name, rule in rules.items()
+                            if "all" in rule["applies_to"] or classes.intersection(rule["applies_to"])}
+                if not any(rule.get("builtin") == "scoped-diff-check" for rule in selected.values()):
+                    raise PolicyError("Direct daytime edits require the reviewed scoped whitespace check")
+                if any(kind in classes and not any(kind in rule["applies_to"] for rule in selected.values())
+                       for kind in ("python", "markdown")):
+                    raise PolicyError("Python and Markdown edits need their applicable reviewed structural checks")
+                catalogue["repositories"][repo]["policy"]["checks"] = selected
             catalogue["defaults"]["docs_revision"] = direct["docs_revision"]
             catalogue["defaults"].update(mode="local", experiments_per_task=1, max_tasks=1)
             catalogue["repositories"][repo]["policy"].update(read=reads + sorted(direct["instructions"]), write=writes)

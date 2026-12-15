@@ -24,6 +24,10 @@ READBACK = {"job_status", "job_report", "job_diff", "job_usage", "job_usage_wind
 REMOTE = READBACK | {"prepare_daytime", "automatic_admit"}
 
 
+class FrameError(PolicyError):
+    """A dispatched request has no trustworthy framed response."""
+
+
 def _frame(stream, timeout):
     end = time.monotonic() + timeout
     line = bytearray()
@@ -36,11 +40,14 @@ def _frame(stream, timeout):
             break
         line.extend(chunk)
     if not line or len(line) > MAX_FRAME or not line.endswith(b"\n"):
-        raise PolicyError("Restricted Pro delegation frame is incomplete")
+        raise FrameError("Restricted Pro delegation frame is incomplete")
     try:
-        return json.loads(line)
+        frame = json.loads(line)
     except ValueError:
-        raise PolicyError("Restricted Pro delegation frame is invalid") from None
+        raise FrameError("Restricted Pro delegation frame is invalid") from None
+    if not isinstance(frame, dict):
+        raise FrameError("Restricted Pro delegation frame is invalid")
+    return frame
 
 
 class DelegationClient:
@@ -107,18 +114,20 @@ class DelegationClient:
                 if name == "fallback_target":
                     raise PolicyError("Reviewed Pro routes are unavailable") from None
         assert process is not None
+        frame = json.dumps({"method": method, "arguments": arguments}, separators=(",", ":")).encode() + b"\n"
+        if len(frame) > MAX_FRAME:
+            raise PolicyError("Delegation request exceeds its bound")
         try:
-            frame = json.dumps({"method": method, "arguments": arguments}, separators=(",", ":")).encode() + b"\n"
-            if len(frame) > MAX_FRAME:
-                raise PolicyError("Delegation request exceeds its bound")
             process.stdin.write(frame)
             process.stdin.flush()
             process.stdin.close()
             response = _frame(process.stdout, 180)
             if response.get("ok") is not True:
                 raise PolicyError(response.get("error", "Restricted Pro request was denied"))
+            if not isinstance(response.get("result"), dict):
+                raise FrameError("Restricted Pro response has no result")
             return {**response["result"], "execution_host": "pro", "route": route}
-        except (OSError, TimeoutError, ValueError):
+        except (OSError, TimeoutError, FrameError):
             raise PolicyError("Delegated request outcome is ambiguous; use exact receipt or job readback") from None
         finally:
             if process.poll() is None:

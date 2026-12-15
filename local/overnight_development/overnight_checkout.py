@@ -321,8 +321,8 @@ def prepare_checkout(catalogue, config, repo, request):
             raise PolicyError("Explicitly review the exact pre-existing scoped edits: " + ", ".join(actual))
         if request.get("baseline_revision", header["head"]) != header["head"]:
             raise PolicyError("Requested HEAD differs from the registered checkout")
-        if writes and not entry["policy"].get("checks"):
-            raise PolicyError("Register a named structural check for edited source")
+        if writes and not entry.get("daytime_checks"):
+            raise PolicyError("Register reviewed direct daytime structural checks for edited source")
     docs_root = catalogue.get("local_system_docs")
     docs, docs_identity = checkout_identity(docs_root, config["test_owner"], config["docs_repo"])
     revision = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
