@@ -250,7 +250,9 @@ class LocalGit:
                 "-c", "protocol.allow=never", "-c", "credential.helper=", "-c", "maintenance.auto=false"]
         if self.committed_only:
             opts += ["-c", "core.bare=true"]
-        code, data = capture([*opts, command, *args], self.state if self.committed_only else self.root,
+        # Seatbelt permits Git metadata reads, not arbitrary checkout/state directory reads.
+        # Explicit GIT_DIR/GIT_WORK_TREE select the repository from a neutral working directory.
+        code, data = capture([*opts, command, *args], Path("/"),
                              env, 8, limit=limit, tick=self.tick, structured=True)
         if len(data) > limit:
             raise Unavailable("Local Git output exceeded the bounded metadata limit")
