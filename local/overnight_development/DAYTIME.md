@@ -123,10 +123,10 @@ In the **VS Code Codex extension**, open its gear menu, select MCP servers and r
 
 3. Use `job_status` on demand, then `job_report` and `job_diff` for the exact job. Review the working tree and named structural results independently. The task diff starts at the approved working-tree bytes, including pre-existing work. A later file change makes the previous exact diff unavailable for that file and the inventory reports the mismatch. The operator can `pause`, `stop` or locally confirm `resume` while the original authority allows it. For rollback, review the evidence and undo only the delegated changes in the ordinary checkout. Keep the first-copy archives.
 
-   Historical `job_status`, `job_report`, `prepare_receipt` and other exact receipt readback remain available after a job finishes or when live verification or fresh admission is blocked. Readback reports recorded evidence; it does not turn a blocked verification into acceptance.
+   Historical `job_status`, `job_report`, `prepare_receipt` and other exact receipt readback remain available after a job finishes or when live verification or fresh admission is blocked. Readback reports recorded evidence; it does not turn a blocked verification into acceptance. The permanent launcher intercepts bare `luna status` for installation status. Invoke the controller explicitly for run-specific status:
 
    ```sh
-   luna status "$run"
+   luna --root "$HOME/.local/state/uk-aq-overnight" status "$run"
    luna daytime-report "$run"
    luna daytime-diff "$run" src/example.py --page 1
    ```

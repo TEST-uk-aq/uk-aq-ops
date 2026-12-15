@@ -112,6 +112,41 @@ SINGLE_OUTPUT_SCHEMA = deepcopy(OUTPUT_SCHEMA)
 SINGLE_OUTPUT_SCHEMA["properties"]["action"]["enum"] = [name for name in ACTIONS if name != "shared_findings"]
 SINGLE_OUTPUT_SCHEMA["properties"]["batch"]["items"]["properties"]["action"]["enum"] = [
     name for name in LOCAL_ACTIONS if name != "shared_findings"]
+
+
+def structured_schema_issue(value, schema, path="$", *, depth=0):
+    """Return a schema requirement without copying model supplied values or field names."""
+    if depth > 5:
+        return f"{path}: nesting exceeds the structured action schema"
+    kinds = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+    kind = ("null" if value is None else "object" if isinstance(value, dict) else
+            "array" if isinstance(value, list) else "string" if isinstance(value, str) else "other")
+    if kind not in kinds:
+        return f"{path}: expected {' or '.join(kinds)}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{path}: expected an allowed value ({', '.join(schema['enum'])})"
+    if kind == "object":
+        for name in schema.get("required", []):
+            if name not in value:
+                return f"{path}.{name}: required field missing"
+        properties = schema.get("properties", {})
+        if schema.get("additionalProperties") is False and value.keys() - properties.keys():
+            return f"{path}: additional fields are prohibited"
+        for name, field_schema in properties.items():
+            if name in value:
+                issue = structured_schema_issue(value[name], field_schema, f"{path}.{name}", depth=depth + 1)
+                if issue:
+                    return issue
+    if kind == "array":
+        if len(value) > schema.get("maxItems", len(value)):
+            return f"{path}: maximum {schema['maxItems']} items"
+        for index, item in enumerate(value):
+            issue = structured_schema_issue(item, schema["items"], f"{path}[{index}]", depth=depth + 1)
+            if issue:
+                return issue
+    return None
+
+
 SINGLE_TOOL_SPEC = deepcopy(TOOL_SPEC)
 SINGLE_TOOL_SPEC["description"] = SINGLE_TOOL_DESCRIPTION
 SINGLE_TOOL_SPEC["inputSchema"]["properties"]["action"]["enum"] = [

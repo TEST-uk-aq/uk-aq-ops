@@ -10,7 +10,8 @@ import time
 from uuid import uuid4
 
 from overnight_codex import (ACTIONS, ACTION_FIELDS, BROKER_ACTIONS, DISPOSITIONS, LOCAL_ACTIONS,
-                             Codex, ProtocolError, protocol_label, turn_error, wire_text)
+                             SHARED_OUTPUT_SCHEMA, SINGLE_OUTPUT_SCHEMA, Codex, ProtocolError,
+                             protocol_label, structured_schema_issue, turn_error, wire_text)
 from overnight_isolation import verify_isolation
 from overnight_checkout import DirectWorkspace, checkout_lock, validate_checkout
 from overnight_policy import (MANAGER_COMPLETED, SHARED_FINDINGS, WINDOWS, PolicyError, bounded_finding, canonical, clean, contains_secret,
@@ -573,8 +574,20 @@ class Runner:
             self.log.finish(succeeded)
 
     def record_task(self, task, status, detail):
+        note = bounded_finding(detail, 1000)
         self.store.update("UPDATE tasks SET status=?,note=?,active_turn=NULL WHERE run=? AND id=?",
-                          status, bounded_finding(detail, 1000), self.id, task["id"])
+                          status, note, self.id, task["id"])
+        if status in {"blocked", "failed"}:
+            # A terminal task must not leave its current experiment in progress.
+            # Keep earlier findings and any validated working-tree edits intact.
+            row = self.store.one("SELECT detail FROM experiments WHERE run=? AND task=? AND number=? "
+                                 "AND status='in_progress'", self.id, task["id"], task["experiment"])
+            if row is not None:
+                findings = json.loads(row["detail"] or "{}")
+                findings.setdefault("summary", note)
+                self.store.update("UPDATE experiments SET status=?,detail=?,finished=? "
+                                  "WHERE run=? AND task=? AND number=? AND status='in_progress'",
+                                  status, canonical(findings), time.time(), self.id, task["id"], task["experiment"])
         self.store.event(self.id, status, f'{task["id"]}: {detail}')
         self.log.log(f'{task["id"]} {status}: {detail}')
 
@@ -693,6 +706,9 @@ class Runner:
             "If workspace calls are unavailable, return the same evidence action as the structured decision for the next turn. "
         )
         instructions = delivery + (
+            "Return every schema field: action, path, content, expected, name, summary, measurements, "
+            "uncertainties, contract_handover, next_action, start_line, end_line, find, query, batch, and "
+            "completion_dispositions; include aggregate_measurements when shared findings are enabled. "
             f"Leave unused fields null. {fallback}Batch only small independent actions whose combined results fit the transfer limit. "
             "Read one needed file or a bounded line range before asking for more; reuse returned text and digests. "
             "Group prepared writes and named checks only after reviewing the exact inputs. "
@@ -728,10 +744,16 @@ class Runner:
         if self.direct:
             instructions += (
                 " This is an approved ordinary TEST checkout. Follow its reviewed AGENTS files and listed docs: paths. "
-                "Preserve pre-existing edits. Use exact approved paths and named checks. Use retain to finish validated "
-                "working-tree edits or block to leave partial work for review. Use archive_status, archive_prepare or "
+                "Preserve pre-existing edits. Use exact approved paths and named checks. After all required checks "
+                "pass, use retain to finish validated uncommitted working-tree edits, with a disposition for every "
+                "required completion criterion. If any criterion remains outstanding, retain continues the task "
+                "within budget; record blocked criteria explicitly. Use complete only for a justified no-change "
+                "outcome with a clean experiment, and block for a concrete barrier while preserving partial edits. "
+                "Use archive_status, archive_prepare or "
                 "archive_verify with an exact approved path if required. Never request revert, commit or deployment."
             )
+        instructions += (" If prior_controller_result reports structured_response_invalid, correct the named schema "
+                         "or action validation requirement. That response was not executed. Do not repeat it.")
         if self.share_findings:
             shared_delivery = (
                 "Use a standalone structured action or a batch step. " if self.structured_only else
@@ -840,6 +862,21 @@ class Runner:
             return None
         finally:
             self.turn_timing.finish()
+        if output is None:
+            prior = json.loads(task["context"] or "{}")
+            previous = prior.get("structured_response_invalid") if isinstance(prior, dict) else None
+            count = (previous.get("consecutive", 0) if isinstance(previous, dict) else 0) + 1
+            requirement = self.turn_timing.data["structured_validation"]
+            feedback = {"requirement": requirement, "consecutive": count,
+                        "instruction": "Correct the structured response; no action was executed."}
+            self.set_context(task, {"structured_response_invalid": feedback})
+            self.store.update("UPDATE tasks SET active_turn=NULL,pending_action=NULL WHERE run=? AND id=?",
+                              self.id, task["id"])
+            self.codex_event("structured_response_invalid", {"task": task["id"], "turn": task["turns"],
+                                                            "requirement": requirement, "consecutive": count})
+            self.log.log(f'{task["id"]} structured response invalid: {requirement}')
+            self.log.finish(False)
+            return None
         task["pending_action"] = canonical(output)
         with self.store.tx():
             self.store.update("UPDATE tasks SET active_turn=NULL,pending_action=? WHERE run=? AND id=?",
@@ -855,6 +892,7 @@ class Runner:
         return output
 
     def process_action(self, task, output, timing):
+        self.validate_action(output, shared_findings=self.share_findings)
         kind = output.get("action")
         self.log.begin(f'{task["id"]} processing {kind or "invalid"} request')
         started = time.monotonic()
@@ -906,13 +944,23 @@ class Runner:
                         timing.data["account_allowance_after"] = self.turn_allowance()
                         self.turn_timing = None
                     if output is None:
+                        invalid = json.loads(task["context"] or "{}").get("structured_response_invalid")
+                        if invalid and invalid["consecutive"] >= 3:
+                            self.record_task(task, "blocked", "Structured response failed validation after three "
+                                             "consecutive turns: " + invalid["requirement"])
+                            return
                         continue
                 if self.process_action(task, output, timing):
                     return
             finally:
                 if timing is not None and timing.data["turn_number"] == task["turns"]:
                     self.codex_event("codex_timing", timing.data)
-        self.record_task(task, "failed", "Task turn budget exhausted. Review recorded dispositions and any partial candidate.")
+        invalid = json.loads(task["context"] or "{}").get("structured_response_invalid")
+        if invalid:
+            self.record_task(task, "blocked", "Structured response failed validation at the task turn limit: "
+                             + invalid["requirement"])
+        else:
+            self.record_task(task, "failed", "Task turn budget exhausted. Review recorded dispositions and any partial candidate.")
 
     def await_turn(self, task, turn):
         answer, interrupted, stop_at = None, None, None
@@ -1062,14 +1110,23 @@ class Runner:
                             if isinstance(item, dict) and item.get("type") == "agentMessage":
                                 answer = item.get("text")
                                 break
-                    try:
-                        output = json.loads(answer or "")
-                        self.validate_action(output)
-                        timing.data["structured_output"] = "valid"
-                        return output
-                    except (ValueError, TypeError):
-                        timing.data["structured_output"] = "invalid"
-                        return {"action": "continue", "summary": "No valid structured controller action was returned"}
+                    if not isinstance(answer, str) or not answer.strip():
+                        issue = "$: structured JSON response is required"
+                    else:
+                        try:
+                            output = json.loads(answer)
+                        except (ValueError, TypeError):
+                            issue = "$: JSON syntax is invalid"
+                        else:
+                            try:
+                                self.validate_action(output, shared_findings=self.share_findings)
+                            except PolicyError as exc:
+                                issue = "Action validation: " + clean(exc, 350)
+                            else:
+                                timing.data["structured_output"] = "valid"
+                                return output
+                    timing.data.update(structured_output="invalid", structured_validation=issue)
+                    return None
                 if method in {"item/started", "item/completed"} and params.get("turnId") == turn:
                     item = params.get("item")
                     if not isinstance(item, dict):
@@ -1118,9 +1175,15 @@ class Runner:
         timing.interrupt_rpc = self.codex.request("turn/interrupt", {"threadId": task["thread"], "turnId": turn})
 
     @staticmethod
-    def validate_action(action, *, local=False):
+    def validate_action(action, *, local=False, shared_findings=True):
+        schema = (SHARED_OUTPUT_SCHEMA if shared_findings else SINGLE_OUTPUT_SCHEMA)
+        if local:
+            schema = schema["properties"]["batch"]["items"]
+        if issue := structured_schema_issue(action, schema):
+            raise PolicyError(issue)
         keys(action, ("action", *ACTION_FIELDS),
-             () if local else ("batch", "completion_dispositions", "aggregate_measurements"))
+             () if local else (("batch", "completion_dispositions", "aggregate_measurements")
+                               if shared_findings else ("batch", "completion_dispositions")))
         if action["action"] not in (LOCAL_ACTIONS if local else ACTIONS) or any(
                 action[name] is not None and not isinstance(action[name], str) for name in ACTION_FIELDS):
             raise PolicyError("Invalid controller action fields")
@@ -1135,7 +1198,7 @@ class Runner:
             if not isinstance(batch, list) or not 1 <= len(batch) <= 12 or len(canonical(batch)) > 192_000:
                 raise PolicyError("A batch requires 1 to 12 bounded local actions")
             for entry in batch:
-                Runner.validate_action(entry, local=True)
+                Runner.validate_action(entry, local=True, shared_findings=shared_findings)
         elif batch is not None:
             raise PolicyError("Only a batch action may carry batch entries")
         dispositions = action.get("completion_dispositions")
