@@ -65,6 +65,34 @@ def identity_digest(source):
                         "files": {name: file.public() for name, file in sorted(source.working.items())}})
 
 
+def archive_failure_reason(exc):
+    """Classify archive failures without returning private paths or raw diagnostics."""
+    if isinstance(exc, LockBusy):
+        return "local_checkout_busy"
+    if isinstance(exc, Drift):
+        return "registered_checkout_or_source_drift"
+    if isinstance(exc, Unavailable):
+        return "registered_test_source_unavailable"
+    if isinstance(exc, PolicyError):
+        detail = str(exc).casefold()
+        if "not enabled standalone archive" in detail:
+            return "local_archive_authority_disabled"
+        if "conflict" in detail:
+            return "unresolved_git_index_conflict"
+        if "scope" in detail or "outside" in detail:
+            return "outside_reviewed_archive_scope"
+        if "digest" in detail or "hash" in detail:
+            return "reviewed_pre_change_digest_invalid"
+        if "instruction" in detail:
+            return "applicable_instructions_unavailable_or_changed"
+        if "identity" in detail or "origin" in detail:
+            return "registered_test_identity_mismatch"
+        return "archive_policy_validation_failed"
+    if isinstance(exc, (TimeoutError, sqlite3.Error)):
+        return "local_archive_evidence_unavailable"
+    return "unsafe_or_unreadable_file"
+
+
 class Toolbox:
     def __init__(self, store, operator, *, job_resolver=None):
         self.store, self.operator, self.job_resolver = store, operator, job_resolver
@@ -95,12 +123,7 @@ class Toolbox:
                 return self.archive_ensure(request)
             except (LockBusy, Drift, Unavailable, PolicyError, OSError, ValueError, TypeError,
                     KeyError, TimeoutError, UnicodeError, sqlite3.Error) as exc:
-                reason = ("local_checkout_busy" if isinstance(exc, LockBusy) else
-                          "local_source_drift" if isinstance(exc, Drift) else
-                          "local_archive_authority_disabled" if isinstance(exc, PolicyError) and
-                          str(exc) == "The operator has not enabled standalone archive writes here" else
-                          "registered_test_archive_scope_unavailable" if isinstance(exc, (Unavailable, PolicyError)) else
-                          "unsafe_or_unreadable_file")
+                reason = archive_failure_reason(exc)
                 paths = request.get("files", [])
                 return {"status": "blocked", "files": [{"path": name if isinstance(name, str) and is_safe(name)
                                                          else "<invalid-path>", "reason": reason}
@@ -125,14 +148,16 @@ class Toolbox:
         except LockBusy:
             payload = {"status": "busy", "reason": "The local checkout is reserved"}
         except Drift as exc:
-            payload = {"status": "stale", "reason": str(exc)}
+            payload = {"status": "stale", "reason": archive_failure_reason(exc) if name.startswith("archive_") else str(exc)}
         except (Unavailable, FileNotFoundError, TimeoutError) as exc:
-            payload = {"status": "unavailable", "reason": str(exc) if isinstance(exc,Unavailable)
-                       else "Required local evidence is missing or timed out"}
+            payload = ({"status": "unavailable", "reason": archive_failure_reason(exc)} if name.startswith("archive_")
+                       else {"status": "unavailable", "reason": str(exc) if isinstance(exc, Unavailable)
+                             else "Required local evidence is missing or timed out"})
         except (UnicodeError, OSError):
             payload = {"status": "blocked", "reason": "The registered local source could not be read safely"}
-        except (PolicyError, KeyError, ValueError, TypeError):
-            payload = {"status": "blocked", "reason": "The requested evidence or registered scope failed validation"}
+        except (PolicyError, KeyError, ValueError, TypeError) as exc:
+            payload = ({"status": "blocked", "reason": archive_failure_reason(exc)} if name.startswith("archive_")
+                       else {"status": "blocked", "reason": "The requested evidence or registered scope failed validation"})
         result.update(status="observed", coverage={"inspected": 0, "omitted": None})
         result.update(payload)
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
@@ -234,8 +259,6 @@ class Toolbox:
                 right.validate()
 
     def archive_report(self, request, action):
-        if action == "prepare" and profile_for(__file__) == "toolbox-client":
-            raise PolicyError("Use local archive_ensure for routine toolbox-client first-copy archiving")
         repo, files = request["repository"], request["files"]
         entry, settings = self.registered(repo)
         registration = entry.get("registration", {})

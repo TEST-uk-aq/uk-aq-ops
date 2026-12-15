@@ -39,6 +39,14 @@ def json_output(value):
 
 
 def print_codex_usage(observation):
+    print("Source: ordinary local signed-in Codex account")
+    if observation is None:
+        print("Live observation: unavailable (Codex allowance metadata is incomplete)")
+        print("5-hour: unavailable (reset unknown)")
+        print("Weekly: unavailable (reset unknown)")
+        return 1
+    observed = datetime.fromtimestamp(observation["observed_epoch"], LONDON)
+    print(f"Live observation: {observed:%a %d %b %Y, %H:%M:%S %Z}")
     complete = True
     for name, label in (("five_hour", "5-hour"), ("weekly", "Weekly")):
         window = (observation or {}).get(name)
@@ -347,7 +355,7 @@ def parser():
     rollback_reg.add_argument("--backup-sha256", required=True)
     rollback_reg.add_argument("--catalogue-sha256", required=True)
     commands.add_parser("boundary", help="run the offline macOS isolation probe")
-    commands.add_parser("codex-usage", help="read live dedicated Codex allowance and London reset times (Pro only)")
+    commands.add_parser("codex-usage", help="read this Mac's ordinary signed-in Codex allowance")
     protocol = commands.add_parser("protocol", help="check private app-server and read account metadata without a model turn")
     protocol.add_argument("--config", required=True, type=Path)
     protocol.add_argument("--bucket")
@@ -428,7 +436,7 @@ def main():
         if sys.platform != "darwin":
             raise PolicyError("This controller requires macOS")
         installed_profile = profile_for(__file__)
-        if installed_profile == "toolbox-client" and args.command.replace("-", "_") not in TOOLBOX_OPERATIONS and not args.command.startswith("registration-"):
+        if installed_profile == "toolbox-client" and args.command != "codex-usage" and args.command.replace("-", "_") not in TOOLBOX_OPERATIONS and not args.command.startswith("registration-"):
             raise PolicyError("This toolbox/client installation has no executor or run-management authority")
         if args.command.startswith("registration-"):
             action = args.command.removeprefix("registration-")
@@ -468,17 +476,20 @@ def main():
                 review_receipt(method, result)
             json_output(result)
             return 0
+        if args.command == "codex-usage":
+            from overnight_local_account import local_codex_usage, LocalAccountUnavailable
+            try:
+                return print_codex_usage(local_codex_usage())
+            except LocalAccountUnavailable as exc:
+                print("Source: ordinary local signed-in Codex account")
+                print(f"Live observation: unavailable ({exc})")
+                print("5-hour: unavailable (reset unknown)")
+                print("Weekly: unavailable (reset unknown)")
+                return 1
         root = private_dir(args.root)
         if args.command == "boundary":
             json_output(verify_isolation(root))
             return 0
-        if args.command == "codex-usage":
-            config = validate_config(Operator(args.operator).controller_config(), root)
-            with lock(private_dir(Path(config["codex_home"])) / "overnight.lock"):
-                with Codex(config, root, lambda: None) as codex:
-                    observation = rate_observation(codex.call("account/rateLimits/read", timeout=12),
-                                                   "codex", time.time())
-                    return print_codex_usage(observation)
         if args.command == "protocol":
             config = validate_config(load_json(args.config), root)
             if (args.login_if_missing or args.reauthenticate) and "codex_account_sha256" not in config:

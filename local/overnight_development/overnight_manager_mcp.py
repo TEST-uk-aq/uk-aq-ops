@@ -296,7 +296,7 @@ async def serve(binding):
     async def list_tools(_context, _params):
         selected = ((name, tool) for name, tool in TOOLS.items()
                     if not binding.toolbox_only and name != "prepare_receipt"
-                    or name in OPERATIONS and name != "archive_prepare"
+                    or name in OPERATIONS
                     or name in {"registration_status", "registration_review", "registration_refresh"}
                     or binding.delegation is not None and name in {
                         "prepare_daytime", "automatic_admit", "prepare_receipt", "daytime_policy_status",
@@ -307,8 +307,7 @@ async def serve(binding):
         try:
             if params.name not in TOOLS:
                 raise PolicyError("Unsupported local manager operation")
-            if binding.toolbox_only and (params.name == "archive_prepare" or
-                    params.name not in OPERATIONS and params.name not in {
+            if binding.toolbox_only and (params.name not in OPERATIONS and params.name not in {
                         "registration_status", "registration_review", "registration_refresh"} and
                     not (binding.delegation and params.name in {
                         "prepare_daytime", "automatic_admit", "prepare_receipt", "daytime_policy_status",
