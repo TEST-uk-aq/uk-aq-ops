@@ -103,7 +103,7 @@ In the **VS Code Codex extension**, open its gear menu, select MCP servers and r
    }
    ```
 
-   Leave `profile` out of the MCP request. New prepared daytime and overnight runs select `gpt-6-luna`, `high` and `standard` by default. Model, effort and speed alternatives are exact proposal inputs and require installed capability support. Fast requires the advertised Fast tier and the same included-only allowance gates. Keep the reviewed reserve and buffer minima. An operator-reviewed plan with a legitimately absent window may set `window_plan` with `plan_type`, `absent_window` and `operator_evidence` in that profile. Unknown enforced windows block admission.
+   Leave `profile` out of the MCP request. New prepared daytime and overnight runs select `gpt-6-luna`, `high` and `standard` by default. Model, effort and speed alternatives are exact proposal inputs and require installed capability support. Fast requires the advertised Fast tier and the same included-only allowance gates. Omitting `reserves` inherits the reviewed profile minima, as in the example. Explicit overrides can only raise the minima. An operator-reviewed plan with a legitimately absent window may set `window_plan` with `plan_type`, `absent_window` and `operator_evidence` in that profile. Unknown enforced windows block admission.
 
 2. Review the returned proposal and full fingerprint locally. Confirm the exact checkout, scope, dirty baseline, instructions, checks, model and deadline. If capability evidence is missing or stale, save the template and enter the reviewed evidence and `expires_at_epoch` in the configured private capability review file. Its expiry must cover the deadline. Run `launch-run` yourself in Terminal, then confirm the proposal and fingerprint in the macOS dialog.
 
@@ -147,7 +147,7 @@ luna usage-window week 2026-12-15 --run "$run"
 luna usage-record "$run" "$luna_settings/review-usage.json"
 ```
 
-Use `job_usage` and `job_usage_window` in MCP for the exact job. Windows use Europe/London calendar days and Monday-start weeks. Automatic attribution covers executor token counters observed for admitted turns. Included allowance observations are account-wide and can include concurrent or unrelated activity, lag and reset effects. The controller reports Standard-speed rate-card equivalents using the approved 14 December 2026 reference. [OpenAI pricing](https://developers.openai.com/codex/pricing)
+Use `job_usage` and `job_usage_window` in MCP for the exact job. Windows use Europe/London calendar days and Monday-start weeks. Executor token notifications provide observed subtotals for admitted turns. Codex 0.166.0 normally sends these snapshots before turn completion, but the completion event carries no final usage receipt and some responses omit counters. Reports mark available executor token subtotals as partial and leave their phase-equivalent credits unknown. Notifications arriving after turn completion are outside that turn's measurement. Included allowance observations are account-wide and can include concurrent or unrelated activity, lag and reset effects. If the backend omits account identity, a verified dedicated connection can support comparison within that connection only. Included-usage permission is checked independently. The controller reports Standard-speed rate-card equivalents using the approved 14 December 2026 reference. [OpenAI pricing](https://developers.openai.com/codex/pricing)
 
 Illustrative usage excerpt with synthetic figures:
 
@@ -162,7 +162,7 @@ Illustrative usage excerpt with synthetic figures:
   },
   "phases": {
     "design": {"coverage": "unknown", "equivalent_credits": null},
-    "implementation": {"coverage": "complete", "admitted_turns": 3, "equivalent_credits": 0.0395},
+    "implementation": {"coverage": "partial", "admitted_turns": 3, "equivalent_credits": null},
     "review": {"coverage": "unknown", "equivalent_credits": null},
     "rework": {"coverage": "unknown", "equivalent_credits": null}
   },
@@ -170,7 +170,7 @@ Illustrative usage excerpt with synthetic figures:
 }
 ```
 
-For supported scoped Sol evidence enter a whole-phase record through `usage-record` with `phase`, numeric `started_epoch` and `finished_epoch`, `turns`, `outcome` and a safe `provenance` label. Actual work also takes `model`, `reasoning_effort` and `speed`, plus optional `tokens` fields `input`, `cached_input`, `output`, `reasoning` and `cache_write`. Include unsuccessful work in phase totals. For unused rework record `outcome: "not_applicable"`, zero turns and identical start and end. A prior completed Sol-only job can use `phase: "sol_baseline"` with a `comparability` object listing screened labels for `scope`, `complexity`, `quality` and `review_and_rework_included: true`. Compare only jobs with equivalent quality and reliable coverage. A separate Luna rework job can select `usage_phase: "rework"` and appears under rework in calendar aggregates. Review its cost with the original job.
+For supported scoped Sol evidence enter a whole-phase record through `usage-record` with `phase`, numeric `started_epoch` and `finished_epoch`, `turns`, `outcome` and a safe `provenance` label. Actual work also takes `model`, `reasoning_effort` and `speed`, plus optional `tokens` fields `input`, `cached_input`, `output`, `reasoning` and `cache_write`. Include unsuccessful work in phase totals. For unused rework record `outcome: "not_applicable"`, zero turns and identical start and end. A prior completed Sol-only job can use `phase: "sol_baseline"` with a `comparability` object listing screened labels for `scope`, `complexity`, `quality` and `review_and_rework_included: true`. A savings comparison needs complete delegated and baseline totals plus comparable outcomes. Partial executor snapshots alone leave the comparison unavailable. A separate Luna rework job can select `usage_phase: "rework"` and appears under rework in calendar aggregates. Review its cost with the original job.
 
 ## Acceptance and runtime rollback
 

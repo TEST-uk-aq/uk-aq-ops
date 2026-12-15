@@ -213,12 +213,13 @@ def reviewed_handoff(entry):
 
 
 def compile_request(catalogue, request, ident):
-    keys(request, ("objectives", "deadline", "reserves"),
-         ("instructions", "reasoning_effort", "start_at", "exhaustion_policy", "follow_up_templates",
+    keys(request, ("objectives", "deadline"),
+         ("reserves", "instructions", "reasoning_effort", "start_at", "exhaustion_policy", "follow_up_templates",
           "profile", "model", "speed", "baseline_revision", "docs_revision", "buffers", "usage_phase",
           "files", "read_files", "allow_dirty", "contracts"))
     text(request["deadline"], "London deadline", 40)
-    keys(request["reserves"], (), tuple(WINDOWS))
+    reserves = request.get("reserves", {})
+    keys(reserves, (), tuple(WINDOWS))
     profile_name = request.get("profile", "overnight" if catalogue["defaults"]["mode"] == "overnight" else None)
     if profile_name not in (None, "daytime", "overnight"):
         raise PolicyError("Select daytime or overnight")
@@ -329,7 +330,8 @@ def compile_request(catalogue, request, ident):
 
     return {"repositories": repos, "tasks": tasks, "templates": templates, "operations": sorted(operations),
             **({"start_at": request["start_at"]} if "start_at" in request else {}),
-            "deadline": request["deadline"], "reserves": request["reserves"],
+            **({"reserves": reserves} if reserves else {}),
+            "deadline": request["deadline"],
             "reasoning_effort": request.get("reasoning_effort", "high" if profile_name
                                             else catalogue["defaults"].get("reasoning_effort", "medium"))}
 

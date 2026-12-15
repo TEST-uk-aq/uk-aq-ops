@@ -14,6 +14,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+from uuid import uuid4
 
 from overnight_isolation import SANDBOX, capture, egress_proxy, minimal_env, profile, terminate
 from overnight_policy import (PolicyError, contains_secret, load_json, overnight_auth_home, rate_observation,
@@ -163,6 +164,7 @@ class Codex:
         self.login_if_missing = login_if_missing
         self.reauthenticate = reauthenticate
         self.auth_verified = False
+        self.allowance_session = uuid4().hex
         self.config = config
         self.tick = tick
         self.binary = Path(config["codex_binary"])
@@ -506,8 +508,9 @@ class Codex:
                     reply.get("rateLimits") if isinstance(reply, dict) else None)
             if "reserve" in policy["bucket"].casefold() or (isinstance(item, dict) and item.get("normalModelSlug")):
                 return None
-        return rate_observation(reply, policy["bucket"], observed,
-                                account_pin=self.config.get("codex_account_sha256"), policy=policy)
+        verified_pin = self.config.get("codex_account_sha256") if self.auth_verified else None
+        return rate_observation(reply, policy["bucket"], observed, account_pin=verified_pin,
+                                account_session=self.allowance_session, policy=policy)
 
     def tool_result(self, request_id, result, *, success=True):
         self.send({"id": request_id, "result": {"success": success,

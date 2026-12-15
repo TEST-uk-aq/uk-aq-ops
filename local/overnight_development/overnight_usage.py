@@ -162,13 +162,13 @@ def turn_measurements(store, run, phase):
     for row in turn_entries(store, run):
         item = json.loads(row["message"])
         tokens = item.get("token_counters")
-        complete = bool(tokens and item.get("terminal_status") == "completed" and not item.get("error_count")
-                        and not item.get("selection_conflict"))
+        # App-server delivers cumulative snapshots without a final usage receipt.
+        # Even a successful terminal turn can have a response whose usage was omitted.
         entries.append({
             "phase": phase, "objective": item["task"], "turns": 1,
             "at": item.get("admitted_at", row["occurred"]), "elapsed_seconds": item.get("elapsed_ms", 0) / 1000,
-            "tokens": tokens, "coverage": "complete" if complete else "partial",
-            "equivalent_credits": equivalent(tokens, item.get("model"), item.get("reported_speed")) if complete else None,
+            "tokens": tokens, "coverage": "partial" if tokens else "unknown",
+            "equivalent_credits": None,
             "requested": {name: item.get(f"requested_{name}") for name in ("model", "effort", "speed")},
             "reported": {"model": item.get("model"), "effort": item.get("effective_effort"),
                          "speed": item.get("reported_speed")},
@@ -189,7 +189,8 @@ def total_measurements(entries, *, expected_turns=None):
     complete = bool(entries and (expected_turns is None or turns == expected_turns)
                     and all(item["coverage"] in ("complete", "not_applicable") for item in entries))
     return {
-        "coverage": "complete" if complete else ("partial" if entries or expected_turns else "unknown"),
+        "coverage": ("complete" if complete else "partial" if any(item["coverage"] in ("partial", "complete")
+                                                                for item in entries) else "unknown"),
         "admitted_turns": (turns if entries else None) if expected_turns is None else expected_turns,
         "elapsed_seconds_recorded": round(sum(item["elapsed_seconds"] for item in entries), 3) if entries else None,
         "observed_token_subtotals": tokens,

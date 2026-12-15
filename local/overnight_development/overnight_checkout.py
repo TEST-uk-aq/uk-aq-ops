@@ -93,6 +93,13 @@ def read_at(root, path, *, identity=None, limit=MAX_FILE):
         return None, None
 
 
+def read_checkout_file(root, path, identity):
+    try:
+        return read_at(root, path, identity=identity)
+    except (PolicyError, OSError):
+        raise PolicyError(f"Scoped path is no longer a safe regular file: {path}") from None
+
+
 def screened_source(data):
     if data is not None and contains_secret(data.decode("utf-8")):
         raise PolicyError("Probable credential in scoped source")
@@ -313,7 +320,7 @@ def validate_checkout(run, *, snapshots=()):
         raise PolicyError("Pinned local instructions changed")
     owned = {row["path"]: row for row in snapshots}
     for name, pin in direct["files"].items():
-        data, mode = read_at(root, relative(name), identity=identity)
+        data, mode = read_checkout_file(root, source_path(name), identity)
         row = owned.get(name)
         expected = (row["expected"], row["pending"]) if row else (pin["sha256"],)
         if content_digest(data) not in expected or (data is not None and mode != (
@@ -424,16 +431,57 @@ class DirectWorkspace(Workspace):
         self.direct = run["manifest"]["direct_checkout"]
         super().__init__(store, run, task, Path(self.direct["root"]), tick)
 
+    def scoped(self, name, *, write=False):
+        path = source_path(name, write=write)
+        if (name not in self.spec["write" if write else "read"] or
+                (name not in self.direct["files"] and (write or name not in self.direct["instructions"]))):
+            raise PolicyError("Path is outside the exact approved checkout scope")
+        return self.path / path
+
+    def file_state(self, name, snapshot):
+        path = self.scoped(name, write=name not in self.spec["read"])
+        body, mode = read_checkout_file(self.path, path.relative_to(self.path), self.direct["identity"])
+        digest = content_digest(body)
+        if name in self.direct["instructions"] and digest != self.direct["instructions"][name]:
+            raise PolicyError(f"Pinned local instructions changed: {name}")
+        if name in self.direct["files"]:
+            pin = self.direct["files"][name]
+            expected, expected_mode = (pin["sha256"],), pin["mode"]
+            if snapshot:
+                expected = (snapshot["expected"], snapshot["pending"])
+                expected_mode = snapshot["mode"] or 0o600
+            if digest not in expected or body is not None and mode != expected_mode:
+                raise PolicyError(f"Unexpected outside change in scope: {name}")
+        return screened_source(body), mode
+
     def file(self, path):
-        return screened_source(read_at(self.path, path.relative_to(self.path), identity=self.direct["identity"])[0])
+        name = path.relative_to(self.path).as_posix()
+        snapshot = self.store.one("SELECT expected,pending,mode FROM snapshots "
+                                  "WHERE run=? AND task=? AND experiment=? AND path=?", *self.identity, name)
+        return self.file_state(name, snapshot)[0]
+
+    def list_files(self):
+        snapshots = {row["path"]: row for row in self.rows()}
+        return {"paths": [{"path": name, "exists": self.file_state(name, snapshots.get(name))[0] is not None}
+                          for name in sorted(set(self.spec["read"] + self.spec["write"]))]}
+
+    def inputs(self, paths):
+        snapshots = {row["path"]: row for row in self.rows()}
+        size = 0
+        for name in sorted(set(paths)):
+            body, mode = self.file_state(name, snapshots.get(name))
+            if body is not None:
+                size += len(body)
+                if size > 32_000_000:
+                    raise PolicyError("Scoped input exceeds the bounded byte limit")
+                yield name, body, mode
 
     def reconcile(self):
         validate_checkout(self.run, snapshots=self.rows())
         super().reconcile()
 
     def archive_for(self, name, action, *, expected=None):
-        if not isinstance(name, str) or name not in self.spec["write"]:
-            raise PolicyError("Use an exact approved checkout file for archive operations")
+        self.scoped(name, write=True)
         pin = self.direct["files"][name]
         receipt = archive_one(self.store, self.path, self.direct["identity"], name, action=action,
                               exempt=self.direct["archive_exempt"], required=self.direct["archive_required"],
@@ -451,10 +499,8 @@ class DirectWorkspace(Workspace):
         return {"path": receipt.get("archive", str(path)), "status": receipt["status"]}
 
     def save(self, name, content, expected=None, **options):
-        if not isinstance(name, str) or name not in self.spec["write"]:
-            raise PolicyError("Use an exact approved checkout file")
-        self.reconcile()
         target = self.scoped(name, write=True)
+        self.reconcile()
         # The existing journal records exact screened pre-change bytes and the intended digest.
         result = super().save(name, content, expected, **options)
         if self.file(target) != content:
@@ -463,7 +509,7 @@ class DirectWorkspace(Workspace):
 
     def apply(self, target, content, mode):
         name = target.relative_to(self.path).as_posix()
-        path = source_path(name, write=True)
+        path = self.scoped(name, write=True).relative_to(self.path)
         row = next(row for row in self.rows() if row["path"] == name)
         self.tick()
         validate_checkout(self.run, snapshots=self.rows())

@@ -799,7 +799,7 @@ def paid_capacity(payload):
                for item in snapshots if isinstance(item, dict) for credits in [item.get("credits")])
 
 
-def rate_observation(payload, bucket, observed, *, account_pin=None, policy=None):
+def rate_observation(payload, bucket, observed, *, account_pin=None, account_session=None, policy=None):
     if not isinstance(payload, dict):
         return None
     buckets = payload.get("rateLimitsByLimitId") or {}
@@ -814,10 +814,12 @@ def rate_observation(payload, bucket, observed, *, account_pin=None, policy=None
               "ordinary_usage_allowed": payload.get("ordinaryUsageAllowed"),
               "limit_reached": bool(snapshot.get("rateLimitReachedType") or snapshot.get("spendControlReached"))}
     backend_account = payload.get("accountId")
-    if account_pin:
-        # Private comparison key. The identifier and the pin never appear in usage output.
-        result["_account_key"] = fingerprint([account_pin, backend_account]) if (
-            isinstance(backend_account, str) and 0 < len(backend_account) <= 256) else None
+    if account_pin and isinstance(backend_account, str) and 0 < len(backend_account) <= 256:
+        result["_account_key"] = fingerprint([account_pin, backend_account])
+    elif account_pin and backend_account is None and account_session:
+        # A verified connection is the comparison boundary when workspace identity is absent.
+        # This key confers no included-usage permission and cannot join across reconnects.
+        result["_account_key"] = fingerprint([account_pin, None, account_session])
     pending = {"primary": snapshot.get("primary"), "secondary": snapshot.get("secondary")}
     plan = (policy or {}).get("window_plan")
     names = {duration: name for name, duration in WINDOWS.items()}
