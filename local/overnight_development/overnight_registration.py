@@ -14,7 +14,6 @@ from overnight_policy import PolicyError, canonical, outside_sync
 from overnight_state import LockBusy, lock
 from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, is_safe, permitted_source, safe_source_name
 
-MAX_INVENTORY_FILES = 12000
 MAX_REGISTRATION_TEXT_BYTES = 128_000_000
 EXCLUDED = {".git", ".venv", "venv", "node_modules", "dist", "build", "generated", "__pycache__",
             "archive", "archives", "logs", "coverage", ".cache", ".wrangler", ".terraform"}
@@ -121,7 +120,9 @@ def atomic_bytes(path, raw):
 
 def load_policy(path):
     data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
-    if data.get("schema") != "uk-aq-luna-repository-policy.v1" or data.get("version") != 1:
+    version = data.get("version")
+    if (data.get("schema"), version) not in (("uk-aq-luna-repository-policy.v1", 1),
+                                                ("uk-aq-luna-repository-policy.v2", 2)):
         raise PolicyError("Unsupported shared repository policy")
     if set(data) != {"schema", "version", "authoritative_docs", "repositories", "live_evidence_targets",
                      "excluded_operational_paths", "protected_path_classes"}:
@@ -136,15 +137,29 @@ def load_policy(path):
     for ident, entry in data["repositories"].items():
         if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", ident):
             raise PolicyError("Invalid shared repository identifier")
-        if entry.get("environment") != "TEST" or not isinstance(entry.get("read"), list) or not isinstance(entry.get("write_eligible"), list):
+        if entry.get("environment") != "TEST":
+            raise PolicyError("TEST registration has an invalid source-only scope")
+        if ((version == 1 and "source_mode" in entry) or
+                (version == 2 and ident in {"uk-aq-naei-data", "uk-aq-sensors-ingest"}
+                 and "source_mode" in entry)):
+            raise PolicyError("Repository mode cannot be mixed with legacy or unavailable registration")
+        if version == 2 and ident not in {"uk-aq-naei-data", "uk-aq-sensors-ingest"}:
+            if (entry.get("source_mode") != "repository" or "read" in entry or
+                    "write_eligible" in entry or entry.get("verified") is not True):
+                raise PolicyError("Reviewed TEST applications require repository source eligibility")
+            entry["read"] = ["."]
+            entry["write_eligible"] = ["."]
+        elif not isinstance(entry.get("read"), list) or not isinstance(entry.get("write_eligible"), list):
             raise PolicyError("TEST registration has an invalid source-only scope")
         if entry.get("owner") != "TEST-uk-aq" or entry.get("repository") != TEST_IDENTITIES[ident]:
             raise PolicyError("The local source identity is outside the registered TEST repository catalogue")
         if ident in {"uk-aq-naei-data", "uk-aq-sensors-ingest"} and entry.get("verified") is not False:
             raise PolicyError("NAEI Data and Sensors Ingest remain unavailable until separately reviewed")
-        if any(not permitted_source(path, entry["read"]) for path in entry["write_eligible"]):
+        if any(path != "." and not permitted_source(path, entry["read"]) for path in entry["write_eligible"]):
             raise PolicyError("Write eligibility must be within the reviewed read scope")
         for path in (*entry["read"], *entry["write_eligible"]):
+            if path == "." and version == 2 and entry.get("source_mode") == "repository":
+                continue
             if safe_source_name(path).as_posix() != path:
                 raise PolicyError("Repository scopes must use canonical safe relative paths")
     for name, target in data["live_evidence_targets"].items():
@@ -157,7 +172,7 @@ def load_policy(path):
 def scope_files(root, scopes):
     names, directories = set(), 0
     for scope in scopes:
-        path = root / safe_source_name(scope)
+        path = root if scope == "." else root / safe_source_name(scope)
         if not path.exists() or path.is_symlink():
             continue
         if path.is_file():
@@ -179,8 +194,6 @@ def scope_files(root, scopes):
                 relative = item.relative_to(root).as_posix()
                 if not is_safe(relative):
                     continue
-                if len(names) >= MAX_INVENTORY_FILES:
-                    raise PolicyError("Registration scope exceeds its bounded file inventory")
                 names.add(relative)
     return names
 
@@ -209,7 +222,7 @@ def validate_scopes(root, scopes):
     if not isinstance(scopes, list) or not scopes:
         raise PolicyError("A verified repository needs explicit read scopes")
     for value in scopes:
-        path = root / safe_source_name(value)
+        path = root if value == "." else root / safe_source_name(value)
         if path.is_symlink() or not (path.is_dir() or path.is_file()) or path.resolve(strict=True) != path:
             raise PolicyError("A reviewed source path is missing or unsafe")
 
@@ -269,8 +282,6 @@ def inspect_checkout(ident, spec, root, git):
     index_entries = source.index
     tracked = set(committed) | set(index_entries)
     scoped_tracked = {name for name in tracked if is_safe(name) and source.allow(name)}
-    if len(scoped_tracked) > MAX_INVENTORY_FILES:
-        raise PolicyError("Registration scope exceeds its bounded tracked file inventory")
     work = scope_files(root, spec["read"])
     dirty_files, observed, excluded = {}, {}, {}
     text_bytes = 0
@@ -547,13 +558,53 @@ def apply(local_path, policy_path, state, review_path, sha256):
         entry = {"local_checkout": {"root": root, "archive_writes": archive_enabled},
                  "review": {"revision": row["head"], "paths": sorted(row["instruction_files"])},
                  "policy": {"read": spec["read"],
-                            "write": spec["write_eligible"] if archive_enabled else []},
+                            "write": spec["write_eligible"] if archive_enabled else [],
+                            **({"source_mode": "repository"} if spec.get("source_mode") == "repository" else {})},
                  "registration": {"environment": "TEST", "owner": spec["owner"],
                                   "repository": spec["repository"], "write_eligible": spec["write_eligible"],
                                   "root_identity": row["root_identity"], "git_identity": row["git_identity"],
                                   "head": row["head"], "instruction_files": row["instruction_files"],
                                   "enabled": True}}
         resolved["repositories"][row["id"]] = entry
+        if spec.get("source_mode") == "repository":
+            executor = catalogue.get("repositories", {}).get(row["id"])
+            if executor is None:
+                from overnight_installation import profile_for
+                if profile_for(__file__) == "full-controller":
+                    executor = catalogue["repositories"][row["id"]] = {
+                        "policy": {"read": ["."], "write": ["."] if archive_enabled else [],
+                                   "git": [], "checks": {}, "source_mode": "repository"},
+                        "local_checkout": {"root": root, "archive_writes": archive_enabled},
+                        "review": {"revision": row["head"],
+                                   "paths": sorted(row["instruction_files"])}
+                    }
+            if executor is not None:
+                if not isinstance(executor.get("policy"), dict):
+                    raise PolicyError("Reviewed executor profile is incomplete")
+                local_checkout = executor.setdefault("local_checkout", {})
+                if not isinstance(local_checkout, dict):
+                    raise PolicyError("Reviewed local checkout profile is incomplete")
+                local_checkout.update(root=root, archive_writes=archive_enabled)
+                executor["review"] = {"revision": row["head"],
+                                      "paths": sorted(row["instruction_files"])}
+                executor["policy"]["read"] = ["."]
+                executor["policy"]["write"] = ["."] if archive_enabled else []
+                executor["policy"]["source_mode"] = "repository"
+                executor["policy"]["agents_sha256"] = row["instruction_files"]["AGENTS.md"]
+                executor["policy"]["agents_files"] = {name: digest for name, digest in
+                                                       row["instruction_files"].items() if name != "AGENTS.md"}
+                checks = executor.setdefault("daytime_checks", {})
+                if not isinstance(checks, dict):
+                    raise PolicyError("Reviewed daytime checks require an exact object")
+                for builtin, applicability in (("python-parse", "python"),
+                                                ("markdown-structure", "markdown"),
+                                                ("scoped-diff-check", "all")):
+                    if not any(rule.get("builtin") == builtin for rule in checks.values() if isinstance(rule, dict)):
+                        name = f"luna-{builtin}"
+                        rule = {"builtin": builtin, "timeout": 30, "applies_to": [applicability]}
+                        if name in checks and checks[name] != rule:
+                            raise PolicyError("Existing reviewed daytime check name conflicts with repository defaults")
+                        checks[name] = rule
     for ident, reg in local.get("live_evidence", {}).items():
         target = next((entry for entry in policy["live_evidence_targets"].values()
                        if entry.get("target") == ident), None)
@@ -588,7 +639,7 @@ def apply(local_path, policy_path, state, review_path, sha256):
                                            "observed_at": reg["observed_at"], "paths": paths,
                                            "root_identity": [root_stat.st_dev, root_stat.st_ino],
                                            "git_identity": [git_stat.st_dev, git_stat.st_ino]}
-    # Existing narrow experiment scopes and every non-toolbox catalogue field remain untouched.
+    # Only v2 source eligibility changes executor profiles; Git, operations and other settings remain reviewed.
     old_resolved = toolbox.get("resolved_catalogue", {})
     previously_managed = set(old_resolved.get("live_sources", {})) if isinstance(old_resolved, dict) else set()
     prior_manual_live = {key: value for key, value in toolbox.get("live_sources", {}).items()

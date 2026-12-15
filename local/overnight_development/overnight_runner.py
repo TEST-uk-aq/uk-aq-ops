@@ -667,9 +667,11 @@ class Runner:
                    "turns_remaining": self.run["manifest"]["turns_per_task"] - task["turns"],
                    "prior_controller_result": context, "operator_steering": steering and steering["message"]}
         if self.direct:
+            dirty = [name for name, item in self.direct["files"].items() if item["dirty"]]
             details["direct_checkout"] = {"head": self.direct["head"], "contracts": sorted(self.direct["docs_files"]),
-                                          "pre_existing_edits": [name for name, item in self.direct["files"].items()
-                                                                 if item["dirty"]]}
+                                          "pre_existing_edits": dirty[:30] if self.direct.get("source_mode") == "repository" else dirty,
+                                          "pre_existing_edit_count": len(dirty),
+                                          "source_mode": self.direct.get("source_mode", "exact_files")}
         evidence = {name: {**{k: op["scope"][k] for k in ("provider", "kinds")}, "resource": op["resource"]}
                     for name, op in self.run["manifest"]["operations"].items()
                     if op["repo"] == task["repo"] and op["class"] == "evidence"
@@ -1020,8 +1022,9 @@ class Runner:
                         if (not isinstance(args, dict) or not isinstance(args.get("action"), str)
                                 or args["action"] not in BROKER_ACTIONS or len(canonical(args)) > 192_000):
                             raise PolicyError("Unsupported workspace action")
-                        keys(args, ("action", *BROKER_ACTIONS[args["action"]]), ("start_line", "end_line")
-                             if args["action"] == "read" else ())
+                        keys(args, ("action", *BROKER_ACTIONS[args["action"]]),
+                             ("start_line", "end_line") if args["action"] == "read" else
+                             ("path", "query") if args["action"] == "list" else ())
                         if any(not isinstance(value, str) for value in args.values()):
                             raise PolicyError("Workspace arguments must be strings")
                         if args["action"] == "evidence":
@@ -1372,7 +1375,7 @@ class Runner:
                              f'{work.task["id"]} read {source["task"]} experiment {source.get("experiment", "index")} '
                              f'page {source["page"]}')
         elif kind == "list":
-            result = work.list_files()
+            result = work.list_files(action.get("path"), action.get("query"))
         elif kind == "search":
             result = work.search(action.get("query"))
         elif kind == "read":
@@ -1431,6 +1434,11 @@ class Runner:
         changes = self.workspace.changes()
         expected = self.workspace.candidate_hash()
         required = self.workspace.spec.get("checks", {})
+        if self.workspace.spec.get("source_mode") == "repository":
+            from overnight_workspace import applicable_checks
+            required, unsupported = applicable_checks(required, changes)
+            if unsupported:
+                self.store.event(self.id, "structural_unsupported", canonical({"classes": unsupported}))
         if changes and not required:
             raise PolicyError("An edited candidate needs an operator-pinned structural check before retention or deployment")
         inputs = self.workspace.validation_digest() if required else None

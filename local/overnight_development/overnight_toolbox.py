@@ -292,7 +292,10 @@ class Toolbox:
                 "coverage": {"inspected": len(items), "omitted": 0, "unknown": blocked}, "counts": dict(counts)}
 
     def status_data(self, src, paths, page, inventory):
-        chosen, coverage = src.select(paths, ("head", "index", "worktree"))
+        broad_page = paths is None and src.entry.get("policy", {}).get("source_mode") == "repository"
+        chosen, coverage = src.select(paths, ("head", "index", "worktree"),
+                                      offset=(page - 1) * 10 if broad_page else 0,
+                                      maximum=10 if broad_page else MAX_SCOPE)
         rules = src.instructions(chosen)
         counts, rows = Counter(), []
         for name in chosen:
@@ -318,7 +321,12 @@ class Toolbox:
                   "changed_paths": len(rows), "instructions": rules, "coverage": coverage,
                   "status": summary_state(coverage)}
         if inventory:
-            result.update(evidence_rows(rows, page, coverage=coverage))
+            if broad_page:
+                result.update(items=rows, pagination={"page": page, "page_size": 10,
+                                                     "total_source_paths": coverage["selected"],
+                                                     "next_page": page + 1 if coverage["remaining_after_page"] else None})
+            else:
+                result.update(evidence_rows(rows, page, coverage=coverage))
         else:
             result["sample_changed_paths"] = [item["path"] for item in rows[:8]]
         return result
@@ -357,14 +365,19 @@ class Toolbox:
         else:
             candidates = set(left.entries(a)) | set(right.entries(b))
             if a == "worktree":
-                candidates.update(left.settings.get("untracked", []))
+                candidates.update(left.untracked())
             if b == "worktree":
-                candidates.update(right.settings.get("untracked", []))
+                candidates.update(right.untracked())
             chosen = sorted(name for name in candidates if is_safe(name) and left.allow(name) and right.allow(name))
             excluded = len(candidates) - len(chosen)
-        coverage = {"selected": len(chosen), "inspected": min(MAX_SCOPE,len(chosen)),
-                    "omitted": max(0,len(chosen)-MAX_SCOPE), "excluded": excluded, "unknown": 0}
-        chosen = chosen[:MAX_SCOPE]
+        broad_page = paths is None and left.entry.get("policy", {}).get("source_mode") == "repository"
+        total = len(chosen)
+        offset = (request["page"] - 1) * 10 if broad_page else 0
+        limit = 10 if broad_page else MAX_SCOPE
+        chosen = chosen[offset:offset + limit]
+        coverage = {"selected": total, "inspected": len(chosen),
+                    "omitted": total - len(chosen), "excluded": excluded, "unknown": 0,
+                    "source_offset": offset, "remaining_after_page": max(0, total - offset - len(chosen))}
         left.instructions(chosen)
         if left is not right:
             right.instructions(chosen)
@@ -399,7 +412,12 @@ class Toolbox:
             result["observed_line_totals"] = {key:lines[key] for key in ("added","deleted","files_with_line_counts",
                                                                          "files_without_line_counts")}
         if request.get("inventory",True) or request["page"]>1:
-            result.update(evidence_rows(rows,request["page"],coverage=coverage))
+            if broad_page:
+                result.update(items=rows, pagination={"page": request["page"], "page_size": 10,
+                                                      "total_source_paths": total,
+                                                      "next_page": request["page"] + 1 if coverage["remaining_after_page"] else None})
+            else:
+                result.update(evidence_rows(rows,request["page"],coverage=coverage))
         else:
             result["sample_changed_paths"]=[item["path"] for item in rows[:8]]
             result["inventory_rows"]=len(rows)
@@ -419,14 +437,19 @@ class Toolbox:
                 direct = run["manifest"].get("direct_checkout")
                 if not direct or repo not in run["manifest"]["repos"] or direct["root"] != str(src.git.root):
                     raise PolicyError("Job does not own a baseline for this repository")
-                names = request.get("paths") or sorted(direct["files"])
-                names = exact_paths(names)
-                if any(name not in direct["files"] or not src.allow(name) for name in names):
+                broad = direct.get("source_mode") == "repository"
+                all_names = sorted(set(direct["files"]) | {
+                    row["path"] for row in self.store.rows("SELECT path FROM snapshots WHERE run=?", run["id"])})
+                source_page = broad and request.get("paths") is None
+                names = (all_names[(request["page"] - 1) * 10:request["page"] * 10]
+                         if source_page else request.get("paths") or all_names)
+                names = exact_paths(names) if names else []
+                if any((name not in direct["files"] and not broad) or not src.allow(name) for name in names):
                     raise PolicyError("File is outside the approved job baseline")
                 src.instructions(names)
                 rows = []
                 for name in names:
-                    pin = direct["files"][name]
+                    pin = direct["files"].get(name, {"sha256": "missing", "dirty": False})
                     current = src.file("worktree",name)
                     receipt = self.store.one("SELECT expected,pending FROM snapshots WHERE run=? AND path=?",
                                              run["id"],name)
@@ -434,6 +457,12 @@ class Toolbox:
                                  "current":current.public(),"delegated_sha256":receipt["expected"] if receipt else None,
                                  "controller_write_confirmed":bool(receipt and not receipt["pending"] and
                                                                    (current.digest or ("missing" if current.state=="missing" else None)) == receipt["expected"])})
+                if source_page:
+                    return {"job": request["job"], "baseline_head": direct["head"],
+                            "right": src.identity("worktree"), "items": rows,
+                            "pagination": {"page": request["page"], "page_size": 10,
+                                           "total_source_paths": len(all_names),
+                                           "next_page": request["page"] + 1 if request["page"] * 10 < len(all_names) else None}}
                 return {"job":request["job"],"baseline_head":direct["head"],"right":src.identity("worktree"),
                         **evidence_rows(rows,request["page"])}
             if request.get("stages"):

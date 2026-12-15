@@ -361,6 +361,7 @@ class RepoSource:
         self.header = git.header() if revision is None else None
         self.index = git.index() if revision is None else {}
         self._trees, self._objects, self.working = {}, {}, {}
+        self._untracked_names = None
         self.work_bytes = 0
 
     def endpoint(self, endpoint):
@@ -389,7 +390,28 @@ class RepoSource:
     def allow(self, name):
         return permitted_source(name, self.policy)
 
-    def select(self, paths, endpoints):
+    def untracked(self):
+        if self.entry.get("policy", {}).get("source_mode") != "repository":
+            return self.settings.get("untracked", [])
+        if self._untracked_names is None:
+            result = []
+            for current, dirs, files in os.walk(self.git.root, followlinks=False):
+                self.git.tick()
+                parent = Path(current)
+                dirs[:] = sorted(name for name in dirs if not (parent / name).is_symlink() and
+                                 is_safe((parent / name).relative_to(self.git.root).as_posix()))
+                for item in files:
+                    path = parent / item
+                    name = path.relative_to(self.git.root).as_posix()
+                    if (path.is_symlink() or name in self.index or name in self.entries("head") or
+                            not is_safe(name) or not self.allow(name)):
+                        continue
+                    if self.git.check_untracked(name):
+                        result.append(name)
+            self._untracked_names = sorted(result)
+        return self._untracked_names
+
+    def select(self, paths, endpoints, *, offset=0, maximum=MAX_SCOPE):
         excluded = 0
         if paths is not None:
             names = exact_paths(paths)
@@ -400,11 +422,14 @@ class RepoSource:
             for endpoint in endpoints:
                 candidates.update(self.entries(endpoint))
             if "worktree" in endpoints:
-                candidates.update(self.settings.get("untracked", []))
+                candidates.update(self.untracked())
             names = sorted(name for name in candidates if is_safe(name) and self.allow(name))
             excluded = len(candidates) - len(names)
-        return names[:MAX_SCOPE], {"selected": len(names), "inspected": min(len(names),MAX_SCOPE),
-                                   "omitted": max(0, len(names) - MAX_SCOPE), "excluded": excluded}
+        chosen = names[offset:offset + maximum]
+        return chosen, {"selected": len(names), "inspected": len(chosen),
+                        "omitted": len(names) - len(chosen), "excluded": excluded,
+                        "source_offset": offset,
+                        "remaining_after_page": max(0, len(names) - offset - len(chosen))}
 
     def instructions(self, names):
         if self.environment == "LIVE":
@@ -437,7 +462,7 @@ class RepoSource:
         try:
             with parent_fd(self.git.root, path, identity=self.git.identity) as fd:
                 info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-                if untracked and (name not in self.settings.get("untracked", []) or not self.git.check_untracked(name)):
+                if untracked and (name not in self.untracked() or not self.git.check_untracked(name)):
                     return Blob("outside_untracked_scope")
                 mode = "100755" if info.st_mode & 0o100 else "100644"
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

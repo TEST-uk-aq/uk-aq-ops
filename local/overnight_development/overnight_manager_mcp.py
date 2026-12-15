@@ -21,7 +21,7 @@ from pydantic import AfterValidator, Field, StringConstraints, ValidationError
 from overnight import spawn_background, view
 from overnight_installation import profile_for
 from overnight_checkout import MAX_PATHS, direct_diff, direct_report
-from overnight_policy import PolicyError, clean, keys, private_dir, slug
+from overnight_policy import PolicyError, clean, fingerprint, keys, private_dir, slug
 from overnight_preparation import Operator, launch_run, prepare_run, private_path, read_object
 from overnight_state import Store
 from overnight_state import write_atomic
@@ -46,7 +46,7 @@ class Reserves(Arguments):
 class DaytimeRequest(Arguments):
     objectives: Annotated[list[TemplateSelection | FreeFormSelection], Field(min_length=1, max_length=1)]
     deadline: Annotated[str, StringConstraints(min_length=10, max_length=40), AfterValidator(london_deadline)]
-    files: Files
+    files: Files = Field(default_factory=list)
     read_files: Files = Field(default_factory=list)
     allow_dirty: Files = Field(default_factory=list)
     contracts: Annotated[list[FilePath], Field(max_length=8)] = Field(default_factory=list)
@@ -99,6 +99,10 @@ class Handover(Job):
     baseline_digest: Digest | None = None
 
 
+class JobReport(Job):
+    page: Annotated[int, Field(ge=1)] = 1
+
+
 TOOLS = {
     "prepare_daytime": Tool(Prepare, "Prepare a bounded, inert direct TEST proposal. The operator approves and launches locally.", write=True),
     "automatic_admit": Tool(Admit, "Admit one exact eligible daytime proposal under active operator standing policy.", write=True),
@@ -109,7 +113,7 @@ TOOLS = {
     "registration_review": Tool(RegistrationSelection, "Prepare an inert reviewed registration change when permissions or identity changed.", write=True),
     "registration_refresh": Tool(RegistrationSelection, "Refresh an inert exact TEST registration proposal when needed.", write=True),
     "job_status": Tool(Job, "Read status for the exact locally bound job.", idempotent=True),
-    "job_report": Tool(Job, "Read screened implementation evidence, archives and changed-file inventory.", idempotent=True),
+    "job_report": Tool(JobReport, "Read screened implementation evidence, archives and changed-file inventory.", idempotent=True),
     "job_diff": Tool(Diff, "Review one page of exact delegated source changes against its pre-change working-tree bytes.",
                      idempotent=True),
     "job_usage": Tool(Job, "Read per-job and per-objective usage and coverage.", idempotent=True),
@@ -147,11 +151,15 @@ class Binding:
     def approval(self, draft):
         direct = draft["direct_checkout"]
         policy = draft["usage"]
+        broad = direct.get("source_mode") == "repository"
         return {
             **project("proposal", draft, None, draft["proposal"]),
             "job": draft["proposal"], "profile": "daytime", "head": direct["head"],
-            "reviewed_dirty_paths": [name for name, pin in direct["files"].items() if pin["dirty"]],
-            "approved_source_paths": sorted(direct["files"]), "speed": draft["codex_speed"],
+            "reviewed_dirty_paths": None if broad else [name for name, pin in direct["files"].items() if pin["dirty"]],
+            "pre_existing_edit_count": direct["pre_existing_edits"] if broad else None,
+            "approved_source_paths": None if broad else sorted(direct["files"]),
+            "source_mode": direct.get("source_mode", "exact_files"),
+            "inventory_sha256": direct.get("inventory_sha256"), "speed": draft["codex_speed"],
             "allowance_policy": {name: policy[name] for name in ("mode", "bucket", "max_age_seconds", "five_hour", "weekly")},
             "operator_commands": {name: shlex.join([sys.executable, "-E", "-s", "-B",
                 str(Path(__file__).with_name("overnight.py")), "--root", str(self.state), "--operator", str(self.operator),
@@ -240,9 +248,10 @@ class Binding:
                 run = store.run(job["run"])
                 manifest = run["manifest"]
                 repo = manifest["tasks"][0]["repo"]
-                writes = manifest["repos"][repo]["write"]
-                reads = sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
                 recorded = recorded_result(store, run)
+                broad = manifest["direct_checkout"].get("source_mode") == "repository"
+                writes = list(recorded["files"]) if broad else manifest["repos"][repo]["write"]
+                reads = [] if broad else sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
                 baseline = observe(Operator(self.operator), repo, writes, reads,
                                    recorded_archives=recorded["archives"],
                                    docs_authority=recorded.get("docs_authority"))
@@ -251,6 +260,10 @@ class Binding:
                     if params["baseline_digest"] != baseline["digest"]:
                         raise PolicyError("Pro working tree changed before exact handover verification")
                     return {"job": params["job"], "status": "matched"}
+                if broad:
+                    return {"job": params["job"], "status": "verified", "baseline_digest": baseline["digest"],
+                            "recorded_result_digest": fingerprint(recorded), "changed_files": len(recorded["files"]),
+                            "archives": len(recorded["archives"]), "report": direct_report(store, job["run"])}
                 return {"job": params["job"], "baseline": baseline, "recorded_result": recorded,
                         "report": direct_report(store, job["run"])}
             if name == "prepare_receipt":
@@ -282,7 +295,7 @@ class Binding:
             output["job"] = job["id"]
             output["profile"] = "daytime"
             if method == "report":
-                output["working_tree"] = direct_report(store, run_id)
+                output["working_tree"] = direct_report(store, run_id, params.get("page", 1))
             else:
                 receipt = store.one("SELECT kind FROM events WHERE run=? AND kind IN "
                                     "('checkout_reserved','checkout_reservation_end') ORDER BY id DESC LIMIT 1", run_id)

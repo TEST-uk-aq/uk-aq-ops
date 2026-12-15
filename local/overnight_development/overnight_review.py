@@ -16,14 +16,13 @@ from overnight_policy import (PolicyError, REVISION, candidate_digest, canonical
                               content_digest, integer, keys, outside_sync, private_file, relative, slug)
 from overnight_remote import GitTransport
 from overnight_state import INVOCATION_NAME, Store, unique_fields
-from overnight_workspace import MAX_FILE, archive_eligible, permitted, safe_name
+from overnight_workspace import MAX_FILE, applicable_checks, archive_eligible, permitted, safe_name
 
 
 METHODS = ("retained_candidates", "candidate_diff")
 MAX_APPROVAL_BYTES = 32_768
 MAX_CANDIDATES = 24
 INVENTORY_PAGE_SIZE = 2
-MAX_FILES = 40
 INVENTORY_FILES = 3
 MAX_HUNKS = 100_000
 MAX_RESPONSE_BYTES = 18_000
@@ -425,7 +424,7 @@ def snapshots_for(store, row):
     identity = (row["run"], row["task"], row["number"])
     sizes = store.one("SELECT count(*) AS count, COALESCE(sum(length(original)),0) AS bytes FROM snapshots "
                       "WHERE run=? AND task=? AND experiment=?", *identity)
-    if sizes["count"] > MAX_FILES or sizes["bytes"] > MAX_CONTENT_BYTES:
+    if sizes["bytes"] > MAX_CONTENT_BYTES:
         raise Unavailable("inspection_limit")
     rows = store.rows("SELECT path,original,mode,expected,pending FROM snapshots "
                       "WHERE run=? AND task=? AND experiment=? ORDER BY path", *identity)
@@ -436,6 +435,9 @@ def snapshots_for(store, row):
 
 def structural_status(row, spec, snapshots):
     required = spec.get("checks", {})
+    if spec.get("source_mode") == "repository":
+        required, _ = applicable_checks(required, [name for name, item in snapshots.items()
+                                                   if item["expected"] != content_digest(item["original"])])
     checks = json.loads(row["structural"] or "{}")
     if not required or not checks:
         return "not_recorded"
@@ -696,7 +698,9 @@ def request_review(approval, method, params):
         entry = approval.candidates.get(safe_identifier(params["candidate_id"]))
         if entry is None:
             raise PolicyError("Candidate is outside the local review approval")
-        file_page = integer(params.get("file_page", 1), 1, MAX_FILES, "diff file page")
+        file_page = params.get("file_page", 1)
+        if type(file_page) is not int or file_page < 1:
+            raise PolicyError("Diff file page must be a positive integer")
         hunk_page = integer(params.get("hunk_page", 1), 1, MAX_HUNKS, "diff hunk page")
         result = inspect(approval, entry, BUDGET_SECONDS, file_page, hunk_page)
     else:

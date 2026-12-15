@@ -83,12 +83,37 @@ def dispatch(store, binding, method, arguments):
         run = store.run(row["run"])
         manifest = run["manifest"]
         repo = manifest["tasks"][0]["repo"]
-        writes = manifest["repos"][repo]["write"]
-        reads = sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
         recorded = recorded_result(store, run)
+        broad = manifest["direct_checkout"].get("source_mode") == "repository"
+        writes = list(recorded["files"]) if broad else manifest["repos"][repo]["write"]
+        reads = [] if broad else sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
         baseline = observe(operator, repo, writes, reads, recorded_archives=recorded["archives"],
                            docs_authority=recorded.get("docs_authority"))
         verify_recorded_observation(recorded, baseline)
+        if broad:
+            page = arguments.get("page", 1)
+            if type(page) is not int or page < 1:
+                raise PolicyError("Select a positive handover page")
+            names = sorted(recorded["files"])
+            first = (page - 1) * 10
+            if first >= len(names) and (names or page != 1):
+                raise PolicyError("Handover page exceeds recorded changes")
+            chosen = names[first:first + 10]
+            baseline_digest = baseline["digest"]
+            result_digest = fingerprint(recorded)
+            return {"job": job, "run": row["run"],
+                    "baseline": {**baseline, "files": {name: baseline["files"][name] for name in chosen},
+                                 "archives": {name: baseline["archives"][name] for name in chosen
+                                              if name in baseline["archives"]}},
+                    "recorded_result": {**recorded,
+                                        "files": {name: recorded["files"][name] for name in chosen},
+                                        "archives": {name: recorded["archives"][name] for name in chosen
+                                                     if name in recorded["archives"]}},
+                    "baseline_digest": baseline_digest, "recorded_digest": result_digest,
+                    "page": page, "next_page": page + 1 if first + 10 < len(names) else None,
+                    "total_files": len(names),
+                    "report": {"source_mode": "repository", "changed_files": len(names),
+                               "archives": len(recorded["archives"])}}
         return {"job": job, "run": row["run"], "baseline": baseline,
                 "recorded_result": recorded,
                 "report": direct_report(store, row["run"])}

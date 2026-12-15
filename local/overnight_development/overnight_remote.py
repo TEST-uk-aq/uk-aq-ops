@@ -360,11 +360,14 @@ class GitTransport:
         # Include ancestor instructions of exact file scopes and nested instructions
         # inside declared directory scopes, plus a possible root override.
         names = {"AGENTS.md", "AGENTS.override.md"}
-        for prefix in spec["read"] + spec["write"]:
-            path = relative(prefix)
-            names.update((parent / filename).as_posix() for parent in path.parents
-                         for filename in ("AGENTS.md", "AGENTS.override.md"))
-        target_paths = sorted(names | set(spec["read"] + spec["write"]))
+        if spec.get("source_mode") == "repository":
+            target_paths = []
+        else:
+            for prefix in spec["read"] + spec["write"]:
+                path = relative(prefix)
+                names.update((parent / filename).as_posix() for parent in path.parents
+                             for filename in ("AGENTS.md", "AGENTS.override.md"))
+            target_paths = sorted(names | set(spec["read"] + spec["write"]))
         entries = self.git(directory, "--literal-pathspecs", "ls-tree", "-r", "--name-only", "-z", revision,
                            "--", *target_paths, limit=1_000_000).split("\0")
         found = {name for name in entries if Path(name).name.casefold() in {"agents.md", "agents.override.md"}}
@@ -559,11 +562,14 @@ class Git(GitTransport):
                 raise PolicyError(f"Candidate tree content or executable mode mismatch: {name}")
 
     def verify_input_tree(self, workspace, tree, *, changing=()):
-        paths = sorted(set(workspace.spec["read"] + workspace.spec["write"]))
+        paths = (sorted(name for name in workspace.changes() if not name.startswith("archive/"))
+                 if workspace.spec.get("source_mode") == "repository" else
+                 sorted(set(workspace.spec["read"] + workspace.spec["write"])))
         if not paths:
             return
-        output = self.git(workspace.path, "--literal-pathspecs", "ls-tree", "-r", "-z", tree, "--", *paths,
-                          limit=1_000_000)
+        output = "".join(self.git(workspace.path, "--literal-pathspecs", "ls-tree", "-r", "-z", tree,
+                                  "--", *paths[offset:offset + 40], limit=1_000_000)
+                         for offset in range(0, len(paths), 40))
         entries = dict((path, metadata) for item in output.split("\0") if item
                        for metadata, path in [item.split("\t", 1)])
         for name, data, mode in workspace.inputs(paths):

@@ -26,7 +26,7 @@ class Arguments(BaseModel):
 
 
 class Paged(Arguments):
-    page: Annotated[int,Field(ge=1,le=4000)] = 1
+    page: Annotated[int,Field(ge=1)] = 1
 
 
 class Archive(Paged):

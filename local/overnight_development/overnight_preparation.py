@@ -502,7 +502,7 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             repo = compiled["tasks"][0]["repo"]
             if remote_baseline is not None:
                 from overnight_delegation_baseline import compare, observe
-                local_baseline = observe(operator, repo, request["files"], request.get("read_files", []))
+                local_baseline = observe(operator, repo, request.get("files", []), request.get("read_files", []))
                 if compare(remote_baseline, local_baseline)["status"] != "matched":
                     raise PolicyError("Air and Pro scoped TEST checkout baselines differ")
                 options["air_baseline"] = remote_baseline
@@ -521,17 +521,20 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                     raise PolicyError("Direct daytime checks require reviewed file applicability")
                 classes = {"markdown" if name.lower().endswith(".md") else
                            "python" if name.lower().endswith(".py") else "all" for name in writes}
-                selected = {name: rule for name, rule in rules.items()
-                            if "all" in rule["applies_to"] or classes.intersection(rule["applies_to"])}
+                selected = (rules if direct.get("source_mode") == "repository" else
+                            {name: rule for name, rule in rules.items()
+                             if "all" in rule["applies_to"] or classes.intersection(rule["applies_to"])})
                 if not any(rule.get("builtin") == "scoped-diff-check" for rule in selected.values()):
                     raise PolicyError("Direct daytime edits require the reviewed scoped whitespace check")
-                if any(kind in classes and not any(kind in rule["applies_to"] for rule in selected.values())
+                if direct.get("source_mode") != "repository" and any(kind in classes and not any(kind in rule["applies_to"] for rule in selected.values())
                        for kind in ("python", "markdown")):
                     raise PolicyError("Python and Markdown edits need their applicable reviewed structural checks")
                 catalogue["repositories"][repo]["policy"]["checks"] = selected
             catalogue["defaults"]["docs_revision"] = direct["docs_revision"]
             catalogue["defaults"].update(mode="local", experiments_per_task=1, max_tasks=1)
-            catalogue["repositories"][repo]["policy"].update(read=reads + sorted(direct["instructions"]), write=writes)
+            catalogue["repositories"][repo]["policy"].update(
+                read=reads if direct.get("source_mode") == "repository" else reads + sorted(direct["instructions"]),
+                write=writes)
 
         until = deadline(request["deadline"])
         if not time.time() < until <= time.time() + (86400 if profile == "daytime" else 7 * 86400):
@@ -876,8 +879,9 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                     raise PolicyError("Air scoped baseline changed after preparation")
                 from overnight_delegation_baseline import compare, observe
                 direct = manifest["direct_checkout"]
-                writes = manifest["repos"][manifest["tasks"][0]["repo"]]["write"]
-                reads = sorted(set(direct["files"]) - set(writes))
+                broad = direct.get("source_mode") == "repository"
+                writes = [] if broad else manifest["repos"][manifest["tasks"][0]["repo"]]["write"]
+                reads = [] if broad else sorted(set(direct["files"]) - set(writes))
                 observed = observe(operator, manifest["tasks"][0]["repo"], writes, reads)
                 if compare(remote_baseline, observed)["status"] != "matched":
                     raise PolicyError("Air and Pro scoped TEST checkout baselines differ at admission")

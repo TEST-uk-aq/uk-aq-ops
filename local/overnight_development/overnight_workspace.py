@@ -8,6 +8,7 @@ import stat
 from tempfile import mkdtemp
 from datetime import datetime
 import shutil
+import subprocess
 
 from overnight_isolation import candidate_check, profile_check
 from overnight_policy import LONDON, PolicyError, candidate_digest, clean, contains_secret, content_digest, fingerprint, relative
@@ -17,39 +18,65 @@ from overnight_state import write_atomic
 MAX_FILE = 1_000_000
 MAX_TRANSFER = 48_000
 MAX_READ_LINES = 601
-PROTECTED = {".git", ".github", ".codex", ".agents", "archive", "system_docs",
-             "node_modules", "auth.json"}
-REPO_METADATA = {"package-lock.json", ".gitignore", ".gitattributes"}
+PROTECTED = {".git", ".codex", ".agents", "archive", "archives", "system_docs", "system_docs_legacy",
+             "node_modules", ".venv", "venv", "dist", "build", "generated", "__pycache__",
+             "coverage", ".pytest_cache", ".terraform", ".wrangler", ".cache", "auth.json",
+             "private", "secrets", "credentials", "logs", "backups", "transcripts"}
 SENSITIVE_FILES = {".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials", ".ssh",
                    "credentials.json", "secrets.json", ".gitmodules", ".gitconfig", "known_hosts"}
+OPERATIONAL_SETTINGS = {"cloudflare/scheduler/jobs.toml"}
 
 
 def permitted(path, allow):
-    return any(path == relative(prefix) or relative(prefix) in path.parents for prefix in allow)
+    return any(prefix == "." or path == relative(prefix) or relative(prefix) in path.parents for prefix in allow)
 
 
 def safe_name(path, *, write=False):
+    if contains_secret(path.as_posix()) or any(ord(char) < 32 for char in path.as_posix()):
+        raise PolicyError("Use a screened ordinary source path")
+    if write and path.as_posix().casefold() in OPERATIONAL_SETTINGS:
+        raise PolicyError("Operational settings require separate authority")
     for part in path.parts:
         lower = part.casefold()
-        if (lower in SENSITIVE_FILES or lower.startswith((".env.", ".aws", ".gnupg", ".config")) or
+        template = lower in {".env.example", ".env.template", ".env.sample"}
+        if ((lower in SENSITIVE_FILES or lower.startswith((".env.", ".aws", ".gnupg", ".config"))) and not template or
                 lower.endswith((".pem", ".p12", ".key", ".sqlite", ".sqlite3", ".keystore"))):
             raise PolicyError("Protected credential or state path")
-        if not write and lower in REPO_METADATA:
-            continue
-        if ((lower in PROTECTED or lower in REPO_METADATA) and (write or lower != ".github")
-                or lower.startswith(".git") and lower != ".github"):
+        if (lower in PROTECTED or
+                (lower.startswith((".env", ".aws", ".gnupg", ".config", "credentials.", "secrets.", "auth.")) and not template) or
+                lower.endswith((".local.json", ".local.toml", ".local.yaml", ".local.yml",
+                                ".log", ".bak", ".zip", ".tar", ".gz"))):
             raise PolicyError("Protected repository path")
-        if write and lower in {"agents.md", "agents.override.md", "makefile", "dockerfile", "package.json"}:
-            raise PolicyError("Protected instructions or execution entry point")
+        if write and lower in {"agents.md", "agents.override.md", "agents_base.md"}:
+            raise PolicyError("Repository authority instructions require separate review")
 
 
 def archive_eligible(path, repository=None):
     source_like = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".sh",
-                   ".sql", ".rs", ".go", ".rb", ".java", ".c", ".cpp", ".swift"}
-    if repository == "uk-aq-website":
-        source_like.update((".html", ".css"))
-    return path.suffix.lower() in source_like and not any(
-        part.casefold().startswith(("test", "fixture", "docs", "generated")) for part in path.parts)
+                   ".sql", ".rs", ".go", ".rb", ".java", ".c", ".cpp", ".swift",
+                   ".html", ".css"}
+    workflow = path.parts[:2] == (".github", "workflows") and path.suffix.lower() in {".yml", ".yaml"}
+    implementation = path.name.casefold() in {"dockerfile", "makefile"}
+    excluded = {"test", "tests", "__tests__", "fixtures", "fixture", "docs", "documentation", "generated"}
+    return (path.suffix.lower() in source_like or workflow or implementation) and not any(
+        part.casefold() in excluded for part in path.parts[:-1]) and not (
+        not workflow and path.name.casefold().startswith(("test_", "test-")))
+
+
+def applicable_checks(checks, paths):
+    classes = set()
+    suffixes = {".py": "python", ".md": "markdown", ".js": "javascript",
+                ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+                ".ts": "typescript", ".tsx": "typescript", ".sh": "shell",
+                ".sql": "sql", ".yaml": "yaml", ".yml": "yaml", ".json": "json"}
+    for name in paths:
+        if not name.startswith("archive/"):
+            classes.add(suffixes.get(Path(name).suffix.lower(), "other"))
+    selected = {name: rule for name, rule in checks.items()
+                if "applies_to" not in rule or "all" in rule["applies_to"]
+                or classes.intersection(rule["applies_to"])}
+    supported = {kind for rule in selected.values() for kind in rule.get("applies_to", [])}
+    return selected, sorted(classes - supported)
 
 
 class Workspace:
@@ -65,6 +92,16 @@ class Workspace:
         safe_name(path, write=write)
         if not permitted(path, self.spec["write" if write else "read"]):
             raise PolicyError("Path is outside the operator-authorised scope")
+        if self.spec.get("source_mode") == "repository":
+            result = subprocess.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c",
+                                     "protocol.allow=never", "check-ignore", "--", path.as_posix()],
+                                    cwd=self.path, env={"PATH": "/usr/bin:/bin", "LANG": "C",
+                                                        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                                                        "GIT_OPTIONAL_LOCKS": "0"},
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=3)
+            if result.returncode != 1:
+                raise PolicyError("Ignored or uncheckable source is outside repository-wide eligibility")
         target = self.path / path
         cursor = self.path
         for part in path.parts:
@@ -128,30 +165,43 @@ class Workspace:
             raise PolicyError("The proposed edit must match exactly once")
         return self.save(name, before.replace(find, replacement, 1).encode(), expected, narrow_edit=True)
 
-    def list_files(self):
+    def list_files(self, prefix=None, query=None):
+        if query is not None and (not query.isdecimal() or int(query) < 1):
+            raise PolicyError("List page must be a bounded decimal page number")
+        page = int(query or "1")
         found = {}
-        for prefix in sorted(set(self.spec["read"] + self.spec["write"])):
-            candidate = self.scoped(prefix, write=not permitted(relative(prefix), self.spec["read"]))
+        scopes = [prefix] if prefix is not None else sorted(set(self.spec["read"] + self.spec["write"]))
+        for selected in scopes:
+            writing = selected != "." and not permitted(relative(selected), self.spec["read"])
+            candidate = self.path if selected == "." else self.scoped(selected, write=writing)
             if candidate.is_dir() and not candidate.is_symlink():
                 for root, dirs, files in os.walk(candidate, followlinks=False):
-                    dirs[:] = [name for name in sorted(dirs) if not name.startswith(".") and
-                               name.casefold() not in PROTECTED and not (Path(root) / name).is_symlink()]
+                    self.tick()
+                    dirs[:] = [name for name in sorted(dirs) if name.casefold() not in PROTECTED
+                               and not (Path(root) / name).is_symlink()]
                     for name in sorted(files):
+                        self.tick()
                         entry = str((Path(root) / name).relative_to(self.path))
                         try:
                             self.scoped(entry, write=not permitted(relative(entry), self.spec["read"]))
                         except PolicyError:
                             continue
                         found[entry] = True
-                        if len(found) >= 150:
-                            return {"paths": sorted(found), "truncated": True}
             else:
                 try:
-                    self.scoped(prefix, write=not permitted(relative(prefix), self.spec["read"]))
+                    self.scoped(selected, write=writing)
                 except PolicyError:
                     continue
-                found[prefix] = candidate.is_file()
-        return {"paths": [{"path": key, "exists": value} for key, value in sorted(found.items())]}
+                found[selected] = candidate.is_file()
+        ordered = sorted(found.items())
+        if self.spec.get("source_mode") != "repository" and query is None and prefix is None:
+            if len(ordered) > 150:
+                return {"paths": [name for name, _ in ordered[:150]], "truncated": True}
+            return {"paths": [{"path": key, "exists": value} for key, value in ordered]}
+        offset = (page - 1) * 150
+        return {"paths": [{"path": key, "exists": value} for key, value in ordered[offset:offset + 150]],
+                "page": page, "next_query": str(page + 1) if offset + 150 < len(ordered) else None,
+                "total": len(ordered)}
 
     def rows(self):
         return self.store.rows("SELECT * FROM snapshots WHERE run=? AND task=? AND experiment=? ORDER BY path",
@@ -215,8 +265,6 @@ class Workspace:
         if row and (row["pending"] or row["expected"] != old_digest or
                     before is not None and bool(mode & 0o100) != bool((row["mode"] or 0) & 0o100)):
             raise PolicyError("File has an unresolved or external edit")
-        if row is None and len(self.rows()) >= 40:
-            raise PolicyError("Experiment file limit reached")
         archive = None if internal else self.archive(path, before, mode)
         new_digest = content_digest(content)
         self.store.update("INSERT INTO snapshots (run,task,experiment,path,original,mode,expected,pending) "
@@ -281,7 +329,25 @@ class Workspace:
         if not isinstance(query, str) or not 1 <= len(query) <= 200 or "\n" in query:
             raise PolicyError("Search requires a nonempty single-line literal")
         matches, withheld = [], []
-        for name, data, _ in self.inputs(self.spec["read"]):
+        if self.spec.get("source_mode") == "repository":
+            def ordinary_source():
+                for target in self.walk_files(self.path):
+                    self.tick()
+                    name = target.relative_to(self.path).as_posix()
+                    try:
+                        self.scoped(name)
+                    except PolicyError:
+                        continue
+                    if target.is_file() and target.stat().st_size > MAX_FILE:
+                        withheld.append(name)
+                        continue
+                    data = self.file(target)
+                    if data is not None:
+                        yield name, data
+            source = ordinary_source()
+        else:
+            source = ((name, data) for name, data, _ in self.inputs(self.spec["read"]))
+        for name, data in source:
             content = data.decode("utf-8", errors="replace")
             if contains_secret(content):
                 withheld.append(name)
@@ -296,7 +362,10 @@ class Workspace:
     def inputs(self, paths):
         seen = set()
         total = 0
-        for prefix in sorted(set(paths)):
+        selected = ([name for name in self.changes() if not name.startswith("archive/")]
+                    if self.spec.get("source_mode") == "repository" and "." in paths
+                    else sorted(set(paths)))
+        for prefix in selected:
             path = self.path / relative(prefix)
             # Validate prefixes before walking them, including symlink ancestors.
             if not path.exists() and not path.is_symlink():
@@ -317,7 +386,8 @@ class Workspace:
                     raise PolicyError(f"Scoped file disappeared while collecting inputs: {name}")
                 seen.add(entry)
                 total += len(data)
-                if len(seen) > 2000 or total > 32_000_000:
+                if (self.spec.get("source_mode") != "repository" and len(seen) > 2000 or
+                        total > 32_000_000):
                     raise PolicyError("Scoped input exceeds the bounded file or byte limit")
                 yield name, data, stat.S_IMODE(target.stat().st_mode)
 
@@ -371,7 +441,9 @@ class Workspace:
             raise PolicyError("Built-in scoped checks require direct daytime or exact toolbox inputs")
         problems = []
         originals = {row["path"]: row["original"] for row in self.rows()} if kind == "scoped-diff-check" else {}
-        for name in self.spec["write"] if direct else self.spec["read"]:
+        names = (self.changes() if direct and self.run["manifest"]["direct_checkout"].get("source_mode") == "repository"
+                 else self.spec["write"] if direct else self.spec["read"])
+        for name in names:
             target = workspace / name
             data = target.read_bytes() if target.is_file() else b""
             if kind == "python-parse" and name.lower().endswith(".py") and data:
@@ -395,7 +467,7 @@ class Workspace:
                 if fence is not None:
                     problems.append(f"{name}: Markdown fence is unclosed")
             elif kind == "scoped-diff-check":
-                baseline = self.run["manifest"]["direct_checkout"]["files"][name]["sha256"]
+                baseline = self.run["manifest"]["direct_checkout"]["files"].get(name, {"sha256": "missing"})["sha256"]
                 if name not in originals:
                     if content_digest(data if target.is_file() else None) != baseline:
                         raise PolicyError("Unedited scoped file differs from its approved baseline")

@@ -531,7 +531,8 @@ def validate_check_rules(checks, config):
         if applicability is not None and (not isinstance(applicability, list) or not applicability
                 or any(not isinstance(item, str) for item in applicability)
                 or len(set(applicability)) != len(applicability)
-                or not set(applicability) <= {"python", "markdown", "all"}):
+                or not set(applicability) <= {"python", "markdown", "javascript", "typescript",
+                                              "shell", "sql", "yaml", "json", "all"}):
             raise PolicyError("Structural check applicability must be an exact reviewed file class")
         optional = ("applies_to",)
         if "builtin" in rule:
@@ -654,11 +655,16 @@ def validate_manifest(manifest, config, root, *, provisional=False):
         if name.casefold() in seen:
             raise PolicyError("Repository names must be unique on case-insensitive filesystems")
         seen.add(name.casefold())
-        keys(spec, ("read", "write", "git"), ("branch", "checks", "agents_sha256", "agents_files", "baseline_revision"))
+        keys(spec, ("read", "write", "git"), ("branch", "checks", "agents_sha256", "agents_files", "baseline_revision", "source_mode"))
+        if "source_mode" in spec and (spec["source_mode"] != "repository" or
+                spec["read"] != ["."] or spec["write"] not in (["."], [])):
+            raise PolicyError("Repository source eligibility requires the reviewed full TEST profile")
         for field in ("read", "write", "git"):
             if not isinstance(spec[field], list):
                 raise PolicyError(f"{field} must be a list")
         for item in spec["read"] + spec["write"]:
+            if item == "." and spec.get("source_mode") == "repository":
+                continue
             relative(item)
         if any(action not in GIT_ACTIONS for action in spec["git"]):
             raise PolicyError("Unsupported Git permission")
@@ -669,6 +675,8 @@ def validate_manifest(manifest, config, root, *, provisional=False):
         ):
             raise PolicyError("A pinned TEST main baseline requires an exact overnight revision")
         if manifest["mode"] == "overnight":
+            if spec.get("source_mode") == "repository" and spec["write"] != ["."]:
+                raise PolicyError("Repository-wide overnight editing needs reviewed archive authority")
             branch = spec.get("branch", "")
             if name.casefold() == config["docs_repo"].casefold():
                 raise PolicyError("System Docs cannot be used as a writable overnight project")

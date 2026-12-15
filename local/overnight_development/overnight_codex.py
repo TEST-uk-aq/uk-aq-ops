@@ -63,7 +63,9 @@ BROKER_ACTIONS = {**LOCAL_ACTIONS, "evidence": ("name", "query")}
 DISPOSITIONS = ("addressed", "blocked", "not_applicable")
 ACTIONS = (*BROKER_ACTIONS, "batch", "operation", "retain", "complete", "revert", "continue", "block")
 SINGLE_TOOL_DESCRIPTION = ("Use the controller's scoped workspace broker. Call repeatedly to investigate and change the candidate."
-                           " Search uses a literal query. Read a file or docs:path, with optional start_line and end_line."
+                           " List accepts an optional directory path and decimal query page for bounded discovery."
+                           " Search uses a literal query."
+                           " Read a file or docs:path, with optional start_line and end_line."
                            " Give both as one-based decimal strings, and keep end_line within the actual file length."
                            " Pass the current SHA-256 (or missing) as expected for write, edit and delete."
                            " Edit replaces one exact occurrence. Check runs the named operator-authorised structural check."

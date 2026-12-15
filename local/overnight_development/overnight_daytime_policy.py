@@ -33,21 +33,23 @@ def _private_json(path):
 
 
 def validate(policy):
-    required = {"version", "id", "mode", "clients", "repositories", "paths", "checks", "archives",
+    shared = {"version", "id", "mode", "clients", "repositories", "checks", "archives",
                 "models", "speeds", "efforts", "five_hour_reserve", "five_hour_buffer",
-                "weekly_reserve", "weekly_buffer", "max_files", "max_read_files",
+                "weekly_reserve", "weekly_buffer",
                 "max_turns", "max_seconds", "max_jobs", "max_reserved_turns",
                 "expires_at_epoch", "capabilities_sha256"}
-    if not isinstance(policy, dict) or set(policy) != required or policy["version"] != 1:
+    if not isinstance(policy, dict) or policy.get("version") not in (1, 2) or set(policy) != (
+            shared | ({"paths", "max_files", "max_read_files"} if policy["version"] == 1 else set())):
         raise PolicyError("Use the exact standing daytime policy schema")
     slug(policy["id"])
     if policy["mode"] not in ("manual", "automatic_bounded"):
         raise PolicyError("Select manual or automatic_bounded daytime mode")
     if type(policy["archives"]) is not bool:
         raise PolicyError("Specify exact standing archive eligibility")
-    for key in ("clients", "repositories", "paths", "checks", "models", "speeds", "efforts"):
+    for key in ("clients", "repositories", "checks", "models", "speeds", "efforts",
+                *(("paths",) if policy["version"] == 1 else ())):
         values = policy[key]
-        if not isinstance(values, list) or not values or len(values) > 20 or len(set(values)) != len(values):
+        if not isinstance(values, list) or (not values and not (policy["version"] == 2 and key == "checks")) or len(values) > 40 or len(set(values)) != len(values):
             raise PolicyError("Standing policy lists must be finite and distinct")
         for value in values:
             if not isinstance(value, str) or len(value) > 160:
@@ -61,7 +63,8 @@ def validate(policy):
         raise PolicyError("Standing policy model settings are unsupported")
     for key, ceiling in (("five_hour_reserve", 100), ("five_hour_buffer", 100),
                          ("weekly_reserve", 100), ("weekly_buffer", 100),
-                         ("max_files", 40), ("max_read_files", 40), ("max_turns", 100),
+                         *((("max_files", 40), ("max_read_files", 40)) if policy["version"] == 1 else ()),
+                         ("max_turns", 100),
                          ("max_seconds", 86400), ("max_jobs", 100), ("max_reserved_turns", 1000)):
         value = policy[key]
         if type(value) is not int or not 0 < value <= ceiling:
@@ -148,10 +151,15 @@ def eligible(store, operator, policy, row, manifest, client):
     files = direct["files"]
     writes = manifest["repos"][repo]["write"]
     reads = manifest["repos"][repo]["read"]
-    if (len(writes) > policy["max_files"] or len(files) - len(writes) > policy["max_read_files"]
-            or not all(any(name == p or name.startswith(p.rstrip("/") + "/") for p in policy["paths"])
-                       for name in files)
-            or not set(manifest["repos"][repo]["checks"]) <= set(policy["checks"])):
+    if (policy["version"] == 1 and
+            (len(writes) > policy["max_files"] or len(files) - len(writes) > policy["max_read_files"]
+             or not all(any(name == p or name.startswith(p.rstrip("/") + "/") for p in policy["paths"])
+                        for name in files)) or
+            policy["version"] == 2 and (direct.get("source_mode") != "repository" or
+                                         manifest["repos"][repo].get("source_mode") != "repository") or
+            not set(manifest["repos"][repo]["checks"]) <= set(
+                policy["checks"] if policy["version"] == 1 or policy["checks"] else
+                operator.catalogue()["repositories"][repo]["policy"].get("checks", {}))):
         raise PolicyError("Source scope or named checks exceed standing authority")
     if not policy["archives"] or not operator.catalogue()["repositories"][repo]["local_checkout"]["archive_writes"]:
         raise PolicyError("First-copy TEST archives are outside standing authority")

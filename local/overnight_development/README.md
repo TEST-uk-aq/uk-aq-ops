@@ -1,5 +1,7 @@
 # UK AQ Development Controller
 
+Repository-wide ordinary TEST source eligibility is implemented for future operator-reviewed policy version 2. It retains isolated overnight candidates and separate Git/provider ceilings; existing exact-path manifests and historical jobs keep their pinned behaviour. See [installation and migration](INSTALLATION.md#repository-wide-test-source-eligibility-future-installation). No source change here activates a runtime, policy or job.
+
 Use [the direct daytime and local MCP runbook](DAYTIME.md) for the UK AQ Luna Development Controller. The [deterministic toolbox runbook](TOOLBOX.md) covers standalone inspection, validation, usage and promotion reports.
 
 Use the [reusable installer and reviewed repository registration runbook](INSTALLATION.md) to prepare versioned full-controller or toolbox/client profiles and review the machine-local TEST repository catalogue. Installation, activation, registration apply and LIVE evidence registration remain separate operator actions.

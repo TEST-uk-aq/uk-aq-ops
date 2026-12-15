@@ -139,7 +139,7 @@ class DelegationClient:
 
     def prepare(self, request, persist=None):
         task = request["objectives"][0]["free_form"]["task"]
-        baseline = observe(self.operator, task["repo"], request["files"], request.get("read_files", []))
+        baseline = observe(self.operator, task["repo"], request.get("files", []), request.get("read_files", []))
         request_id = fingerprint([request, baseline, self.config["client"]])
         if persist is not None:
             persist(request_id, request)
@@ -153,17 +153,56 @@ class DelegationClient:
 
     def admit(self, job, sha256, request):
         task = request["objectives"][0]["free_form"]["task"]
-        baseline = observe(self.operator, task["repo"], request["files"], request.get("read_files", []))
+        baseline = observe(self.operator, task["repo"], request.get("files", []), request.get("read_files", []))
         return self.call("automatic_admit", {"job": job, "sha256": sha256, "baseline": baseline})
 
     def handover(self, job, request):
         remote = self.call("handover", {"job": job})
+        if remote["baseline"].get("source_mode") == "repository":
+            if remote.get("page") != 1 or type(remote.get("total_files")) is not int:
+                raise PolicyError("Repository handover has no bounded first page")
+            baseline, recorded = remote["baseline"], remote["recorded_result"]
+            baseline_static = {key: value for key, value in baseline.items() if key not in ("files", "archives")}
+            recorded_static = {key: value for key, value in recorded.items() if key not in ("files", "archives")}
+            all_files, all_archives = dict(baseline["files"]), dict(baseline["archives"])
+            result_files, result_archives = dict(recorded["files"]), dict(recorded["archives"])
+            next_page = remote.get("next_page")
+            page = 1
+            while next_page is not None:
+                page += 1
+                if next_page != page or page > (remote["total_files"] + 9) // 10:
+                    raise PolicyError("Repository handover page sequence is invalid")
+                part = self.call("handover", {"job": job, "page": page})
+                if (part.get("page") != page or part.get("total_files") != remote["total_files"] or
+                        part.get("baseline_digest") != remote.get("baseline_digest") or
+                        part.get("recorded_digest") != remote.get("recorded_digest") or
+                        {key: value for key, value in part["baseline"].items() if key not in ("files", "archives")} != baseline_static or
+                        {key: value for key, value in part["recorded_result"].items() if key not in ("files", "archives")} != recorded_static or
+                        set(part["baseline"]["files"]) & set(all_files) or
+                        set(part["recorded_result"]["files"]) & set(result_files)):
+                    raise PolicyError("Repository handover pages disagree")
+                all_files.update(part["baseline"]["files"])
+                all_archives.update(part["baseline"]["archives"])
+                result_files.update(part["recorded_result"]["files"])
+                result_archives.update(part["recorded_result"]["archives"])
+                next_page = part.get("next_page")
+            baseline = {**baseline_static, "files": all_files, "archives": all_archives}
+            recorded = {**recorded_static, "files": result_files, "archives": result_archives}
+            if (len(all_files) != remote["total_files"] or set(all_files) != set(result_files) or
+                    fingerprint(recorded) != remote.get("recorded_digest") or
+                    fingerprint({key: value for key, value in baseline.items()
+                                 if key not in ("digest", "docs_current_head")}) != remote.get("baseline_digest")):
+                raise PolicyError("Repository handover evidence is incomplete")
+            remote = {**remote, "baseline": baseline, "recorded_result": recorded}
         task = request["objectives"][0]["free_form"]["task"]
         recorded = remote["recorded_result"]
-        local = observe(self.operator, task["repo"], request["files"], request.get("read_files", []),
+        selected = list(recorded["files"]) if remote["baseline"].get("source_mode") == "repository" else request["files"]
+        local = observe(self.operator, task["repo"], selected, request.get("read_files", []) if not
+                        remote["baseline"].get("source_mode") == "repository" else [],
                         recorded_archives=recorded["archives"], docs_authority=recorded.get("docs_authority"))
         match = compare(local, remote["baseline"])
         if match["status"] == "matched":
             verify_recorded_observation(recorded, local)
         return {"job": job, "sync": match, "pro_report": remote["report"],
+                "changed_files": len(recorded["files"]) if baseline.get("source_mode") == "repository" else None,
                 "execution_host": "pro", "route": remote["route"]}

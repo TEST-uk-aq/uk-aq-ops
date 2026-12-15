@@ -2,6 +2,10 @@
 
 Use the local `uk-aq-luna` entry from [the private installation runbook](DAYTIME.md). Each operation is callable independently of delegation. The CLI and MCP use the same request schemas and Python implementation. Call `archive_ensure` before routine eligible TEST source edits on either Mac. Named structural checks execute offline against a disposable export. Git observations and promotion reports use local evidence.
 
+After operator review and activation of repository policy v2, the seven verified TEST application repositories use shared repository-wide ordinary source eligibility. The local toolbox discovers screened tracked and untracked ordinary source throughout each registered checkout; exact path arrays on individual calls remain bounded transfer selectors, not standing permission lists. `archive_ensure` retains its 40-path call bound and local `archive_enabled` requirement. It now recognises active website HTML/CSS, Dockerfiles and workflow YAML as code-like first-copy candidates under the same dated archive convention; documentation, tests, historical archives and generated content remain exempt. System Docs and LIVE evidence keep their separate read-only routes. Existing v1 registrations preserve their original scopes.
+
+For v2 unfiltered `repo_status`, `repo_changes` and `repo_compare`, `page` advances through screened source paths in ten-path batches; each response reports its source offset and next page. `repo_changes` with a daytime `job` also pages the complete baseline and newly written paths. Explicit `paths` requests retain their existing per-call limits and comparison behaviour. Coverage counts are per observed batch, so a page is not a claim that the whole repository was inspected in that call.
+
 ## Review the private catalogue
 
 Keep the existing `repositories` entries, their `local_checkout` roots, reviewed instruction revisions, `policy.read` and `policy.write` scopes, and named `policy.checks`. The new optional `toolbox` object sits at the top level of that same catalogue. Its registrations are local manager authority. Executor proposals exclude this object.

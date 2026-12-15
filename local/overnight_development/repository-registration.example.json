@@ -1,6 +1,6 @@
 {
-  "schema": "uk-aq-luna-repository-policy.v1",
-  "version": 1,
+  "schema": "uk-aq-luna-repository-policy.v2",
+  "version": 2,
   "authoritative_docs": {
     "id": "test-system-docs",
     "environment": "TEST_DOCS",
@@ -14,230 +14,54 @@
       "environment": "TEST",
       "owner": "TEST-uk-aq",
       "repository": "uk-aq-ops",
-      "read": [
-        "local/overnight_development",
-        "scripts",
-        "lib",
-        "workers",
-        "cloudflare",
-        ".github",
-        "config",
-        "dashboard",
-        "gcp",
-        "hosted",
-        "local/cloudflared",
-        "local/dashboard",
-        "local/gcp_billing",
-        "local/gcp_logging_archive",
-        "local/history_dropbox_backup",
-        "local/launchd",
-        "local/scripts",
-        "local/station_snapshot",
-        "station_snapshot",
-        "station_snapshot_v2",
-        "tests",
-        "Dockerfile",
-        "package.json",
-        "requirements-dev.txt",
-        "deno.lock",
-        "VERSION_ops",
-        "reconcile_hosted_billing_test.py",
-        "prepare-test-v2-final-evidence.mjs"
-      ],
-      "write_eligible": [
-        "local/overnight_development",
-        "scripts",
-        "lib",
-        "workers"
-      ],
-      "verified": true
+      "verified": true,
+      "source_mode": "repository"
     },
     "uk-aq-ingest": {
       "environment": "TEST",
       "owner": "TEST-uk-aq",
       "repository": "uk-aq-ingest",
-      "read": [
-        "scripts",
-        "shared",
-        "supabase",
-        "workers",
-        "cloudflare",
-        ".github",
-        "config",
-        "network_info",
-        "tests",
-        "deno.json",
-        "deno.lock",
-        "package.json",
-        "requirements-dev.txt",
-        "pyrightconfig.json",
-        "pytest.ini",
-        "VERSION"
-      ],
-      "write_eligible": [
-        "scripts",
-        "shared",
-        "supabase",
-        "workers"
-      ],
-      "verified": true
+      "verified": true,
+      "source_mode": "repository"
     },
     "uk-aq-integrity-factory": {
       "environment": "TEST",
       "owner": "TEST-uk-aq",
       "repository": "uk-aq-integrity-factory",
-      "read": [
-        "src",
-        "scripts",
-        "migrations",
-        "config",
-        ".github",
-        "package.json"
-      ],
-      "write_eligible": [
-        "src",
-        "scripts",
-        "migrations"
-      ],
-      "verified": true
+      "verified": true,
+      "source_mode": "repository"
     },
     "uk-aq-media": {
       "environment": "TEST",
       "owner": "TEST-uk-aq",
       "repository": "uk-aq-media",
-      "read": [
-        "apps",
-        "packages",
-        "scripts",
-        "migrations",
-        ".github",
-        "config",
-        "local/news-email",
-        "package.json",
-        "tsconfig.json"
-      ],
-      "write_eligible": [
-        "apps",
-        "packages",
-        "scripts",
-        "migrations"
-      ],
-      "verified": true
+      "verified": true,
+      "source_mode": "repository"
     },
     "uk-aq-population-ingest": {
       "environment": "TEST",
       "owner": "TEST-uk-aq",
       "repository": "uk-aq-population-ingest",
-      "read": [
-        "src",
-        "scripts",
-        "supabase",
-        "pyproject.toml",
-        "requirements.txt"
-      ],
-      "write_eligible": [
-        "src",
-        "scripts",
-        "supabase"
-      ],
-      "verified": true
+      "verified": true,
+      "source_mode": "repository"
     },
     "uk-aq-schema": {
       "environment": "TEST",
       "owner": "TEST-uk-aq",
       "repository": "uk-aq-schema",
-      "read": [
-        "schemas",
-        "seeds",
-        "dbml",
-        "tests",
-        "uk_aq_pcon_aiven_schema.sql",
-        "VERSION"
-      ],
-      "write_eligible": [
-        "schemas",
-        "seeds",
-        "dbml"
-      ],
-      "verified": true
+      "verified": true,
+      "source_mode": "repository"
     },
     "uk-aq-website": {
       "environment": "TEST",
       "owner": "TEST-uk-aq",
       "repository": "TEST-uk-aq.github.io",
-      "read": [
-        "assets",
-        "blog",
-        "data",
-        "resources",
-        "scripts",
-        "workers",
-        ".github",
-        "hex_map",
-        "news",
-        "news-by-email",
-        "research",
-        "sensor_map",
-        "sensors",
-        "shared",
-        "who-guidelines",
-        "wood-burning",
-        "naei-data",
-        "tests",
-        "index.html",
-        "contact.html",
-        "beta-notice.css",
-        "beta-notice.js",
-        "bottom-nav.css",
-        "chart-core.js",
-        "dashboard.js",
-        "homepage-media-carousel.js",
-        "homepage-network-table-layout.js",
-        "homepage-pollutant-metadata-carousel.js",
-        "mobile.css",
-        "serve.py",
-        "sidebar.js",
-        "site-footer.css",
-        "site-notice-config.js",
-        "site-notice.css",
-        "site-notice.js",
-        "site-ui.css",
-        "styles.css",
-        "VERSION"
-      ],
-      "write_eligible": [
-        "assets",
-        "blog",
-        "data",
-        "resources",
-        "scripts",
-        "workers",
-        ".github/workflows",
-        "index.html",
-        "contact.html",
-        "beta-notice.css",
-        "beta-notice.js",
-        "bottom-nav.css",
-        "chart-core.js",
-        "dashboard.js",
-        "homepage-media-carousel.js",
-        "homepage-network-table-layout.js",
-        "homepage-pollutant-metadata-carousel.js",
-        "mobile.css",
-        "serve.py",
-        "sidebar.js",
-        "site-footer.css",
-        "site-notice-config.js",
-        "site-notice.css",
-        "site-notice.js",
-        "site-ui.css",
-        "styles.css"
-      ],
       "verified": true,
       "live_targets": [
         "website-main",
         "website-beta"
-      ]
+      ],
+      "source_mode": "repository"
     },
     "uk-aq-naei-data": {
       "environment": "TEST",
@@ -298,10 +122,12 @@
   "protected_path_classes": [
     "AGENTS.md",
     "AGENTS.override.md",
-    ".env*",
+    "AGENTS_BASE.md",
+    "populated .env files (non-secret templates excepted)",
     "credentials",
     "private-configuration",
     "archive",
+    "system_docs",
     "generated",
     "dependency-tree"
   ]

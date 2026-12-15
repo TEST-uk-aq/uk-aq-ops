@@ -27,7 +27,9 @@ def source_path(value, *, write=False):
     if any(ord(ch) < 32 or ch in ":*?[]\\" for ch in value) or contains_secret(value):
         raise PolicyError("Use a screened source path")
     if any(part.casefold() in {"private", "secrets", "credentials", "logs", "backups", "transcripts"}
-           or part.casefold().startswith((".env", "credentials.", "secrets.", "auth.", ".venv", ".vscode"))
+           or (part.casefold().startswith(".env") and part.casefold() not in
+               {".env.example", ".env.template", ".env.sample"})
+           or part.casefold().startswith(("credentials.", "secrets.", "auth.", ".venv", ".vscode"))
            or part.casefold().endswith((".local.json", ".local.toml", ".local.yaml", ".local.yml"))
            or part.casefold().endswith((".log", ".bak", ".zip", ".tar", ".gz"))
            for part in path.parts):
@@ -36,8 +38,8 @@ def source_path(value, *, write=False):
     return path
 
 
-def source_paths(values, *, write=False, empty=False):
-    if not isinstance(values, list) or not int(not empty) <= len(values) <= MAX_PATHS:
+def source_paths(values, *, write=False, empty=False, maximum=MAX_PATHS):
+    if not isinstance(values, list) or len(values) < int(not empty) or maximum is not None and len(values) > maximum:
         raise PolicyError("Supply a bounded list of exact source paths")
     paths = [source_path(value, write=write).as_posix() for value in values]
     if len({path.casefold() for path in paths}) != len(paths):
@@ -175,6 +177,8 @@ def checkout_header(root, identity):
     git_dir = root / ".git"
     if git_dir.is_symlink() or (git_dir / "index.lock").exists():
         raise PolicyError("Local Git metadata is unsafe or the index is being changed")
+    if git(root, "ls-files", "--unmerged", "-z", limit=1_000_000):
+        raise PolicyError("Unresolved Git index conflicts block direct development")
     index_data, _ = read_at(root, PurePosixPath(".git/index"), identity=identity, limit=32_000_000)
     # The primary index includes the split-index object identity. Fingerprint those objects too.
     split = git(root, "rev-parse", "--shared-index-path").decode().strip()
@@ -248,7 +252,7 @@ def blob_index(root, paths):
     return head, index
 
 
-def baseline_files(root, identity, paths):
+def baseline_files(root, identity, paths, *, skip_unreadable=False):
     heads, indexed = blob_index(root, paths)
     if paths and git(root, "check-ignore", "--", *paths, missing=True):
         raise PolicyError("An ignored local file is outside the approved source boundary")
@@ -257,8 +261,22 @@ def baseline_files(root, identity, paths):
         raise PolicyError("Unsupported Git object format")
     result = {}
     for name in paths:
-        body, mode = read_at(root, relative(name), identity=identity)
-        screened_source(body)
+        try:
+            body, mode = read_at(root, relative(name), identity=identity)
+            screened_source(body)
+        except UnicodeError:
+            if skip_unreadable:
+                continue
+            raise
+        except PolicyError as exc:
+            if skip_unreadable and str(exc) in ("Expected a small regular file without links",
+                                                  "Probable credential in scoped source"):
+                continue
+            raise
+        except OSError:
+            if skip_unreadable and (root / name).is_symlink():
+                continue
+            raise
         work = None if body is None else (
             b"100755" if mode & 0o100 else b"100644",
             hashlib.new(algorithm, f"blob {len(body)}\0".encode() + body).hexdigest().encode())
@@ -266,6 +284,26 @@ def baseline_files(root, identity, paths):
             raise PolicyError("Git links or special paths are outside delegated scope")
         result[name] = {"sha256": content_digest(body), "mode": mode,
                         "dirty": heads.get(name) != indexed.get(name) or indexed.get(name) != work}
+    return result
+
+
+def repository_baseline(root, identity):
+    """Screen ordinary tracked/untracked source without disclosing file bodies."""
+    names = []
+    for raw in git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                   limit=16_000_000).split(b"\0"):
+        if not raw:
+            continue
+        try:
+            name = raw.decode("utf-8")
+            source_path(name, write=True)
+        except (UnicodeError, PolicyError):
+            continue
+        names.append(name)
+    names = sorted(set(names))
+    result = {}
+    for offset in range(0, len(names), MAX_PATHS):
+        result.update(baseline_files(root, identity, names[offset:offset + MAX_PATHS], skip_unreadable=True))
     return result
 
 
@@ -301,22 +339,38 @@ def register(catalogue, config, repo):
 
 def prepare_checkout(catalogue, config, repo, request):
     entry, local, path, identity = register(catalogue, config, repo)
-    writes = source_paths(request.get("files"), write=True, empty=True)
-    reads = sorted(set(source_paths(request.get("read_files", []), empty=True)) | set(writes))
-    dirty = source_paths(request.get("allow_dirty", []), empty=True)
-    if len({name.casefold() for name in reads}) != len(reads) or len(reads) > MAX_PATHS or any(not permitted(relative(name), entry["policy"]["read"]) for name in reads):
-        raise PolicyError("Use bounded files within the reviewed read scope")
-    if any(not permitted(relative(name), entry["policy"]["write"]) for name in writes):
-        raise PolicyError("Use exact writable paths within the reviewed checkout scope")
+    broad = entry["policy"].get("source_mode") == "repository"
+    if broad:
+        source_paths(request.get("files", []), write=True, empty=True)
+        source_paths(request.get("read_files", []), empty=True)
+        if request.get("allow_dirty"):
+            raise PolicyError("Repository-wide proposals pin pre-existing edits automatically")
+        if entry["policy"]["read"] != ["."] or entry["policy"]["write"] != ["."]:
+            raise PolicyError("Repository-wide checkout needs reviewed read and archive authority")
+        reads = writes = ["."]
+    else:
+        writes = source_paths(request.get("files"), write=True, empty=True)
+        reads = sorted(set(source_paths(request.get("read_files", []), empty=True)) | set(writes))
+        dirty = source_paths(request.get("allow_dirty", []), empty=True)
+        if len({name.casefold() for name in reads}) != len(reads) or len(reads) > MAX_PATHS or any(not permitted(relative(name), entry["policy"]["read"]) for name in reads):
+            raise PolicyError("Use bounded files within the reviewed read scope")
+        if any(not permitted(relative(name), entry["policy"]["write"]) for name in writes):
+            raise PolicyError("Use exact writable paths within the reviewed checkout scope")
     review = entry["review"]
     with checkout_lock(path):
         header = checkout_header(path, identity)
-        applicable = instructions(path, identity, review, reads, current=True)
-        baseline = baseline_files(path, identity, reads)
-        _, staged_entries = blob_index(path, reads)
+        baseline = repository_baseline(path, identity) if broad else baseline_files(path, identity, reads)
+        applicable = instructions(path, identity, review, baseline if broad else reads, current=True)
+        if broad:
+            staged_entries = {}
+            for offset in range(0, len(baseline), MAX_PATHS):
+                _, entries = blob_index(path, list(baseline)[offset:offset + MAX_PATHS])
+                staged_entries.update(entries)
+        else:
+            _, staged_entries = blob_index(path, reads)
         if checkout_header(path, identity) != header:
             raise PolicyError("Checkout changed during baseline review")
-        if {name for name, item in baseline.items() if item["dirty"]} != set(dirty):
+        if not broad and {name for name, item in baseline.items() if item["dirty"]} != set(dirty):
             actual = sorted(name for name, item in baseline.items() if item["dirty"])
             raise PolicyError("Explicitly review the exact pre-existing scoped edits: " + ", ".join(actual))
         if request.get("baseline_revision", header["head"]) != header["head"]:
@@ -345,6 +399,7 @@ def prepare_checkout(catalogue, config, repo, request):
         raise PolicyError("System Docs advanced during proposal preparation")
     staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in staged_entries.items()}
     return {"root": str(path), "identity": identity, **header, "staged": staged,
+            **({"source_mode": "repository"} if broad else {}),
             "registered_repository": (catalogue.get("toolbox", {}).get("resolved_catalogue", {})
                                       .get("repositories", {}).get(repo, {}).get("registration", {})
                                       .get("repository", actual_repository(repo))),
@@ -393,17 +448,22 @@ def verify_docs_pin(root, owner, repository, revision, hashes, *, identity=None,
 def validate_checkout(run, *, snapshots=(), initial_admission=False):
     manifest, config = run["manifest"], run["config"]
     direct = manifest["direct_checkout"]
+    broad = direct.get("source_mode") == "repository"
     repo = manifest["tasks"][0]["repo"]
     root, identity = checkout_identity(direct["root"], config["test_owner"],
                                        direct.get("registered_repository", actual_repository(repo)))
     header = checkout_header(root, identity)
     changed = (header != {key: direct[key] for key in ("head", "head_ref", "index")}
                if "staged" not in direct else
-               any(header[key] != direct[key] for key in ("head", "head_ref")))
+               any(header[key] != direct[key] for key in (("head", "head_ref", "index") if broad else ("head", "head_ref"))))
     if identity != direct["identity"] or changed:
         raise PolicyError("Approved checkout HEAD or index drifted")
     if "staged" in direct:
-        _, current_staged = blob_index(root, list(direct["files"]))
+        current_staged = {}
+        selected = list(direct["files"])
+        for offset in range(0, len(selected), MAX_PATHS):
+            _, entries = blob_index(root, selected[offset:offset + MAX_PATHS])
+            current_staged.update(entries)
         staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in current_staged.items()}
         if staged != direct["staged"]:
             raise PolicyError("Scoped staged entries changed")
@@ -417,6 +477,13 @@ def validate_checkout(run, *, snapshots=(), initial_admission=False):
                         direct["docs_revision"], direct["docs_files"], identity=direct["docs_identity"],
                         require_current=initial_admission)
     owned = {row["path"]: row for row in snapshots}
+    if broad:
+        current = repository_baseline(root, identity)
+        if set(current) - set(direct["files"]) - set(owned):
+            raise PolicyError("Unexpected new ordinary source in the delegated checkout")
+        applicable = instructions(root, identity, review, set(direct["files"]) | set(owned), current=True)
+        if applicable != direct["instructions"]:
+            raise PolicyError("Applicable repository instructions changed during delegated development")
     for name, pin in direct["files"].items():
         data, mode = read_checkout_file(root, source_path(name), identity)
         row = owned.get(name)
@@ -424,6 +491,13 @@ def validate_checkout(run, *, snapshots=(), initial_admission=False):
         if content_digest(data) not in expected or (data is not None and mode != (
                 (row["mode"] or 0o600) if row else pin["mode"])):
             raise PolicyError(f"Unexpected outside change in scope: {name}")
+    if broad:
+        for name, row in owned.items():
+            if name not in direct["files"]:
+                data, mode = read_checkout_file(root, source_path(name), identity)
+                if (content_digest(data) not in (row["expected"], row["pending"]) or
+                        data is not None and mode != (row["mode"] or 0o600)):
+                    raise PolicyError(f"Unexpected outside change in scope: {name}")
     return root
 
 
@@ -587,19 +661,29 @@ class DirectWorkspace(Workspace):
 
     def scoped(self, name, *, write=False):
         path = source_path(name, write=write)
-        if (name not in self.spec["write" if write else "read"] or
-                (name not in self.direct["files"] and (write or name not in self.direct["instructions"]))):
+        if (self.direct.get("source_mode") != "repository" and
+                (name not in self.spec["write" if write else "read"] or
+                (name not in self.direct["files"] and (write or name not in self.direct["instructions"])))):
             raise PolicyError("Path is outside the exact approved checkout scope")
+        if self.direct.get("source_mode") == "repository":
+            if git(self.path, "check-ignore", "--", name, missing=True):
+                raise PolicyError("Ignored local source is outside repository-wide eligibility")
+            current = instructions(self.path, self.direct["identity"],
+                                   {"revision": self.direct["instruction_revision"], "paths": []},
+                                   [name], current=True)
+            if any(self.direct["instructions"].get(key) != value for key, value in current.items()):
+                raise PolicyError("Applicable repository instructions exceed pinned authority")
         return self.path / path
 
     def file_state(self, name, snapshot):
-        path = self.scoped(name, write=name not in self.spec["read"])
+        path = self.scoped(name)
         body, mode = read_checkout_file(self.path, path.relative_to(self.path), self.direct["identity"])
         digest = content_digest(body)
         if name in self.direct["instructions"] and digest != self.direct["instructions"][name]:
             raise PolicyError(f"Pinned local instructions changed: {name}")
-        if name in self.direct["files"]:
-            pin = self.direct["files"][name]
+        if name in self.direct["files"] or (self.direct.get("source_mode") == "repository" and
+                                             name not in self.direct["instructions"]):
+            pin = self.direct["files"].get(name, {"sha256": "missing", "mode": None})
             expected, expected_mode = (pin["sha256"],), pin["mode"]
             if snapshot:
                 expected = (snapshot["expected"], snapshot["pending"])
@@ -614,7 +698,29 @@ class DirectWorkspace(Workspace):
                                   "WHERE run=? AND task=? AND experiment=? AND path=?", *self.identity, name)
         return self.file_state(name, snapshot)[0]
 
-    def list_files(self):
+    def list_files(self, prefix=None, query=None):
+        if self.direct.get("source_mode") == "repository":
+            if query is not None and (not query.isdecimal() or int(query) < 1):
+                raise PolicyError("List page must be a bounded decimal page number")
+            page = int(query or "1")
+            if prefix is not None:
+                source_path(prefix)
+            start = prefix.rstrip("/") + "/" if prefix else ""
+            names = sorted(set(self.direct["files"]) | {row["path"] for row in self.rows()})
+            children = {}
+            for name in names:
+                self.tick()
+                if not name.startswith(start):
+                    continue
+                rest = name[len(start):]
+                child = start + rest.split("/", 1)[0]
+                children[child] = {"path": child, "directory": "/" in rest,
+                                   "exists": True}
+            ordered = list(children.values())
+            offset = (page - 1) * 150
+            return {"paths": ordered[offset:offset + 150], "page": page,
+                    "next_query": str(page + 1) if offset + 150 < len(ordered) else None,
+                    "total": len(ordered)}
         snapshots = {row["path"]: row for row in self.rows()}
         return {"paths": [{"path": name, "exists": self.file_state(name, snapshots.get(name))[0] is not None}
                           for name in sorted(set(self.spec["read"] + self.spec["write"]))]}
@@ -622,7 +728,9 @@ class DirectWorkspace(Workspace):
     def inputs(self, paths):
         snapshots = {row["path"]: row for row in self.rows()}
         size = 0
-        for name in sorted(set(paths)):
+        selected = (sorted(snapshots) if self.direct.get("source_mode") == "repository" and "." in paths
+                    else sorted(set(paths)))
+        for name in selected:
             body, mode = self.file_state(name, snapshots.get(name))
             if body is not None:
                 size += len(body)
@@ -630,13 +738,42 @@ class DirectWorkspace(Workspace):
                     raise PolicyError("Scoped input exceeds the bounded byte limit")
                 yield name, body, mode
 
+    def search(self, query):
+        if self.direct.get("source_mode") != "repository":
+            return super().search(query)
+        if not isinstance(query, str) or not 1 <= len(query) <= 200 or "\n" in query:
+            raise PolicyError("Search requires a bounded single-line literal")
+        matches, withheld = [], []
+        snapshots = {row["path"]: row for row in self.rows()}
+        for name in sorted(set(self.direct["files"]) | set(snapshots)):
+            self.tick()
+            try:
+                data, _ = self.file_state(name, snapshots.get(name))
+                if data is None:
+                    continue
+                content = data.decode("utf-8")
+            except PolicyError as exc:
+                if "Probable credential" not in str(exc):
+                    raise
+                withheld.append(name)
+                continue
+            except UnicodeError:
+                withheld.append(name)
+                continue
+            for line, value in enumerate(content.splitlines(), 1):
+                if query.casefold() in value.casefold():
+                    matches.append({"path": name, "line": line, "text": value[:300]})
+                    if len(matches) == 80:
+                        return {"matches": matches, "withheld": withheld[:50], "truncated": True}
+        return {"matches": matches, "withheld": withheld[:50], "truncated": False}
+
     def reconcile(self):
         validate_checkout(self.run, snapshots=self.rows())
         super().reconcile()
 
     def archive_for(self, name, action, *, expected=None):
         self.scoped(name, write=True)
-        pin = self.direct["files"][name]
+        pin = self.direct["files"].get(name, {"sha256": "missing", "dirty": False})
         receipt = archive_one(self.store, self.path, self.direct["identity"], name, action=action,
                               exempt=self.direct["archive_exempt"], required=self.direct["archive_required"],
                               expected=expected, provenance=None if pin["dirty"] else "reviewed_checkout_baseline",
@@ -676,11 +813,17 @@ class DirectWorkspace(Workspace):
                 header = checkout_header(self.path, self.direct["identity"])
                 changed = (header != {key: self.direct[key] for key in ("head", "head_ref", "index")}
                            if "staged" not in self.direct else
-                           any(header[key] != self.direct[key] for key in ("head", "head_ref")))
+                           any(header[key] != self.direct[key] for key in
+                               (("head", "head_ref", "index") if self.direct.get("source_mode") == "repository"
+                                else ("head", "head_ref"))))
                 if changed:
                     raise PolicyError("Approved checkout HEAD or index changed before the broker write")
                 if "staged" in self.direct:
-                    _, staged_entries = blob_index(self.path, list(self.direct["files"]))
+                    staged_entries = {}
+                    selected = list(self.direct["files"])
+                    for offset in range(0, len(selected), MAX_PATHS):
+                        _, entries = blob_index(self.path, selected[offset:offset + MAX_PATHS])
+                        staged_entries.update(entries)
                     staged = {entry: [entry_mode.decode(), oid.decode()]
                               for entry, (entry_mode, oid) in staged_entries.items()}
                     if staged != self.direct["staged"]:
@@ -730,7 +873,7 @@ class DirectWorkspace(Workspace):
         return {"path": f"docs:{name}", "sha256": content_digest(data), "text": content}
 
 
-def direct_report(store, run_id):
+def direct_report(store, run_id, page=1):
     run = store.run(run_id)
     direct = run["manifest"].get("direct_checkout")
     if not direct:
@@ -739,7 +882,7 @@ def direct_report(store, run_id):
     changes = []
     for row in rows:
         name = row["path"]
-        before = direct["files"][name]
+        before = direct["files"].get(name, {"sha256": "missing", "dirty": False})
         if row["expected"] == before["sha256"] and not row["pending"]:
             continue
         try:
@@ -752,15 +895,32 @@ def direct_report(store, run_id):
                         "delegated_sha256": row["expected"], "current_sha256": current, "current_mode": mode,
                         "pre_existing_change": before["dirty"], "unresolved_write": row["pending"] is not None,
                         "matches_delegated_result": current == row["expected"] and row["pending"] is None})
-    return {"head": direct["head"], "approved_paths": sorted(direct["files"]), "changes": changes,
-            "archives": [json.loads(row["message"]) for row in store.rows(
-                "SELECT message FROM events WHERE run=? AND kind='direct_archive' ORDER BY id DESC LIMIT 40", run_id)]}
+    broad = direct.get("source_mode") == "repository"
+    if broad and (type(page) is not int or page < 1):
+        raise PolicyError("Select a positive changed-file page")
+    archives = [json.loads(row["message"]) for row in store.rows(
+        "SELECT message FROM events WHERE run=? AND kind='direct_archive' ORDER BY id DESC", run_id)]
+    total_changes, total_archives = len(changes), len(archives)
+    if broad:
+        first = (page - 1) * 10
+        if first >= max(total_changes, total_archives) and (total_changes or total_archives or page != 1):
+            raise PolicyError("Changed-file page exceeds the report")
+        changes, archives = changes[first:first + 10], archives[first:first + 10]
+    return {"head": direct["head"],
+            "approved_paths": sorted(direct["files"]) if direct.get("source_mode") != "repository" else None,
+            "source_mode": direct.get("source_mode", "exact_files"), "changes": changes,
+            **({"page": page, "next_page": page + 1 if page * 10 < max(total_changes, total_archives) else None,
+                "total_changes": total_changes, "total_archives": total_archives} if broad else {}),
+            "unsupported_structural_classes": sorted({kind for row in store.rows(
+                "SELECT message FROM events WHERE run=? AND kind='structural_unsupported'", run_id)
+                for kind in json.loads(row["message"]).get("classes", [])}),
+            "archives": archives}
 
 
 def direct_diff(store, run_id, name, page):
     run = store.run(run_id)
     direct = run["manifest"].get("direct_checkout")
-    if not direct or name not in direct["files"] or type(page) is not int or not 1 <= page <= 2000:
+    if not direct or (name not in direct["files"] and direct.get("source_mode") != "repository") or type(page) is not int or not 1 <= page <= 2000:
         raise PolicyError("Select an exact scoped file and bounded diff page")
     row = store.one("SELECT original,expected,pending FROM snapshots WHERE run=? AND path=?", run_id, name)
     if row is None or row["pending"]:

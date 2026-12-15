@@ -189,8 +189,13 @@ def summary(store, ident):
         raise PolicyError("Unknown run proposal")
     manifest = json.loads(row["manifest"])
     config = json.loads(row["config"])
+    direct = manifest.get("direct_checkout")
+    public_direct = ({"source_mode": "repository", "head": direct["head"],
+                      "inventory_sha256": fingerprint(direct["files"]),
+                      "pre_existing_edits": sum(bool(item["dirty"]) for item in direct["files"].values())}
+                     if direct and direct.get("source_mode") == "repository" else direct)
     return {"proposal": ident, "sha256": row["sha256"],
-            **({"direct_checkout": manifest["direct_checkout"]} if "direct_checkout" in manifest else {}), "capabilities_sha256": row["capabilities"],
+            **({"direct_checkout": public_direct} if direct else {}), "capabilities_sha256": row["capabilities"],
             "created_at": utc(row["created"]), "authorised_run": row["run"],
             "deadline": manifest["deadline"], "start_at": manifest.get("start_at"), "mode": manifest["mode"],
             "baseline_policy": manifest.get("baseline_policy", "strict"),
