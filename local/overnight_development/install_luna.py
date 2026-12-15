@@ -14,18 +14,21 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 ROOT = Path.home() / ".local/share/uk-aq-overnight"
 BIN = Path.home() / ".local/bin/luna"
 FILES = (
-    "overnight.py", "overnight_checkout.py", "overnight_codex.py", "overnight_evidence.py",
+    "overnight.py", "overnight_checkout.py", "overnight_codex.py", "overnight_daytime_policy.py",
+    "overnight_delegation.py", "overnight_delegation_baseline.py", "overnight_delegation_server.py",
+    "overnight_evidence.py",
     "overnight_installation.py", "overnight_isolation.py", "overnight_policy.py", "overnight_preparation.py",
     "overnight_proposals.py", "overnight_registration.py", "overnight_remote.py", "overnight_review.py", "overnight_runner.py",
     "overnight_state.py", "overnight_toolbox.py", "overnight_toolbox_args.py", "overnight_toolbox_source.py",
     "overnight_usage.py", "overnight_workspace.py", "overnight_manager_mcp.py", "oscar_mcp.py",
     "oscar_mcp_output.py", "oscar_billing.py", "install_luna.py", "requirements-oscar-mcp.txt",
     "requirements-toolbox.txt", "requirements-evidence.txt", "repository-registration.example.json",
-    "registration-local.example.json", "local-manager.example.json",
+    "registration-local.example.json", "local-manager.example.json", "daytime-policy.example.json",
+    "delegation-client.example.json", "delegation-server.example.json",
 )
 PROFILES = {"toolbox-client": ("requirements-oscar-mcp.txt", "requirements-toolbox.txt"),
             "full-controller": ("requirements-oscar-mcp.txt", "requirements-toolbox.txt")}
@@ -231,7 +234,8 @@ def prepare(args):
         os.chmod(marker_path, 0o600)
         # Parsing source alone cannot detect a missing packaged import. Exercise
         # the actual installed entry points without loading any private binding.
-        for entrypoint in ("overnight.py", "overnight_manager_mcp.py", "oscar_mcp.py"):
+        for entrypoint in ("overnight.py", "overnight_manager_mcp.py", "overnight_delegation_server.py",
+                           "oscar_mcp.py"):
             installation_step(f"packaged entry point check: {entrypoint}",
                               [str(python), "-E", "-s", "-B", str(temp / entrypoint), "--help"], 30)
         os.rename(temp, final)

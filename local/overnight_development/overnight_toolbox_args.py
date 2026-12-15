@@ -110,7 +110,7 @@ class Check(Arguments):
 
 class Contract(Paged):
     repository: Name
-    revision: Revision
+    revision: Revision | None = None
     areas: Areas = Field(default_factory=list)
     paths: Annotated[list[ExactPath],Field(min_length=1,max_length=16)] | None = None
     terms: Terms = Field(default_factory=list)
@@ -157,7 +157,7 @@ class Usage(Arguments):
 class Context(Paged):
     repository: Name
     paths: Annotated[list[ExactPath],Field(min_length=1,max_length=30)]
-    docs_revision: Revision
+    docs_revision: Revision | None = None
     baseline: SourceEndpoint = "head"
     areas: Areas = Field(default_factory=list)
     terms: Terms = Field(default_factory=list)

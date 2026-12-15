@@ -310,10 +310,17 @@ def parser():
     window.add_argument("date")
     window.add_argument("--run")
     commands.add_parser("runs")
+    commands.add_parser("daytime-policy-status", help="inspect private standing daytime admission mode")
+    policy_activate = commands.add_parser("daytime-policy-activate", help="operator-confirm exact bounded policy")
+    policy_activate.add_argument("--sha256", required=True)
+    commands.add_parser("daytime-policy-disable", help="operator-disable automatic daytime admission")
     for action in ("status", "review", "refresh", "apply"):
         registration = commands.add_parser(f"registration-{action}", help=f"{action} the local reviewed repository catalogue")
         registration.add_argument("--local", required=True, type=Path)
         registration.add_argument("--policy", required=True, type=Path)
+        if action != "apply":
+            registration.add_argument("--repository")
+            registration.add_argument("--inventory", action="store_true")
         if action in {"review", "refresh", "apply"}:
             registration.add_argument("--review", required=True, type=Path)
         if action == "apply":
@@ -410,11 +417,20 @@ def main():
             action = args.command.removeprefix("registration-")
             registration_state = private_dir(args.root)
             if action == "status":
-                result = registration_status(args.local, args.policy, registration_state)
+                result = registration_status(args.local, args.policy, registration_state,
+                                             args.repository, inventory=args.inventory)
             elif action == "review":
-                result = review_registration(args.local, args.policy, registration_state, args.review)
+                observed = registration_status(args.local, args.policy, registration_state,
+                                               args.repository, inventory=args.inventory or not args.repository)
+                result = (review_registration(args.local, args.policy, registration_state, args.review)
+                          if any(row.get("review_required") for row in observed["repositories"]) else
+                          {**observed, "proposal": "not_required"})
             elif action == "refresh":
-                result = refresh_registration(args.local, args.policy, registration_state, args.review)
+                observed = registration_status(args.local, args.policy, registration_state,
+                                               args.repository, inventory=args.inventory or not args.repository)
+                result = (refresh_registration(args.local, args.policy, registration_state, args.review)
+                          if any(row.get("review_required") for row in observed["repositories"]) else
+                          {**observed, "proposal": "not_required"})
             elif action == "apply":
                 result = apply_registration(args.local, args.policy, registration_state, args.review, args.sha256)
             else:
@@ -461,7 +477,16 @@ def main():
                     json_output(result)
             return 0
         store = Store(root)
-        if args.command == "objectives":
+        if args.command.startswith("daytime-policy-"):
+            from overnight_daytime_policy import activate, disable, status
+            operator = Operator(args.operator)
+            if args.command == "daytime-policy-status":
+                json_output(status(store, operator))
+            elif args.command == "daytime-policy-activate":
+                json_output(activate(store, operator, args.sha256))
+            else:
+                json_output(disable(store))
+        elif args.command == "objectives":
             json_output(reviewed_objectives(Operator(args.operator).catalogue()))
         elif args.command == "oscar-prepare":
             return oscar(store, operator=Operator(args.operator))

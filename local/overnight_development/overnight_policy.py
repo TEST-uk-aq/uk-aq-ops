@@ -548,7 +548,8 @@ def validate_manifest(manifest, config, root, *, provisional=False):
                     "max_tasks", "repos", "operations", "tasks", "exclusions"),
          ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256", "start_at", "baseline_policy",
           "exhaustion_policy", "management_minutes", "historical_findings", "development_profile",
-          "manager_client", "manager_account", "usage_phase", "direct_checkout", "codex_sha256"))
+          "manager_client", "manager_account", "usage_phase", "direct_checkout", "codex_sha256",
+          "air_baseline", "delegation_request_id", "permission_ceiling"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
     if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:

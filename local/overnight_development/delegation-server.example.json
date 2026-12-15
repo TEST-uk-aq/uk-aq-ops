@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "state": "/absolute/private/pro/controller-state",
+  "operator": "/absolute/private/pro/daytime/operator.json",
+  "client": "air-interactive",
+  "instance": "same-reviewed-pro-instance-on-both-routes"
+}

@@ -409,13 +409,15 @@ class RepoSource:
     def instructions(self, names):
         if self.environment == "LIVE":
             return {}
-        review = self.entry["review"]
-        revision = approved_revision(review["revision"])
-        selected = {"AGENTS.md", *review.get("paths", [])}
+        revision = approved_revision(self.header["head"])
         applicable = {"AGENTS.md", "AGENTS.override.md"}
         for name in names:
             for parent in safe_source_name(name).parents:
                 applicable.update(str(parent / filename) for filename in ("AGENTS.md", "AGENTS.override.md"))
+        committed_entries = self.entries("head")
+        selected = {name for name in applicable if name in committed_entries}
+        if "AGENTS.md" not in selected:
+            raise PolicyError("Current committed repository instructions are unavailable")
         result = {}
         for name in sorted(applicable):
             data, _ = read_at(self.git.root, relative(name), identity=self.git.identity)

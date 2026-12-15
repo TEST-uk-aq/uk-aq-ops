@@ -174,19 +174,25 @@ def checkout_header(root, identity):
     return {"head": head, "head_ref": branch or None, "index": fingerprint([content_digest(index_data), content_digest(shared_data)])}
 
 
-def instructions(root, identity, review, scope, *, archive=False):
-    revision = review["revision"]
+def instructions(root, identity, review, scope, *, archive=False, current=False):
+    revision = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip() if current else review["revision"]
     if not REVISION.fullmatch(revision):
         raise PolicyError("Pin the reviewed local instruction revision")
     selected = {"AGENTS.md"}
-    for name in review.get("paths", []):
-        if relative(name).name not in ("AGENTS.md", "AGENTS.override.md"):
-            raise PolicyError("Pin only reviewed AGENTS instruction files")
-        selected.add(name)
+    if not current:
+        for name in review.get("paths", []):
+            if relative(name).name not in ("AGENTS.md", "AGENTS.override.md"):
+                raise PolicyError("Pin only reviewed AGENTS instruction files")
+            selected.add(name)
     applicable = {"AGENTS.md", "AGENTS.override.md"}
     for name in scope:
         for directory in relative(name).parents:
             applicable.update(str(directory / filename) for filename in ("AGENTS.md", "AGENTS.override.md"))
+    if current:
+        records = git(root, "ls-tree", "-rz", revision, "--", *sorted(applicable))
+        selected = {record.split(b"\t", 1)[1].decode() for record in records.split(b"\0") if record}
+        if "AGENTS.md" not in selected:
+            raise PolicyError("The current committed AGENTS authority is missing")
     result = {}
     for name in sorted(selected | applicable):
         path = relative(name)
@@ -273,8 +279,9 @@ def prepare_checkout(catalogue, config, repo, request):
     review = entry["review"]
     with checkout_lock(path):
         header = checkout_header(path, identity)
-        applicable = instructions(path, identity, review, reads)
+        applicable = instructions(path, identity, review, reads, current=True)
         baseline = baseline_files(path, identity, reads)
+        _, staged_entries = blob_index(path, reads)
         if checkout_header(path, identity) != header:
             raise PolicyError("Checkout changed during baseline review")
         if {name for name, item in baseline.items() if item["dirty"]} != set(dirty):
@@ -286,9 +293,11 @@ def prepare_checkout(catalogue, config, repo, request):
             raise PolicyError("Register a named structural check for edited source")
     docs_root = catalogue.get("local_system_docs")
     docs, docs_identity = checkout_identity(docs_root, config["test_owner"], config["docs_repo"])
-    revision = catalogue["defaults"].get("docs_revision")
+    revision = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     if not isinstance(revision, str) or not REVISION.fullmatch(revision):
         raise PolicyError("Pin the reviewed local TEST System Docs revision")
+    if request.get("docs_revision") is not None and request["docs_revision"] != revision:
+        raise PolicyError("Requested System Docs authority is stale; prepare a new proposal")
     contracts = request.get("contracts", [])
     if not isinstance(contracts, list) or len(contracts) > 8:
         raise PolicyError("Select up to eight relevant contract paths")
@@ -300,11 +309,16 @@ def prepare_checkout(catalogue, config, repo, request):
         allowed.add(name)
     docs_pins = {name: content_digest(screened_source(git(docs, "show", f"{revision}:{name}", limit=MAX_FILE)))
                  for name in sorted(allowed)}
-    return {"root": str(path), "identity": identity, **header, "files": baseline, "instructions": applicable,
-            "instruction_revision": review["revision"],
+    if git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip() != revision:
+        raise PolicyError("System Docs advanced during proposal preparation")
+    staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in staged_entries.items()}
+    return {"root": str(path), "identity": identity, **header, "staged": staged,
+            "files": baseline, "instructions": applicable,
+            "instruction_revision": header["head"],
             "archive_exempt": source_paths(local.get("archive_exempt", []), empty=True),
             "archive_required": source_paths(local.get("archive_required", []), empty=True),
-            "docs_root": str(docs), "docs_identity": docs_identity, "docs_files": docs_pins}, reads, writes
+            "docs_root": str(docs), "docs_identity": docs_identity, "docs_revision": revision,
+            "docs_files": docs_pins}, reads, writes
 
 
 def validate_checkout(run, *, snapshots=()):
@@ -312,12 +326,28 @@ def validate_checkout(run, *, snapshots=()):
     direct = manifest["direct_checkout"]
     repo = manifest["tasks"][0]["repo"]
     root, identity = checkout_identity(direct["root"], config["test_owner"], repo)
-    if identity != direct["identity"] or checkout_header(root, identity) != {
-            key: direct[key] for key in ("head", "head_ref", "index")}:
+    header = checkout_header(root, identity)
+    changed = (header != {key: direct[key] for key in ("head", "head_ref", "index")}
+               if "staged" not in direct else
+               any(header[key] != direct[key] for key in ("head", "head_ref")))
+    if identity != direct["identity"] or changed:
         raise PolicyError("Approved checkout HEAD or index drifted")
+    if "staged" in direct:
+        _, current_staged = blob_index(root, list(direct["files"]))
+        staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in current_staged.items()}
+        if staged != direct["staged"]:
+            raise PolicyError("Scoped staged entries changed")
     review = {"revision": direct["instruction_revision"], "paths": list(direct["instructions"])}
     if instructions(root, identity, review, direct["files"]) != direct["instructions"]:
         raise PolicyError("Pinned local instructions changed")
+    if "docs_revision" in direct:
+        docs, docs_identity = checkout_identity(direct["docs_root"], config["test_owner"], config["docs_repo"])
+        revision = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+        if docs_identity != direct["docs_identity"] or revision != direct["docs_revision"]:
+            raise PolicyError("Current committed System Docs changed after proposal preparation")
+        for name, pinned in direct["docs_files"].items():
+            if content_digest(screened_source(git(docs, "show", f"{revision}:{name}", limit=MAX_FILE))) != pinned:
+                raise PolicyError("Pinned authoritative System Docs file changed")
     owned = {row["path"]: row for row in snapshots}
     for name, pin in direct["files"].items():
         data, mode = read_checkout_file(root, source_path(name), identity)
@@ -540,9 +570,18 @@ class DirectWorkspace(Workspace):
             try:
                 if content is not None:
                     write_temp(fd, temporary, content, mode)
-                if checkout_header(self.path, self.direct["identity"]) != {
-                        key: self.direct[key] for key in ("head", "head_ref", "index")}:
+                header = checkout_header(self.path, self.direct["identity"])
+                changed = (header != {key: self.direct[key] for key in ("head", "head_ref", "index")}
+                           if "staged" not in self.direct else
+                           any(header[key] != self.direct[key] for key in ("head", "head_ref")))
+                if changed:
                     raise PolicyError("Approved checkout HEAD or index changed before the broker write")
+                if "staged" in self.direct:
+                    _, staged_entries = blob_index(self.path, list(self.direct["files"]))
+                    staged = {entry: [entry_mode.decode(), oid.decode()]
+                              for entry, (entry_mode, oid) in staged_entries.items()}
+                    if staged != self.direct["staged"]:
+                        raise PolicyError("Scoped staged entries changed before the broker write")
                 self.store.assert_open(self.run["id"])
                 current, current_mode = read_fd(fd, path.name)
                 if (content_digest(current) != row["expected"] or

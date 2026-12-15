@@ -400,19 +400,60 @@ def public_rows(rows):
             for row in rows]
 
 
-def status(local_path, policy_path, state):
-    local, policy, rows = inspect_all(local_path, policy_path, state)
-    existing = local.get("last_applied", {})
-    result = []
-    for row in rows:
-        prior = existing.get(row["id"])
-        current = {key: row.get(key) for key in ("head", "index", "dirty_source_files", "dirty_files_sha256", "instruction_files")}
-        drift = bool(prior and digest(current) != prior.get("observation_digest"))
-        result.append({**public_rows([row])[0],
-                       "review_required": drift or row["status"] == "reviewable" and not prior})
-    return {"status": "observed", "policy_version": policy["version"], "repositories": result,
-            "live_evidence": [{"id": key, "status": "disabled" if value.get("enabled") is not True else "refresh_required"}
-                              for key, value in sorted(local.get("live_evidence", {}).items())]}
+def status(local_path, policy_path, state, repository=None, *, inventory=False):
+    """Inspect durable identity/permission selection without a source inventory."""
+    local = read_json(local_path)
+    policy = load_policy(policy_path)
+    catalogue = read_json(private_path(local["operator_catalogue"], must_exist=True))
+    resolved = catalogue.get("toolbox", {}).get("resolved_catalogue", {})
+    if not isinstance(resolved, dict):
+        raise PolicyError("The local reviewed registration is unavailable")
+    ids = [repository] if repository else (["test-system-docs"] if not inventory else
+                                          [*policy["repositories"], "test-system-docs"])
+    rows = []
+    for ident in ids:
+        if ident != "test-system-docs" and ident not in policy["repositories"]:
+            raise PolicyError("Select a registered TEST repository")
+        selection = local["registrations"].get(ident, {})
+        entry = (resolved.get("system_docs") if ident == "test-system-docs" else
+                 resolved.get("repositories", {}).get(ident))
+        if selection.get("enabled") is not True:
+            rows.append({"id": ident, "status": "disabled", "review_required": False})
+            continue
+        if not isinstance(entry, dict):
+            rows.append({"id": ident, "status": "unavailable", "review_required": True})
+            continue
+        spec = policy["authoritative_docs"] if ident == "test-system-docs" else policy["repositories"][ident]
+        root = selection["root"]
+        try:
+            git = LocalGit(root, state, spec["owner"], spec["repository"], lambda: None,
+                           committed_only=ident == "test-system-docs")
+            expected = entry if ident == "test-system-docs" else entry["registration"]
+            root_stat, git_stat = git.root.stat(), git.git_dir.stat()
+            identity_ok = entry.get("root", entry.get("local_checkout", {}).get("root")) == root
+            if ident != "test-system-docs":
+                identity_ok = (identity_ok
+                               and expected.get("root_identity") == [root_stat.st_dev, root_stat.st_ino]
+                               and expected.get("git_identity") == [git_stat.st_dev, git_stat.st_ino])
+            if ident == "test-system-docs":
+                current = approved_revision(git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip())
+                permission_ok = entry.get("owner") == spec["owner"] and entry.get("repository") == spec["repository"]
+            else:
+                current = git.header()["head"]
+                expected_write = (spec["write_eligible"] if selection.get("archive_enabled") is True else [])
+                permission_ok = (entry["policy"].get("read") == spec["read"]
+                                 and entry["policy"].get("write") == expected_write
+                                 and expected.get("owner") == spec["owner"]
+                                 and expected.get("repository") == spec["repository"])
+            needs_review = not (identity_ok and permission_ok
+                                and resolved.get("policy_digest") == hashlib.sha256(Path(policy_path).read_bytes()).hexdigest())
+            rows.append({"id": ident, "status": "observed" if not needs_review else "review_required",
+                         "current_committed_head": current, "review_required": needs_review,
+                         "source_advanced_since_registration": current != entry.get("revision", expected.get("head"))})
+        except (PolicyError, OSError, ValueError, KeyError):
+            rows.append({"id": ident, "status": "unavailable", "review_required": True})
+    return {"status": "observed", "policy_version": policy["version"], "repositories": rows,
+            "coverage": {"selected": len(ids), "inspected": len(rows)}}
 
 
 def review(local_path, policy_path, state, review_path):

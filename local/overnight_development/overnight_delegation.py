@@ -1,0 +1,155 @@
+"""Restricted one-request Air to Pro SSH stdio transport.
+
+The Air computes local evidence before sending. A route is chosen before any
+request bytes are dispatched; a dropped response is ambiguous and never
+causes a replay on the fallback route.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import time
+
+from overnight_delegation_baseline import compare, observe
+from overnight_policy import PolicyError, fingerprint
+from overnight_preparation import read_object
+
+
+MARKER = "uk-aq-luna-delegation-v1"
+MAX_FRAME = 64000
+READBACK = {"job_status", "job_report", "job_diff", "job_usage", "job_usage_window",
+            "daytime_policy_status", "prepare_receipt", "handover"}
+REMOTE = READBACK | {"prepare_daytime", "automatic_admit", "handover_ack"}
+
+
+def _frame(stream, timeout):
+    end = time.monotonic() + timeout
+    line = bytearray()
+    while b"\n" not in line and len(line) <= MAX_FRAME:
+        remaining = end - time.monotonic()
+        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+            raise TimeoutError("Restricted Pro delegation timed out")
+        chunk = os.read(stream.fileno(), min(4096, MAX_FRAME + 1 - len(line)))
+        if not chunk:
+            break
+        line.extend(chunk)
+    if not line or len(line) > MAX_FRAME or not line.endswith(b"\n"):
+        raise PolicyError("Restricted Pro delegation frame is incomplete")
+    try:
+        return json.loads(line)
+    except ValueError:
+        raise PolicyError("Restricted Pro delegation frame is invalid") from None
+
+
+class DelegationClient:
+    def __init__(self, config_path, operator, expected_client):
+        config = read_object(config_path, limit=8192)
+        required = {"version", "ssh_config", "local_target", "fallback_target", "instance", "client"}
+        if set(config) != required or config["version"] != 1:
+            raise PolicyError("Use the reviewed restricted delegation client settings")
+        ssh_config = Path(config["ssh_config"])
+        if not ssh_config.is_absolute() or ssh_config.is_symlink() or not ssh_config.is_file() or ssh_config.stat().st_mode & 0o077:
+            raise PolicyError("SSH configuration must be a private ordinary file")
+        for key in ("local_target", "fallback_target", "instance", "client"):
+            value = config[key]
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.@-]{1,128}", value):
+                raise PolicyError("Delegation identity or route is invalid")
+        if config["local_target"] == config["fallback_target"]:
+            raise PolicyError("Delegation fallback must be a distinct reviewed route")
+        if config["client"] != expected_client:
+            raise PolicyError("Air manager and restricted Pro client bindings differ")
+        self.config, self.operator = config, operator
+
+    def _connect(self, target):
+        cfg = self.config
+        argv = ["/usr/bin/ssh", "-F", cfg["ssh_config"], "-T", "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+                "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes",
+                "-o", "PermitLocalCommand=no", "-o", "RequestTTY=no",
+                "-o", "ControlMaster=no", "-o", "ConnectTimeout=6",
+                "-o", "ConnectionAttempts=1", target, MARKER]
+        env = {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+        if os.environ.get("SSH_AUTH_SOCK"):
+            env["SSH_AUTH_SOCK"] = os.environ["SSH_AUTH_SOCK"]
+        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=env, start_new_session=True)
+        try:
+            hello = _frame(process.stdout, 12)
+            if hello != {"protocol": MARKER, "instance": cfg["instance"], "client": cfg["client"]}:
+                raise PolicyError("SSH route did not reach the reviewed Pro controller binding")
+            return process
+        except (TimeoutError, PolicyError):
+            process.kill()
+            try:
+                _, stderr = process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                stderr = b""
+            lowered = stderr[:4096].decode("utf-8", "replace").casefold()
+            unavailable = any(term in lowered for term in (
+                "could not resolve hostname", "connection timed out", "operation timed out",
+                "no route to host", "connection refused", "network is unreachable"))
+            if unavailable:
+                raise ConnectionError("Pro route unavailable before dispatch") from None
+            raise PolicyError("SSH authentication, host identity or restricted endpoint failed") from None
+
+    def call(self, method, arguments):
+        if method not in REMOTE or not isinstance(arguments, dict):
+            raise PolicyError("Only typed delegated daytime functions are available")
+        process, route = None, None
+        for name in ("local_target", "fallback_target"):
+            try:
+                process = self._connect(self.config[name])
+                route = "local" if name == "local_target" else "tailscale"
+                break
+            except ConnectionError:
+                if name == "fallback_target":
+                    raise PolicyError("Reviewed Pro routes are unavailable") from None
+        assert process is not None
+        try:
+            frame = json.dumps({"method": method, "arguments": arguments}, separators=(",", ":")).encode() + b"\n"
+            if len(frame) > MAX_FRAME:
+                raise PolicyError("Delegation request exceeds its bound")
+            process.stdin.write(frame)
+            process.stdin.flush()
+            process.stdin.close()
+            response = _frame(process.stdout, 180)
+            if response.get("ok") is not True:
+                raise PolicyError(response.get("error", "Restricted Pro request was denied"))
+            return {**response["result"], "execution_host": "pro", "route": route}
+        except (OSError, TimeoutError, ValueError):
+            raise PolicyError("Delegated request outcome is ambiguous; use exact receipt or job readback") from None
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=2)
+
+    def prepare(self, request, persist=None):
+        task = request["objectives"][0]["free_form"]["task"]
+        baseline = observe(self.operator, task["repo"], request["files"], request.get("read_files", []))
+        request_id = fingerprint([request, baseline, self.config["client"]])
+        if persist is not None:
+            persist(request_id, request)
+        try:
+            return self.call("prepare_daytime", {"request": request, "baseline": baseline,
+                                                 "request_id": request_id})
+        except PolicyError as error:
+            if "ambiguous" in str(error):
+                raise PolicyError("Preparation response uncertain; use prepare_receipt for " + request_id) from None
+            raise
+
+    def admit(self, job, sha256, request):
+        task = request["objectives"][0]["free_form"]["task"]
+        baseline = observe(self.operator, task["repo"], request["files"], request.get("read_files", []))
+        return self.call("automatic_admit", {"job": job, "sha256": sha256, "baseline": baseline})
+
+    def handover(self, job, request):
+        remote = self.call("handover", {"job": job})
+        task = request["objectives"][0]["free_form"]["task"]
+        local = observe(self.operator, task["repo"], request["files"], request.get("read_files", []))
+        match = compare(local, remote["baseline"])
+        if match["status"] == "matched":
+            self.call("handover_ack", {"job": job, "baseline_digest": remote["baseline"]["digest"]})
+        return {"job": job, "sync": match, "pro_report": remote["report"],
+                "execution_host": "pro", "route": remote["route"]}

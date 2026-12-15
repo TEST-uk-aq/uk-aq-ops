@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "ssh_config": "/absolute/private/path/to/reviewed-ssh-config",
+  "local_target": "reviewed-pro-local-alias",
+  "fallback_target": "reviewed-pro-tailscale-alias",
+  "instance": "same-reviewed-pro-instance-on-both-routes",
+  "client": "air-interactive"
+}

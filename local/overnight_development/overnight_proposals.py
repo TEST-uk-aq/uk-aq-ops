@@ -156,7 +156,7 @@ def compile_manifest(config, catalogue, request, root, *, provisional=False, pre
 
 
 def save_proposal(store, config, catalogue, manifest, *, ident=None, preflight=None):
-    capabilities = fingerprint([config, catalogue])
+    capabilities = capability_fingerprint(config, catalogue, manifest)
     digest = fingerprint([config, manifest, capabilities])
     ident = ident or uuid4().hex
     with store.tx():
@@ -165,6 +165,21 @@ def save_proposal(store, config, catalogue, manifest, *, ident=None, preflight=N
         if preflight is not None:
             store.update("INSERT INTO proposal_preflights (proposal,details) VALUES (?,?)", ident, canonical(preflight))
     return summary(store, ident)
+
+
+def capability_fingerprint(config, catalogue, manifest):
+    if manifest.get("development_profile") != "daytime":
+        return fingerprint([config, catalogue])
+    # Current committed authority is pinned to the job, not to persistent
+    # machine permissions. Its ordinary advancement needs no capability review.
+    permissions = deepcopy(catalogue)
+    permissions["defaults"].pop("docs_revision", None)
+    if "permission_ceiling" in manifest:
+        repo = manifest["tasks"][0]["repo"]
+        permissions["repositories"][repo]["policy"] = manifest["permission_ceiling"]
+    for entry in permissions["repositories"].values():
+        entry.pop("review", None)
+    return fingerprint([config, permissions])
 
 
 def summary(store, ident):

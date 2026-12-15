@@ -159,8 +159,6 @@ class Toolbox:
             if ([root_stat.st_dev, root_stat.st_ino] != registration.get("root_identity") or
                     [git_stat.st_dev, git_stat.st_ino] != registration.get("git_identity")):
                 raise Drift("The registered checkout identity changed; review and refresh registration")
-            if git.header()["head"] != registration.get("head"):
-                raise Drift("The registered checkout revision changed; review and refresh registration")
         return RepoSource(git, repo, entry, entry["policy"]["read"], settings)
 
     def live_source(self, source, revision):
@@ -610,11 +608,11 @@ class Toolbox:
 
     def docs_data(self, request):
         docs_repo = self.config["docs_repo"]
-        revision = approved_revision(request["revision"])
-        if revision != self.catalogue["defaults"]["docs_revision"]:
-            raise PolicyError("Use the exact operator-pinned authoritative System Docs revision")
         git = LocalGit(self.catalogue["local_system_docs"],self.store.root,
                        self.config["test_owner"],docs_repo,self.tick,committed_only=True)
+        revision = approved_revision(git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip())
+        if request.get("revision") is not None and approved_revision(request["revision"]) != revision:
+            raise Drift("Requested System Docs authority is stale")
         router = ["system_docs/SYSTEM_OVERVIEW.md"]
         areas = self.settings.get("contract_areas",{})
         for area in request.get("areas",[]):
@@ -668,6 +666,8 @@ class Toolbox:
                     rows.append({"path":name,"heading":screened_excerpt(heading,120) if heading else None,
                                  "start_line":number,"end_line":number,"revision":revision,
                                  "authority_label":line_authority,"excerpt":excerpt})
+        if git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip() != revision:
+            raise Drift("Authoritative System Docs advanced during this observation")
         return {"revision":revision,"routes":router,"selected_paths":chosen,"match":"case-folded literal substring",
                 "status":"truncated" if omitted else "incomplete" if unavailable else "observed",
                 **evidence_rows(rows,request["page"],coverage={"inspected":len(chosen)-unavailable,
@@ -891,7 +891,7 @@ class Toolbox:
         with self.single(repo) as src:
             status=self.status_data(src,paths,1,True)
             changes=self.compare_data(src,src,{"paths":paths,"left":request["baseline"],"right":"worktree","page":1,"inventory":True},statistics=True)
-            contracts=self.docs_data({"repository":repo,"revision":request["docs_revision"],"areas":request.get("areas",[]),
+            contracts=self.docs_data({"repository":repo,"revision":request.get("docs_revision"),"areas":request.get("areas",[]),
                                       "terms":request.get("terms",[]),"page":1})
             deps=self.dependency_data(src,{"files":paths[:20],"paths":paths,"endpoint":"worktree","page":1,
                                            "symbols":request.get("symbols",[]),"direction":"dependencies","depth":1})

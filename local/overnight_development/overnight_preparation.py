@@ -25,7 +25,8 @@ from overnight_policy import (
     utc, validate_manifest,
 )
 from overnight_proposals import (
-    authorise, compile_manifest, resolve_catalogue, reviewed_instruction_pins, save_proposal, summary,
+    authorise, capability_fingerprint, compile_manifest, resolve_catalogue, reviewed_instruction_pins,
+    save_proposal, summary,
 )
 from overnight_remote import (
     GitTransport, capability_requirements, evidence_authority, require_authority, reviewed_checks, scoped_git_token,
@@ -81,12 +82,14 @@ class Operator:
     def __init__(self, path):
         self.path = private_path(str(path))
         data = read_object(self.path)
-        keys(data, ("version", "controller_config", "catalogue", "capability_review"), ("oscar", "historical_findings", "manager_account"))
+        keys(data, ("version", "controller_config", "catalogue", "capability_review"),
+             ("oscar", "historical_findings", "manager_account", "daytime_policy"))
         if type(data["version"]) is not int or data["version"] != 1:
             raise PolicyError("Unsupported operator configuration")
         self.config_path = private_path(data["controller_config"])
         self.catalogue_path = private_path(data["catalogue"])
         self.review_path = private_path(data["capability_review"])
+        self.daytime_policy = private_path(data["daytime_policy"]) if "daytime_policy" in data else None
         private_parent(self.review_path)
         self.history = data.get("historical_findings", {})
         if not isinstance(self.history, dict) or len(self.history) > 12:
@@ -477,7 +480,8 @@ def requires_evidence(manifest):
     return "direct_checkout" in manifest or manifest["mode"] == "overnight" or any(op["class"] == "evidence" for op in manifest["operations"].values())
 
 
-def prepare_run(store, operator, request, *, manager_client=None):
+def prepare_run(store, operator, request, *, manager_client=None, remote_baseline=None,
+                remote_request_id=None):
     with record_invocation(store.root, "prepare-run") as (log, directory, progress):
         config, catalogue = operator.controller_config(), operator.catalogue()
         catalogue_overnight = catalogue["defaults"]["mode"] == "overnight"
@@ -496,9 +500,20 @@ def prepare_run(store, operator, request, *, manager_client=None):
         options = {}
         if daytime:
             repo = compiled["tasks"][0]["repo"]
+            if remote_baseline is not None:
+                from overnight_delegation_baseline import compare, observe
+                local_baseline = observe(operator, repo, request["files"], request.get("read_files", []))
+                if compare(remote_baseline, local_baseline)["status"] != "matched":
+                    raise PolicyError("Air and Pro scoped TEST checkout baselines differ")
+                options["air_baseline"] = remote_baseline
+                if not isinstance(remote_request_id, str) or not re.fullmatch(r"[a-f0-9]{64}", remote_request_id):
+                    raise PolicyError("Bind the remote preparation to one stable request identity")
+                options["delegation_request_id"] = remote_request_id
             progress("Reviewing the bounded TEST working-tree and index baseline")
             direct, reads, writes = prepare_checkout(catalogue, config, repo, request)
             options["direct_checkout"] = direct
+            options["permission_ceiling"] = deepcopy(catalogue["repositories"][repo]["policy"])
+            catalogue["defaults"]["docs_revision"] = direct["docs_revision"]
             catalogue["defaults"].update(mode="local", experiments_per_task=1, max_tasks=1)
             catalogue["repositories"][repo]["policy"].update(read=reads + sorted(direct["instructions"]), write=writes)
 
@@ -594,7 +609,7 @@ def prepare_run(store, operator, request, *, manager_client=None):
                 observed_main[name] = main
             config["docs_checkout"] = verify_docs(git, manifest, synchronise=True, progress=progress)
         validate_manifest(manifest, config, store.root)
-        capability = fingerprint([config, catalogue])
+        capability = capability_fingerprint(config, catalogue, manifest)
         expected = review_fields(config, capability, source, needs_git=needs_git)
         state = "not_applicable"
         if requires_evidence(manifest):
@@ -826,19 +841,45 @@ def require_daytime_launch(store, run):
         raise PolicyError("Daytime launch receipt differs from the approved proposal")
 
 
-def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
-    with record_invocation(store.root, "launch-run") as (log, _, progress), lock(store.root / "initial-launch.lock"):
+def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_client=None,
+               remote_baseline=None):
+    from overnight_daytime_policy import active, eligible
+    policy_context = active(store, operator) if automatic_client is not None else nullcontext(None)
+    with policy_context as standing, record_invocation(store.root, "launch-run") as (log, _, progress), lock(store.root / "initial-launch.lock"):
         row, config, manifest = exact_proposal(store, ident, digest)
         until = deadline(manifest["deadline"])
         if until <= time.time():
             raise PolicyError("Deadline has already passed")
         daytime = manifest.get("development_profile") == "daytime"
-        if daytime:
+        if automatic_client is not None:
+            if not daytime:
+                raise PolicyError("Standing authority admits only direct daytime work")
+            eligible(store, operator, standing, row, manifest, automatic_client)
+            if "air_baseline" in manifest:
+                if remote_baseline is None or remote_baseline != manifest["air_baseline"]:
+                    raise PolicyError("Air scoped baseline changed after preparation")
+                from overnight_delegation_baseline import compare, observe
+                direct = manifest["direct_checkout"]
+                writes = manifest["repos"][manifest["tasks"][0]["repo"]]["write"]
+                reads = sorted(set(direct["files"]) - set(writes))
+                observed = observe(operator, manifest["tasks"][0]["repo"], writes, reads)
+                if compare(remote_baseline, observed)["status"] != "matched":
+                    raise PolicyError("Air and Pro scoped TEST checkout baselines differ at admission")
+        elif daytime:
             confirm_local_operation("Launch daytime TEST proposal", ident, digest)
         window = management_window(operator, manifest, time.time())
         if row["run"]:
             run_id = row["run"]
             if store.one("SELECT 1 FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id):
+                if automatic_client is not None:
+                    prior = store.one("""SELECT message FROM events WHERE run=? AND kind='automatic_daytime_admission'
+                                         ORDER BY id DESC LIMIT 1""", run_id)
+                    if prior:
+                        receipt = json.loads(prior["message"])
+                        if (receipt.get("client"), receipt.get("proposal"), receipt.get("sha256")) == (
+                                automatic_client, ident, digest):
+                            return {"run": run_id, "proposal": ident, "status": store.run(run_id)["status"],
+                                    "admission": "already_claimed"}
                 raise PolicyError("Initial launch was already claimed. Inspect its status before any recovery")
             with store.tx():
                 store.assert_open(run_id)
@@ -860,8 +901,23 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
                 raise PolicyError("Complete or refresh the matching operator capability review")
             if not scheduled:
                 log["allowance"] = verify_included_allowance(store, config, manifest["usage"], manifest)
+            reserved_repo = manifest["tasks"][0]["repo"] if daytime else None
+            if reserved_repo:
+                from overnight_delegation_baseline import reserve, reservation_release, reservation_run
+                with checkout_lock(Path(manifest["direct_checkout"]["root"])):
+                    validate_checkout({"manifest": manifest, "config": config})
+                    reserve(store, reserved_repo, ident, digest)
+                    if row["run"]:
+                        reservation_run(store, reserved_repo, ident, row["run"])
             if not row["run"]:
-                run_id = authorise(store, ident, digest, review_path, operator_confirmed=daytime)["run"]
+                try:
+                    run_id = authorise(store, ident, digest, review_path, operator_confirmed=daytime)["run"]
+                    if reserved_repo:
+                        reservation_run(store, reserved_repo, ident, run_id)
+                except Exception:
+                    if reserved_repo:
+                        reservation_release(store, reserved_repo, ident, failed=True)
+                    raise
             approved = store.run(run_id)
             if manifest["mode"] == "overnight":
                 require_authority(approved)
@@ -875,14 +931,23 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate):
                 grant = {"manage_from": window[0], "manage_until": window[1]} if window else {
                     "manage_until": min(until, time.time() + minutes * 60)}
                 store.event(run_id, "proposal_initial_launch", canonical({"proposal": ident, **({"sha256": digest} if daytime else {}), **grant}))
+                if automatic_client is not None:
+                    store.event(run_id, "automatic_daytime_admission", canonical({"policy_id": standing["id"],
+                                                                                  "client": automatic_client,
+                                                                                  "proposal": ident, "sha256": digest}))
         # The runner acquires controller.lock itself and repeats its normal admission checks.
         try:
             result = spawn(store, run_id, caffeinate=caffeinate)
         except OSError:
             with store.tx():
                 store.update("DELETE FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id)
+                if automatic_client is not None:
+                    store.update("DELETE FROM events WHERE run=? AND kind='automatic_daytime_admission'", run_id)
                 if store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=? AND status='scheduled'", run_id):
                     store.close_wait(run_id, "scheduled", "launch_failed")
+            if daytime:
+                from overnight_delegation_baseline import reservation_release
+                reservation_release(store, manifest["tasks"][0]["repo"], ident, failed=True)
             raise
         store.event(run_id, "proposal_launched", str(result["launcher_pid"]))
         if scheduled:
