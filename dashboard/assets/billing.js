@@ -470,7 +470,7 @@
       ]));
       monthly.append(element("p", `${basis} · net · all account projects and services · ${currency || "no currency available"} · ${amountBasis}`, "billing-note"));
       if (state.monthly) state.monthly.replaceWith(monthly);
-      else state.overview.append(monthly);
+      else state.overview.prepend(monthly);
       state.monthly = monthly;
       state.monthlyKey = monthlyKey;
     }
