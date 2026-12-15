@@ -19,6 +19,7 @@ REVISION = re.compile(r"[0-9a-f]{40}\Z")
 SHARED_FINDINGS = "same_run_v1"
 SHARED_FINDINGS_SCOPE = ("Other objectives in this run receive screened findings and receipt provenance. "
                          "Repository and provider permissions remain task-scoped.")
+SINGLE_OBJECTIVE_FINDINGS_SCOPE = "Single daytime objective; no cross-objective findings are available."
 SECRET_SIGNATURE = re.compile(
     r"(?i)\b(?:github_pat_|gh[pousr]_|sk-(?:proj-)?)[\w-]{16,}|"
     r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}|"

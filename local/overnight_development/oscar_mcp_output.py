@@ -4,7 +4,8 @@ import math
 import re
 import unicodedata
 
-from overnight_policy import CONTROL, MANAGER_COMPLETED, MANAGER_WAIT_REASON, SCHEDULE_WAIT_REASONS, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, redact, slug
+from overnight_policy import (CONTROL, MANAGER_COMPLETED, MANAGER_WAIT_REASON, SCHEDULE_WAIT_REASONS,
+                              SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, SINGLE_OBJECTIVE_FINDINGS_SCOPE, redact, slug)
 
 
 OMITTED = "[omitted by MCP projection]"
@@ -393,7 +394,9 @@ def proposal(value):
     policy = lambda item: record(item, {"mode": ident, "five_hour": allowance, "weekly": allowance})
     sharing = lambda item: record(item, {
         "policy": nullable(literal(re.escape(SHARED_FINDINGS))),
-        "scope": literal(re.escape(SHARED_FINDINGS_SCOPE) + "|" + re.escape("Disabled for this legacy proposal.")),
+        "scope": literal("|".join(re.escape(value) for value in
+                                 (SHARED_FINDINGS_SCOPE, SINGLE_OBJECTIVE_FINDINGS_SCOPE,
+                                  "Disabled for this legacy proposal."))),
     }, required=("policy", "scope"))
     repo = lambda item: record(item, {"branch": branch, "git": lambda entries: rows(entries, ident, 10),
                                       "baseline_revision": revision,

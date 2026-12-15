@@ -395,7 +395,15 @@ class Workspace:
                 if fence is not None:
                     problems.append(f"{name}: Markdown fence is unclosed")
             elif kind == "scoped-diff-check":
-                before = (originals.get(name) or b"").decode("utf-8").splitlines(keepends=True)
+                baseline = self.run["manifest"]["direct_checkout"]["files"][name]["sha256"]
+                if name not in originals:
+                    if content_digest(data if target.is_file() else None) != baseline:
+                        raise PolicyError("Unedited scoped file differs from its approved baseline")
+                    continue
+                original = originals[name]
+                if content_digest(original) != baseline:
+                    raise PolicyError("Edit snapshot differs from its approved baseline")
+                before = (original or b"").decode("utf-8").splitlines(keepends=True)
                 after = data.decode("utf-8").splitlines(keepends=True)
                 matcher = difflib.SequenceMatcher(None, before, after, autojunk=False)
                 for tag, _, _, first, last in matcher.get_opcodes():

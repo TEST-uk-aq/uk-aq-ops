@@ -62,14 +62,15 @@ LOCAL_ACTIONS = {
 BROKER_ACTIONS = {**LOCAL_ACTIONS, "evidence": ("name", "query")}
 DISPOSITIONS = ("addressed", "blocked", "not_applicable")
 ACTIONS = (*BROKER_ACTIONS, "batch", "operation", "retain", "complete", "revert", "continue", "block")
+SINGLE_TOOL_DESCRIPTION = ("Use the controller's scoped workspace broker. Call repeatedly to investigate and change the candidate."
+                           " Search uses a literal query. Read a file or docs:path, with optional start_line and end_line."
+                           " Give both as one-based decimal strings, and keep end_line within the actual file length."
+                           " Pass the current SHA-256 (or missing) as expected for write, edit and delete."
+                           " Edit replaces one exact occurrence. Check runs the named operator-authorised structural check."
+                           " Evidence takes a named, operator-authorised evidence capability and a JSON query string.")
 TOOL_SPEC = {
     "type": "function", "name": "workspace",
-    "description": "Use the controller's scoped workspace broker. Call repeatedly to investigate and change the candidate."
-                   " Search uses a literal query. Read a file or docs:path, with optional start_line and end_line."
-                   " Give both as one-based decimal strings, and keep end_line within the actual file length."
-                   " Pass the current SHA-256 (or missing) as expected for write, edit and delete."
-                   " Edit replaces one exact occurrence. Check runs the named operator-authorised structural check."
-                   " Evidence takes a named, operator-authorised evidence capability and a JSON query string."
+    "description": SINGLE_TOOL_DESCRIPTION +
                    " Shared_findings takes a JSON query string with task and optional experiment and page integers.",
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["action"],
                     "properties": {"action": {"type": "string", "enum": list(BROKER_ACTIONS)},
@@ -112,6 +113,7 @@ SINGLE_OUTPUT_SCHEMA["properties"]["action"]["enum"] = [name for name in ACTIONS
 SINGLE_OUTPUT_SCHEMA["properties"]["batch"]["items"]["properties"]["action"]["enum"] = [
     name for name in LOCAL_ACTIONS if name != "shared_findings"]
 SINGLE_TOOL_SPEC = deepcopy(TOOL_SPEC)
+SINGLE_TOOL_SPEC["description"] = SINGLE_TOOL_DESCRIPTION
 SINGLE_TOOL_SPEC["inputSchema"]["properties"]["action"]["enum"] = [
     name for name in BROKER_ACTIONS if name != "shared_findings"]
 

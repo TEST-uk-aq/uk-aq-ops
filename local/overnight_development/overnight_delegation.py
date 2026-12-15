@@ -104,6 +104,12 @@ class DelegationClient:
     def call(self, method, arguments):
         if method not in REMOTE or not isinstance(arguments, dict):
             raise PolicyError("Only typed delegated daytime functions are available")
+        try:
+            frame = json.dumps({"method": method, "arguments": arguments}, separators=(",", ":")).encode() + b"\n"
+        except (TypeError, ValueError):
+            raise PolicyError("Delegation request is not serialisable") from None
+        if len(frame) > MAX_FRAME:
+            raise PolicyError("Delegation request exceeds its bound")
         process, route = None, None
         for name in ("local_target", "fallback_target"):
             try:
@@ -114,9 +120,6 @@ class DelegationClient:
                 if name == "fallback_target":
                     raise PolicyError("Reviewed Pro routes are unavailable") from None
         assert process is not None
-        frame = json.dumps({"method": method, "arguments": arguments}, separators=(",", ":")).encode() + b"\n"
-        if len(frame) > MAX_FRAME:
-            raise PolicyError("Delegation request exceeds its bound")
         try:
             process.stdin.write(frame)
             process.stdin.flush()

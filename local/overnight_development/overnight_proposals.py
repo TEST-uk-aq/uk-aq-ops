@@ -8,7 +8,8 @@ import time
 from uuid import uuid4
 
 from overnight_isolation import capture, minimal_env
-from overnight_policy import (LONDON, PolicyError, REVISION, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE, canonical, deadline,
+from overnight_policy import (LONDON, PolicyError, REVISION, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE,
+                              SINGLE_OBJECTIVE_FINDINGS_SCOPE, canonical, deadline,
                               file_hash, fingerprint, keys, load_json, private_file, relative, slug, start_epoch, utc,
                               validate_config, validate_manifest)
 from overnight_state import lock, write_atomic
@@ -203,8 +204,7 @@ def summary(store, ident):
             "manager_account": manifest.get("manager_account"), "reasoning_effort": manifest.get("reasoning_effort"),
             "shared_findings": {
                 "policy": None if manifest.get("development_profile") == "daytime" else manifest.get("shared_findings"),
-                "scope": ("Single daytime objective; no cross-objective findings are available."
-                          if manifest.get("development_profile") == "daytime" else
+                "scope": (SINGLE_OBJECTIVE_FINDINGS_SCOPE if manifest.get("development_profile") == "daytime" else
                           SHARED_FINDINGS_SCOPE if manifest.get("shared_findings") else "Disabled for this legacy proposal.")
             },
             "usage": manifest["usage"], "docs_revision": manifest.get("docs_revision"), "objectives": manifest["tasks"], "exclusions": manifest["exclusions"],
