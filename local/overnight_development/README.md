@@ -2,6 +2,8 @@
 
 Use [the direct daytime and local MCP runbook](DAYTIME.md) for the UK AQ Luna Development Controller. The [deterministic toolbox runbook](TOOLBOX.md) covers standalone inspection, validation, usage and promotion reports.
 
+Use the [reusable installer and reviewed repository registration runbook](INSTALLATION.md) to prepare versioned full-controller or toolbox/client profiles and review the machine-local TEST repository catalogue. Installation, activation, registration apply and LIVE evidence registration remain separate operator actions.
+
 The controller runs on macOS with Python 3.11+ and a compatible Codex CLI. It stores immutable run authority and work state in SQLite, drives Codex over private stdio, and brokers file changes, checks, GitHub operations and TEST operations. The isolated Codex working directory has no project checkout. Codex uses a scoped workspace broker for source discovery, literal search, ranged reads, compare-and-swap edits and named checks. Where direct app-server tool calls are available, it can make multiple calls per admitted turn. The fallback groups up to 12 local actions into one structured batch. The controller reviews admission before each action and returns actual results before any separate retain, revert or remote-operation decision. A run continues independently of Oscar.
 
 ## Run locally

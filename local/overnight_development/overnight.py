@@ -27,6 +27,10 @@ from overnight_remote import Operations
 from overnight_usage import aggregate_usage, record_operator_usage, usage_report
 from overnight_toolbox import OPERATIONS as TOOLBOX_OPERATIONS, Toolbox
 from overnight_review import Approval, METHODS as REVIEW_METHODS, receipt as review_receipt, request_review
+from overnight_installation import profile_for
+from overnight_registration import (apply as apply_registration, refresh as refresh_registration,
+                                    review as review_registration, rollback as rollback_registration,
+                                    status as registration_status)
 
 
 def json_output(value):
@@ -306,6 +310,19 @@ def parser():
     window.add_argument("date")
     window.add_argument("--run")
     commands.add_parser("runs")
+    for action in ("status", "review", "refresh", "apply"):
+        registration = commands.add_parser(f"registration-{action}", help=f"{action} the local reviewed repository catalogue")
+        registration.add_argument("--local", required=True, type=Path)
+        registration.add_argument("--policy", required=True, type=Path)
+        if action in {"review", "refresh", "apply"}:
+            registration.add_argument("--review", required=True, type=Path)
+        if action == "apply":
+            registration.add_argument("--sha256", required=True)
+    rollback_reg = commands.add_parser("registration-rollback", help="restore an exact private catalogue backup")
+    rollback_reg.add_argument("--local", required=True, type=Path)
+    rollback_reg.add_argument("--backup", required=True)
+    rollback_reg.add_argument("--backup-sha256", required=True)
+    rollback_reg.add_argument("--catalogue-sha256", required=True)
     commands.add_parser("boundary", help="run the offline macOS isolation probe")
     protocol = commands.add_parser("protocol", help="check private app-server and read account metadata without a model turn")
     protocol.add_argument("--config", required=True, type=Path)
@@ -386,6 +403,25 @@ def main():
     try:
         if sys.platform != "darwin":
             raise PolicyError("This controller requires macOS")
+        installed_profile = profile_for(__file__)
+        if installed_profile == "toolbox-client" and args.command.replace("-", "_") not in TOOLBOX_OPERATIONS and not args.command.startswith("registration-"):
+            raise PolicyError("This toolbox/client installation has no executor or run-management authority")
+        if args.command.startswith("registration-"):
+            action = args.command.removeprefix("registration-")
+            registration_state = private_dir(args.root)
+            if action == "status":
+                result = registration_status(args.local, args.policy, registration_state)
+            elif action == "review":
+                result = review_registration(args.local, args.policy, registration_state, args.review)
+            elif action == "refresh":
+                result = refresh_registration(args.local, args.policy, registration_state, args.review)
+            elif action == "apply":
+                result = apply_registration(args.local, args.policy, registration_state, args.review, args.sha256)
+            else:
+                result = rollback_registration(args.local, registration_state, args.backup,
+                                               args.backup_sha256, args.catalogue_sha256)
+            json_output(result)
+            return 0
         if args.command == "oscar-review":
             return oscar_review(args)
         if args.command in {"retained-candidates", "candidate-diff"}:

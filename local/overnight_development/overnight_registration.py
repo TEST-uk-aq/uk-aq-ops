@@ -1,0 +1,517 @@
+"""Operator-reviewed, local-only repository catalogue lifecycle."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+from overnight_checkout import checkout_lock
+from overnight_policy import PolicyError, canonical, outside_sync
+from overnight_state import LockBusy, lock
+from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, safe_source_name
+
+MAX_INVENTORY_FILES = 12000
+EXCLUDED = {".git", ".venv", "venv", "node_modules", "dist", "build", "generated", "__pycache__",
+            "archive", "archives", "logs", "coverage", ".cache", ".wrangler", ".terraform"}
+TEST_IDENTITIES = {
+    "uk-aq-ops": "uk-aq-ops", "uk-aq-ingest": "uk-aq-ingest",
+    "uk-aq-integrity-factory": "uk-aq-integrity-factory", "uk-aq-media": "uk-aq-media",
+    "uk-aq-population-ingest": "uk-aq-population-ingest", "uk-aq-schema": "uk-aq-schema",
+    "uk-aq-website": "TEST-uk-aq.github.io", "uk-aq-naei-data": "uk-aq-naei-data",
+    "uk-aq-sensors-ingest": "uk-aq-sensors-ingest",
+}
+LIVE_TEST_MAP = {"ops": "uk-aq-ops", "ingest": "uk-aq-ingest", "integrity-factory": "uk-aq-integrity-factory",
+                 "media": "uk-aq-media", "population-ingest": "uk-aq-population-ingest", "schema": "uk-aq-schema",
+                 "website-main": "uk-aq-website", "website-beta": "uk-aq-website"}
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def read_json(path, maximum=2_000_000):
+    path = private_file(path)
+    raw = path.read_bytes()
+    if len(raw) > maximum:
+        raise PolicyError("Local registration JSON exceeds its size limit")
+    value = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise PolicyError("Local registration must be a JSON object")
+    return value
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise PolicyError("Local registration contains duplicate keys")
+        result[key] = value
+    return result
+
+
+def private_path(value, *, must_exist=False):
+    path = Path(value).expanduser()
+    if not path.is_absolute() or path.resolve(strict=must_exist) != path:
+        raise PolicyError("Use a canonical absolute local path")
+    resolved = outside_sync(path)
+    if resolved != path:
+        raise PolicyError("Keep registration state outside Dropbox and repository checkouts")
+    return path
+
+
+def private_file(path, *, create=False):
+    path = private_path(path, must_exist=not create)
+    parent = path.parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = parent.stat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PolicyError("Use an operator-owned private registration directory")
+    if path.exists():
+        item = path.lstat()
+        if not stat.S_ISREG(item.st_mode) or item.st_uid != os.getuid() or item.st_mode & 0o077:
+            raise PolicyError("Use a private regular registration file")
+    return path
+
+
+def atomic_json(path, value):
+    path = private_file(path, create=True)
+    raw = (json.dumps(value, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode()
+    fd, name = tempfile.mkstemp(prefix=".luna-registration-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def atomic_bytes(path, raw):
+    path = private_file(path, create=True)
+    fd, name = tempfile.mkstemp(prefix=".luna-registration-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        dfd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def load_policy(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
+    if data.get("schema") != "uk-aq-luna-repository-policy.v1" or data.get("version") != 1:
+        raise PolicyError("Unsupported shared repository policy")
+    if set(data) != {"schema", "version", "authoritative_docs", "repositories", "live_evidence_targets",
+                     "excluded_operational_paths", "protected_path_classes"}:
+        raise PolicyError("Shared repository policy fields changed")
+    if set(data["repositories"]) != set(TEST_IDENTITIES) or set(data["live_evidence_targets"]) != set(LIVE_TEST_MAP):
+        raise PolicyError("Shared policy omits a required registered repository or comparison target")
+    docs = data["authoritative_docs"]
+    if (docs.get("id"), docs.get("environment"), docs.get("owner"), docs.get("repository"),
+            docs.get("read_only"), docs.get("executor_catalogue")) != (
+            "test-system-docs", "TEST_DOCS", "TEST-uk-aq", "uk-aq-system-docs", True, False):
+        raise PolicyError("Authoritative TEST System Docs identity is fixed and read-only")
+    for ident, entry in data["repositories"].items():
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", ident):
+            raise PolicyError("Invalid shared repository identifier")
+        if entry.get("environment") != "TEST" or not isinstance(entry.get("read"), list) or not isinstance(entry.get("write_eligible"), list):
+            raise PolicyError("TEST registration has an invalid source-only scope")
+        if entry.get("owner") != "TEST-uk-aq" or entry.get("repository") != TEST_IDENTITIES[ident]:
+            raise PolicyError("The local source identity is outside the registered TEST repository catalogue")
+        if ident in {"uk-aq-naei-data", "uk-aq-sensors-ingest"} and entry.get("verified") is not False:
+            raise PolicyError("NAEI Data and Sensors Ingest remain unavailable until separately reviewed")
+        if set(entry["write_eligible"]) - set(entry["read"]):
+            raise PolicyError("Write eligibility must be within the reviewed read scope")
+        for path in (*entry["read"], *entry["write_eligible"]):
+            if safe_source_name(path).as_posix() != path:
+                raise PolicyError("Repository scopes must use canonical safe relative paths")
+    for name, target in data["live_evidence_targets"].items():
+        suffix = name.removeprefix("optional-live-")
+        if target.get("test_repository") != LIVE_TEST_MAP[suffix] or target.get("target") != f"optional-live-{name}":
+            raise PolicyError("LIVE committed-source targets must retain their exact TEST mapping")
+    return data
+
+
+def scope_files(root, scopes):
+    names, directories = set(), 0
+    for scope in scopes:
+        path = root / safe_source_name(scope)
+        if not path.exists() or path.is_symlink():
+            continue
+        for current, dirs, files in os.walk(path, followlinks=False):
+            directories += 1
+            if directories > 3000:
+                raise PolicyError("Registration scope exceeds its bounded inventory limit")
+            current_path = Path(current)
+            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED and not (current_path / d).is_symlink())
+            for filename in files:
+                item = current_path / filename
+                if item.is_symlink() or not item.is_file():
+                    continue
+                if filename == ".env" or filename.startswith(".env.") and filename not in {".env.example", ".env.template", ".env.sample"}:
+                    continue
+                relative = item.relative_to(root).as_posix()
+                if len(names) >= MAX_INVENTORY_FILES:
+                    raise PolicyError("Registration scope exceeds its bounded file inventory")
+                names.add(relative)
+    return names
+
+
+def instruction_identities(root, scopes):
+    candidates = {"AGENTS.md", "AGENTS.override.md"}
+    for name in scope_files(root, scopes):
+        parts = Path(name).parts
+        for depth in range(1, len(parts)):
+            parent = Path(*parts[:depth])
+            candidates.update((str(parent / "AGENTS.md"), str(parent / "AGENTS.override.md")))
+    result = {}
+    for name in sorted(candidates):
+        path = root / name
+        if not path.exists():
+            continue
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256_000:
+            raise PolicyError("An applicable repository instruction is not a bounded regular file")
+        result[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    if "AGENTS.md" not in result:
+        raise PolicyError("The registered checkout is missing its required root AGENTS.md")
+    return result
+
+
+def validate_scopes(root, scopes):
+    if not isinstance(scopes, list) or not scopes:
+        raise PolicyError("A verified repository needs explicit read scopes")
+    for value in scopes:
+        path = root / safe_source_name(value)
+        if path.is_symlink() or not path.is_dir():
+            raise PolicyError("A reviewed source-directory scope is missing or unsafe")
+
+
+def inspect_test(ident, spec, local, policy, state):
+    if spec.get("verified") is False:
+        return {"id": ident, "status": "unavailable", "reason": "repository identity, ownership, role and instruction review is pending"}
+    mapping = local["registrations"].get(ident)
+    if mapping is None or mapping.get("enabled") is not True:
+        return {"id": ident, "status": "disabled"}
+    root_text = mapping.get("root")
+    if not isinstance(root_text, str) or not root_text:
+        return {"id": ident, "status": "unavailable", "reason": "local checkout is not configured"}
+    root = Path(root_text).expanduser()
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise PolicyError("Use the canonical local checkout path")
+    if not root.is_dir() or root.is_symlink():
+        return {"id": ident, "status": "unavailable", "reason": "local checkout is not an ordinary directory"}
+    validate_scopes(root, spec["read"])
+    git = LocalGit(str(root), state, spec["owner"], spec["repository"], lambda: None)
+    with checkout_lock(git.root):
+        return inspect_checkout(ident, spec, root, git)
+
+
+def inspect_checkout(ident, spec, root, git):
+    head = git.header()
+    if not head["head"]:
+        return {"id": ident, "status": "unavailable", "reason": "checkout has no committed HEAD"}
+    source_entry = {"review": {"revision": head["head"], "paths": []}}
+    source = RepoSource(git, ident, source_entry, spec["read"], {})
+    tracked = set(git.tree(head["head"])) | set(git.index())
+    scoped_tracked = {name for name in tracked if any(name == prefix or name.startswith(prefix.rstrip("/") + "/")
+                                                      for prefix in spec["read"])}
+    work = scope_files(root, spec["read"])
+    dirty_files = {}
+    for name in sorted(scoped_tracked | work):
+        base, index, current = (source.file(endpoint, name) for endpoint in ("head", "index", "worktree"))
+        if (base.state, base.digest, base.mode) != (index.state, index.digest, index.mode) or \
+                (index.state, index.digest, index.mode) != (current.state, current.digest, current.mode):
+            dirty_files[name] = {endpoint: [blob.state, blob.digest, blob.mode]
+                                 for endpoint, blob in (("head", base), ("index", index), ("worktree", current))}
+    instructions = instruction_identities(root, spec["read"])
+    root_stat, git_stat = root.stat(), (root / ".git").stat()
+    return {"id": ident, "environment": spec.get("environment", "TEST_DOCS" if ident == "test-system-docs" else "TEST"),
+            "owner": spec["owner"], "repository": spec["repository"],
+            "status": "reviewable", "head": head["head"], "branch": head["branch"],
+            "index": head["index"], "dirty_source_files": len(dirty_files),
+            "dirty_files_sha256": digest(dirty_files), "dirty_file_identities": dirty_files,
+            "instruction_files": instructions,
+            "root_identity": [root_stat.st_dev, root_stat.st_ino], "git_identity": [git_stat.st_dev, git_stat.st_ino],
+            "root": str(root), "owner": spec["owner"], "repository": spec["repository"]}
+
+
+def inspect_all(local_path, policy_path, state):
+    local = read_json(local_path)
+    policy = load_policy(policy_path)
+    if local.get("schema") != "uk-aq-luna-local-registration.v1" or local.get("version") != 1:
+        raise PolicyError("Unsupported machine-local registration")
+    if set(local) - {"schema", "version", "policy", "operator_catalogue", "registrations", "live_evidence",
+                     "last_applied", "last_catalogue_sha256", "last_live_digests"}:
+        raise PolicyError("Machine-local registration contains unsupported fields")
+    if Path(local["policy"]).expanduser().resolve(strict=True) != Path(policy_path).resolve(strict=True):
+        raise PolicyError("Machine registration points to a different shared policy")
+    expected_repos = set(policy["repositories"])
+    expected_live = {target["target"] for target in policy["live_evidence_targets"].values()}
+    if (not isinstance(local.get("registrations"), dict) or set(local["registrations"]) != expected_repos | {policy["authoritative_docs"]["id"]}
+            or not isinstance(local.get("live_evidence"), dict) or set(local["live_evidence"]) != expected_live):
+        raise PolicyError("Machine registration selections do not match the reviewed shared policy")
+    for ident in expected_repos:
+        item = local["registrations"][ident]
+        if set(item) != {"enabled", "archive_enabled", "root"} or type(item["enabled"]) is not bool or \
+                type(item["archive_enabled"]) is not bool or not isinstance(item["root"], str):
+            raise PolicyError("Use explicit private TEST repository selections")
+    docs_entry = local["registrations"][policy["authoritative_docs"]["id"]]
+    if set(docs_entry) != {"enabled", "root"} or type(docs_entry["enabled"]) is not bool or not isinstance(docs_entry["root"], str):
+        raise PolicyError("Use a separate read-only System Docs checkout selection")
+    for ident, item in local["live_evidence"].items():
+        if set(item) != {"enabled", "owner", "repository", "root", "revision", "observed_at", "paths"} or \
+                type(item["enabled"]) is not bool or any(not isinstance(item[field], str) for field in
+                ("owner", "repository", "root", "revision", "observed_at")) or not isinstance(item["paths"], list):
+            raise PolicyError("Use an exact optional committed-source registration")
+    rows = []
+    for ident, spec in policy["repositories"].items():
+        try:
+            row = inspect_test(ident, spec, local, policy, state)
+        except LockBusy:
+            row = {"id": ident, "status": "busy", "reason": "controller checkout reservation is active"}
+        except (PolicyError, OSError, ValueError, RuntimeError):
+            row = {"id": ident, "status": "blocked", "reason": "local identity or bounded scope validation failed"}
+        rows.append(row)
+    docs = policy["authoritative_docs"]
+    try:
+        docs_row = inspect_test(docs["id"], {**docs, "read": ["system_docs"]}, local, policy, state)
+    except LockBusy:
+        docs_row = {"id": docs["id"], "status": "busy", "reason": "controller checkout reservation is active"}
+    except (PolicyError, OSError, ValueError, RuntimeError):
+        docs_row = {"id": docs["id"], "status": "blocked", "reason": "authoritative System Docs identity or scope validation failed"}
+    rows.append(docs_row)
+    return local, policy, rows
+
+
+def public_rows(rows):
+    return [{key: value for key, value in row.items() if key not in ("root", "root_identity", "git_identity", "dirty_file_identities")}
+            for row in rows]
+
+
+def status(local_path, policy_path, state):
+    local, policy, rows = inspect_all(local_path, policy_path, state)
+    existing = local.get("last_applied", {})
+    result = []
+    for row in rows:
+        prior = existing.get(row["id"])
+        current = {key: row.get(key) for key in ("head", "index", "dirty_source_files", "dirty_files_sha256", "instruction_files")}
+        drift = bool(prior and digest(current) != prior.get("observation_digest"))
+        result.append({**public_rows([row])[0],
+                       "review_required": drift or row["status"] == "reviewable" and not prior})
+    return {"status": "observed", "policy_version": policy["version"], "repositories": result,
+            "live_evidence": [{"id": key, "status": "disabled" if value.get("enabled") is not True else "refresh_required"}
+                              for key, value in sorted(local.get("live_evidence", {}).items())]}
+
+
+def review(local_path, policy_path, state, review_path):
+    local, policy, rows = inspect_all(local_path, policy_path, state)
+    catalogue_digest = hashlib.sha256(Path(local["operator_catalogue"]).read_bytes()).hexdigest()
+    changes = []
+    for row in rows:
+        current = {key: row.get(key) for key in ("status", "head", "index", "dirty_source_files", "dirty_files_sha256", "instruction_files")}
+        prior = local.get("last_applied", {}).get(row["id"], {}).get("observation")
+        changed = (["new_registration"] if prior is None else
+                   [key for key in current if current.get(key) != prior.get(key)])
+        if changed:
+            changes.append({"id": row["id"], "changed_fields": changed,
+                            "before": {key: prior.get(key) for key in changed if prior} if prior else None,
+                            "after": {key: current.get(key) for key in changed}})
+    prior_catalogue = local.get("last_catalogue_sha256")
+    policy_hash = hashlib.sha256(Path(policy_path).read_bytes()).hexdigest()
+    prior_policy = next((item.get("policy_digest") for item in local.get("last_applied", {}).values()), None)
+    live = local.get("live_evidence", {})
+    prior_live = local.get("last_live_digests", {})
+    live_changes = []
+    for ident, spec in sorted(live.items()):
+        normalized = {key: spec.get(key) for key in ("enabled", "owner", "repository", "root", "revision", "observed_at", "paths")}
+        current_hash = digest(normalized)
+        if prior_live.get(ident) != current_hash:
+            live_changes.append({"id": ident, "status": "new" if ident not in prior_live else
+                                 "disabled" if spec.get("enabled") is not True else "changed"})
+    for ident in sorted(set(prior_live) - set(live)):
+        live_changes.append({"id": ident, "status": "removed"})
+    proposal = {"schema": "uk-aq-luna-registration-review.v1", "created_at": datetime.now(timezone.utc).isoformat(),
+                "policy_digest": policy_hash,
+                "local_config_digest": hashlib.sha256(Path(local_path).read_bytes()).hexdigest(),
+                "catalogue_digest": catalogue_digest, "repositories": rows, "live_evidence": live}
+    proposal["sha256"] = digest(proposal)
+    if len(canonical(proposal).encode()) > 1_800_000:
+        raise PolicyError("Exact registration evidence exceeds its private review bound")
+    atomic_json(review_path, proposal)
+    return {"status": "review_required", "sha256": proposal["sha256"], "policy_version": policy["version"],
+            "repositories": public_rows(rows), "changes": changes,
+            "live_evidence_changes": live_changes,
+            "catalogue_changed_since_apply": prior_catalogue is not None and prior_catalogue != catalogue_digest,
+            "policy_changed_since_apply": prior_policy is not None and prior_policy != policy_hash,
+            "catalogue_will_be_updated": bool(rows), "live_evidence_ids": sorted(live),
+            "instruction_rule": "Review exact listed instruction identities; apply requires this exact digest and a fresh matching inventory."}
+
+
+def apply(local_path, policy_path, state, review_path, sha256):
+    review_data = read_json(review_path)
+    if review_data.get("sha256") != sha256 or digest({k:v for k,v in review_data.items() if k!="sha256"}) != sha256:
+        raise PolicyError("The exact registration review digest does not match")
+    local, policy, rows = inspect_all(local_path, policy_path, state)
+    if hashlib.sha256(Path(policy_path).read_bytes()).hexdigest() != review_data["policy_digest"] or \
+            hashlib.sha256(Path(local_path).read_bytes()).hexdigest() != review_data["local_config_digest"] or \
+            digest(rows) != digest(review_data["repositories"]):
+        raise PolicyError("Repository identity, contents or instructions changed after review; refresh the proposal")
+    requested = {ident for ident, selection in local["registrations"].items()
+                 if selection.get("enabled") is True}
+    unavailable = [row["id"] for row in rows if row["id"] in requested and row["status"] != "reviewable"]
+    if unavailable:
+        raise PolicyError("An enabled TEST repository or System Docs checkout is unavailable or needs renewed review")
+    catalogue_path = private_path(local["operator_catalogue"], must_exist=True)
+    current_catalogue_digest = hashlib.sha256(catalogue_path.read_bytes()).hexdigest()
+    if current_catalogue_digest != review_data.get("catalogue_digest"):
+        raise PolicyError("The operator catalogue changed after the registration review")
+    catalogue = read_json(catalogue_path)
+    if not isinstance(catalogue.get("repositories"), dict) or not isinstance(catalogue.get("defaults"), dict):
+        raise PolicyError("The existing operator catalogue is not compatible")
+    toolbox = catalogue.setdefault("toolbox", {})
+    if not isinstance(toolbox, dict):
+        raise PolicyError("Existing toolbox settings require explicit operator reconciliation")
+    resolved = {"schema": "uk-aq-luna-resolved-catalogue.v1", "version": 1,
+                "policy_digest": review_data["policy_digest"], "repositories": {}, "live_sources": {},
+                "system_docs": None,
+                "live_source_map": {target["target"]: target["test_repository"]
+                                    for ident, target in policy["live_evidence_targets"].items()}}
+    for row in rows:
+        if row["status"] != "reviewable":
+            continue
+        spec = policy["repositories"].get(row["id"], policy["authoritative_docs"] if row["id"] == "test-system-docs" else None)
+        if spec is None:
+            continue
+        root = row["root"]
+        if row["id"] == "test-system-docs":
+            resolved["system_docs"] = {"root": root, "owner": spec["owner"], "repository": spec["repository"],
+                                        "revision": row["head"], "instruction_files": row["instruction_files"]}
+            catalogue["local_system_docs"] = root
+            catalogue["defaults"]["docs_revision"] = row["head"]
+            continue
+        entry = {"local_checkout": {"root": root},
+                 "review": {"revision": row["head"], "paths": sorted(row["instruction_files"])},
+                 "policy": {"read": spec["read"],
+                            "write": spec["write_eligible"] if local["registrations"].get(row["id"], {}).get("archive_enabled") is True else []},
+                 "registration": {"environment": "TEST", "owner": spec["owner"],
+                                  "repository": spec["repository"], "write_eligible": spec["write_eligible"],
+                                  "root_identity": row["root_identity"], "git_identity": row["git_identity"],
+                                  "head": row["head"], "instruction_files": row["instruction_files"],
+                                  "enabled": True}}
+        resolved["repositories"][row["id"]] = entry
+    for ident, reg in local.get("live_evidence", {}).items():
+        target = next((entry for entry in policy["live_evidence_targets"].values()
+                       if entry.get("target") == ident), None)
+        if not target or reg.get("enabled") is not True:
+            continue
+        if not all(isinstance(reg.get(k), str) and reg[k] for k in ("owner", "repository", "root", "revision", "observed_at")):
+            raise PolicyError("Enabled committed evidence requires an exact identity, checkout, revision and observation time")
+        if reg["owner"].casefold().startswith("test-") or reg["owner"].casefold() == "test-uk-aq":
+            raise PolicyError("Keep LIVE committed evidence under a separate non-TEST identity")
+        approved_revision(reg["revision"])
+        try:
+            observed = datetime.fromisoformat(reg["observed_at"].replace("Z", "+00:00"))
+            if observed.tzinfo is None or observed.timestamp() > datetime.now(timezone.utc).timestamp():
+                raise ValueError()
+        except (ValueError, OverflowError):
+            raise PolicyError("Use an exact past LIVE evidence observation timestamp with an offset") from None
+        root = Path(reg["root"]).expanduser()
+        if not root.is_absolute() or root.resolve(strict=True) != root:
+            raise PolicyError("Use the canonical committed-evidence checkout path")
+        source = LocalGit(str(root), state, reg["owner"], reg["repository"], lambda: None, committed_only=True)
+        if source.run("cat-file", "-t", reg["revision"], limit=16) != b"commit\n":
+            raise PolicyError("The exact locally registered LIVE commit is unavailable")
+        root_stat, git_stat = source.root.stat(), source.git_dir.stat()
+        paths = reg.get("paths", [])
+        if not isinstance(paths, list) or not paths or len(paths) > 80:
+            raise PolicyError("Select a bounded exact committed LIVE file scope")
+        paths = [safe_source_name(name).as_posix() for name in paths]
+        if len(set(paths)) != len(paths):
+            raise PolicyError("Select distinct committed LIVE files")
+        resolved["live_sources"][ident] = {"enabled": True, "root": str(root), "owner": reg["owner"],
+                                           "repository": reg["repository"], "revision": reg["revision"],
+                                           "observed_at": reg["observed_at"], "paths": paths,
+                                           "root_identity": [root_stat.st_dev, root_stat.st_ino],
+                                           "git_identity": [git_stat.st_dev, git_stat.st_ino]}
+    # Existing narrow experiment scopes and every non-toolbox catalogue field remain untouched.
+    old_resolved = toolbox.get("resolved_catalogue", {})
+    previously_managed = set(old_resolved.get("live_sources", {})) if isinstance(old_resolved, dict) else set()
+    prior_manual_live = {key: value for key, value in toolbox.get("live_sources", {}).items()
+                         if key not in previously_managed}
+    toolbox["resolved_catalogue"] = resolved
+    toolbox.setdefault("repositories", {})
+    toolbox["live_sources"] = {**prior_manual_live, **resolved["live_sources"]}
+    toolbox["live_source_map"] = {**toolbox.get("live_source_map", {}), **resolved["live_source_map"]}
+    prior = {key: value for key, value in toolbox.items() if key != "resolved_catalogue"}
+    backup_dir = private_path(str(Path(state).expanduser() / "registration-backups"), must_exist=False)
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup = backup_dir / f"catalogue-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{current_catalogue_digest[:12]}.json"
+    if backup.exists():
+        raise PolicyError("A same-identity private catalogue backup already exists")
+    with lock(Path(state).expanduser() / "controller.lock"):
+        if (hashlib.sha256(catalogue_path.read_bytes()).hexdigest() != current_catalogue_digest or
+                hashlib.sha256(Path(local_path).read_bytes()).hexdigest() != review_data["local_config_digest"]):
+            raise PolicyError("The operator catalogue or registration changed during apply; review again")
+        atomic_bytes(backup, catalogue_path.read_bytes())
+        atomic_json(catalogue_path, catalogue)
+        applied = local.setdefault("last_applied", {})
+        for row in rows:
+            if row["status"] == "reviewable":
+                observed = {key: row.get(key) for key in ("head", "index", "dirty_source_files", "dirty_files_sha256", "instruction_files")}
+                applied[row["id"]] = {"observation_digest": digest(observed), "observation": observed,
+                                       "policy_digest": review_data["policy_digest"]}
+        local["last_live_digests"] = {
+            ident: digest({key: spec.get(key) for key in ("enabled", "owner", "repository", "root", "revision", "observed_at", "paths")})
+            for ident, spec in local.get("live_evidence", {}).items()}
+        local["last_catalogue_sha256"] = hashlib.sha256(catalogue_path.read_bytes()).hexdigest()
+        atomic_json(local_path, local)
+    return {"status": "applied", "catalogue_backup": backup.name, "repositories": len(resolved["repositories"]),
+            "live_evidence": len(resolved["live_sources"]), "system_docs": bool(resolved["system_docs"]),
+            "preserved_toolbox_settings": sorted(prior)}
+
+
+def refresh(local_path, policy_path, state, review_path):
+    """Refresh is proposal-only: every refreshed identity still requires explicit apply."""
+    return review(local_path, policy_path, state, review_path)
+
+
+def rollback(local_path, state, backup_name, backup_sha256, current_sha256):
+    local = read_json(local_path)
+    catalogue_path = private_path(local["operator_catalogue"], must_exist=True)
+    safe_name = Path(backup_name).name
+    if safe_name != backup_name or not re.fullmatch(r"catalogue-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.json", safe_name):
+        raise PolicyError("Select an exact generated private catalogue backup name")
+    backup = Path(state).expanduser() / "registration-backups" / safe_name
+    backup = private_file(backup)
+    old, current = backup.read_bytes(), catalogue_path.read_bytes()
+    if hashlib.sha256(old).hexdigest() != backup_sha256 or hashlib.sha256(current).hexdigest() != current_sha256:
+        raise PolicyError("The exact private backup or current catalogue digest does not match")
+    restored = json.loads(old, object_pairs_hook=unique)
+    if not isinstance(restored, dict) or not isinstance(restored.get("repositories"), dict):
+        raise PolicyError("The selected private backup is not an operator catalogue")
+    with lock(Path(state).expanduser() / "controller.lock"):
+        if hashlib.sha256(catalogue_path.read_bytes()).hexdigest() != current_sha256:
+            raise PolicyError("The operator catalogue changed during rollback")
+        atomic_bytes(catalogue_path, old)
+    return {"status": "rolled_back", "backup": safe_name, "restored_sha256": hashlib.sha256(old).hexdigest(),
+            "new_registration_review_required": True}

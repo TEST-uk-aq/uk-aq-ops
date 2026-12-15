@@ -11,6 +11,7 @@ import re
 import time
 
 from overnight_checkout import checkout_lock, read_at
+from overnight_installation import profile_for
 from overnight_policy import (LONDON, WINDOWS, PolicyError, canonical, contains_secret, fingerprint, keys, relative,
                               slug, utc, validate_check_rules, validate_test_owner, validate_tool_profiles)
 from overnight_preparation import archive_operation, private_file, private_path, private_parent, unique_fields
@@ -66,10 +67,18 @@ class Toolbox:
     def __init__(self, store, operator, *, job_resolver=None):
         self.store, self.operator, self.job_resolver = store, operator, job_resolver
         self.catalogue = operator.catalogue()
-        self.config = operator.controller_config()
+        self.config = ({"test_owner": "TEST-uk-aq", "docs_repo": "uk-aq-system-docs"}
+                       if profile_for(__file__) == "toolbox-client" else operator.controller_config())
         validate_test_owner(self.config["test_owner"])
         self.settings = self.catalogue.get("toolbox", {})
-        keys(self.settings, (), ("repositories", "live_sources", "contract_areas", "logs", "promotion_reviews"))
+        keys(self.settings, (), ("repositories", "live_sources", "contract_areas", "logs", "promotion_reviews",
+                                 "resolved_catalogue", "live_source_map"))
+        self.resolved_catalogue = self.settings.get("resolved_catalogue")
+        if self.resolved_catalogue is not None and (
+                not isinstance(self.resolved_catalogue, dict) or
+                self.resolved_catalogue.get("schema") != "uk-aq-luna-resolved-catalogue.v1" or
+                self.resolved_catalogue.get("version") != 1):
+            raise PolicyError("The reviewed local repository catalogue is unavailable")
         self.expires = time.monotonic() + 120
 
     def tick(self):
@@ -116,10 +125,15 @@ class Toolbox:
         return result
 
     def registered(self, repo):
-        entry = self.catalogue["repositories"].get(slug(repo))
-        if not entry or "local_checkout" not in entry or "review" not in entry or repo == self.config["docs_repo"]:
+        registry = (self.resolved_catalogue.get("repositories", {}) if self.resolved_catalogue is not None
+                    else self.catalogue["repositories"])
+        ident = slug(repo)
+        entry = registry.get(ident)
+        if not entry or "local_checkout" not in entry or "review" not in entry or ident == self.config["docs_repo"]:
             raise Unavailable("No registered TEST source")
-        settings = self.settings.get("repositories", {}).get(repo, {})
+        if self.resolved_catalogue is not None and entry.get("registration", {}).get("environment") != "TEST":
+            raise PolicyError("Only reviewed TEST repositories are available to ordinary toolbox operations")
+        settings = self.settings.get("repositories", {}).get(ident, {})
         keys(settings, (), ("commits", "untracked", "templates", "operational", "check_inputs", "promotion_gates"))
         for field in ("untracked", "templates", "operational"):
             if settings.get(field):
@@ -138,6 +152,14 @@ class Toolbox:
         if root not in acquired:
             stack.enter_context(checkout_lock(git.root))
             acquired.add(root)
+        registration = entry.get("registration", {})
+        if self.resolved_catalogue is not None:
+            root_stat, git_stat = git.root.stat(), git.git_dir.stat()
+            if ([root_stat.st_dev, root_stat.st_ino] != registration.get("root_identity") or
+                    [git_stat.st_dev, git_stat.st_ino] != registration.get("git_identity")):
+                raise Drift("The registered checkout identity changed; review and refresh registration")
+            if git.header()["head"] != registration.get("head"):
+                raise Drift("The registered checkout revision changed; review and refresh registration")
         return RepoSource(git, repo, entry, entry["policy"]["read"], settings)
 
     def live_source(self, source, revision):
@@ -145,7 +167,7 @@ class Toolbox:
         if not rule or rule.get("enabled") is not True:
             raise Unavailable("No enabled local LIVE committed evidence")
         keys(rule, ("enabled", "root", "owner", "repository", "revision", "observed_at", "paths"),
-             ("max_age_seconds","templates","operational"))
+             ("max_age_seconds","templates","operational","root_identity","git_identity"))
         if (approved_revision(revision) != rule["revision"] or
                 slug(rule["owner"]).casefold().startswith("test-") or
                 rule["owner"].casefold() == self.config["test_owner"].casefold()):
@@ -161,6 +183,9 @@ class Toolbox:
         if utc_epoch(rule["observed_at"]) > time.time():
             raise PolicyError("LIVE observation timestamp is in the future")
         git = LocalGit(rule["root"], self.store.root, rule["owner"], rule["repository"], self.tick, committed_only=True)
+        if (("root_identity" in rule and list(git.identity) != rule["root_identity"]) or
+                ("git_identity" in rule and list(git.git_identity) != rule["git_identity"])):
+            raise Drift("The registered committed-source checkout identity changed")
         if git.run("cat-file", "-t", revision, limit=16) != b"commit\n":
             raise Unavailable("Registered local LIVE commit is absent")
         return RepoSource(git, rule["repository"], {}, rule["paths"], rule, environment="LIVE", revision=revision)
@@ -180,6 +205,9 @@ class Toolbox:
             if "live_source" in request:
                 if "right_repository" in request:
                     raise PolicyError("Select one comparison target")
+                expected_test = self.settings.get("live_source_map", {}).get(slug(request["live_source"]))
+                if expected_test and slug(request["left_repository"]) != expected_test:
+                    raise PolicyError("The registered LIVE target maps to a different TEST repository")
                 right = self.live_source(request["live_source"], request["right"])
             else:
                 repository = request.get("right_repository", request["left_repository"])
@@ -190,6 +218,8 @@ class Toolbox:
                 right.validate()
 
     def archive(self, request, action):
+        if action == "prepare" and profile_for(__file__) == "toolbox-client":
+            raise PolicyError("Shared-checkout archive creation needs Pro coordination, which this client profile does not provide")
         repo, files = request["repository"], request["files"]
         entry, settings = self.registered(repo)
         git = LocalGit(entry["local_checkout"]["root"], self.store.root, self.config["test_owner"], repo, self.tick)

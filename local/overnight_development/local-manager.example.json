@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "state": "~/REPLACE_WITH_PRIVATE_LOCAL_STATE",
+  "operator": "~/REPLACE_WITH_PRIVATE_UK_AQ_CONFIG/operator.json",
+  "client": "uk-aq-luna-local"
+}

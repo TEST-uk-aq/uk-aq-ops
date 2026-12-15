@@ -19,7 +19,7 @@ MAX_SOURCE_BYTES = 12_000_000
 MAX_GIT_METADATA = 2_000_000
 OPERATIONAL = {"cloudflare/scheduler/jobs.toml"}
 GENERATION = {".venv", "venv", "node_modules", "dist", "build", "generated", "__pycache__", "coverage",
-              ".pytest_cache", ".terraform", ".wrangler", ".cache"}
+              ".pytest_cache", ".terraform", ".wrangler", ".cache", "archive", "archives"}
 NATIVE_GIT = (
     "/Library/Developer/CommandLineTools/usr/bin/git",
     "/Applications/Xcode.app/Contents/Developer/usr/bin/git",

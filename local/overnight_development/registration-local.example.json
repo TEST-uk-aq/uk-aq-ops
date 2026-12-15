@@ -1,0 +1,28 @@
+{
+  "schema": "uk-aq-luna-local-registration.v1",
+  "version": 1,
+  "policy": "~/REPLACE_WITH_PRIVATE_LUNA_INSTALL/repository-registration.example.json",
+  "operator_catalogue": "~/REPLACE_WITH_PRIVATE_UK_AQ_CONFIG/catalogue.json",
+  "registrations": {
+    "uk-aq-ops": {"enabled": true, "archive_enabled": false, "root": ""},
+    "uk-aq-ingest": {"enabled": true, "archive_enabled": false, "root": ""},
+    "uk-aq-integrity-factory": {"enabled": true, "archive_enabled": false, "root": ""},
+    "uk-aq-media": {"enabled": true, "archive_enabled": false, "root": ""},
+    "uk-aq-population-ingest": {"enabled": true, "archive_enabled": false, "root": ""},
+    "uk-aq-schema": {"enabled": true, "archive_enabled": false, "root": ""},
+    "uk-aq-website": {"enabled": true, "archive_enabled": false, "root": ""},
+    "uk-aq-naei-data": {"enabled": false, "archive_enabled": false, "root": ""},
+    "uk-aq-sensors-ingest": {"enabled": false, "archive_enabled": false, "root": ""},
+    "test-system-docs": {"enabled": true, "root": ""}
+  },
+  "live_evidence": {
+    "optional-live-ops": {"enabled": false, "owner": "", "repository": "", "root": "", "revision": "", "observed_at": "", "paths": []},
+    "optional-live-ingest": {"enabled": false, "owner": "", "repository": "", "root": "", "revision": "", "observed_at": "", "paths": []},
+    "optional-live-integrity-factory": {"enabled": false, "owner": "", "repository": "", "root": "", "revision": "", "observed_at": "", "paths": []},
+    "optional-live-media": {"enabled": false, "owner": "", "repository": "", "root": "", "revision": "", "observed_at": "", "paths": []},
+    "optional-live-population-ingest": {"enabled": false, "owner": "", "repository": "", "root": "", "revision": "", "observed_at": "", "paths": []},
+    "optional-live-schema": {"enabled": false, "owner": "", "repository": "", "root": "", "revision": "", "observed_at": "", "paths": []},
+    "optional-live-website-main": {"enabled": false, "owner": "", "repository": "", "root": "", "revision": "", "observed_at": "", "paths": []},
+    "optional-live-website-beta": {"enabled": false, "owner": "", "repository": "", "root": "", "revision": "", "observed_at": "", "paths": []}
+  }
+}
