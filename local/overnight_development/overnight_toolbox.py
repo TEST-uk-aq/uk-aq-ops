@@ -148,11 +148,12 @@ class Toolbox:
     def test_source(self, repo, stack, acquired):
         entry, settings = self.registered(repo)
         root = entry["local_checkout"]["root"]
-        git = LocalGit(root, self.store.root, self.config["test_owner"], repo, self.tick)
+        registration = entry.get("registration", {})
+        git = LocalGit(root, self.store.root, registration.get("owner", self.config["test_owner"]),
+                       registration.get("repository", repo), self.tick)
         if root not in acquired:
             stack.enter_context(checkout_lock(git.root))
             acquired.add(root)
-        registration = entry.get("registration", {})
         if self.resolved_catalogue is not None:
             root_stat, git_stat = git.root.stat(), git.git_dir.stat()
             if ([root_stat.st_dev, root_stat.st_ino] != registration.get("root_identity") or

@@ -11,7 +11,7 @@ import tempfile
 from overnight_checkout import checkout_lock
 from overnight_policy import PolicyError, canonical, outside_sync
 from overnight_state import LockBusy, lock
-from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, safe_source_name
+from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, is_safe, safe_source_name
 
 MAX_INVENTORY_FILES = 12000
 EXCLUDED = {".git", ".venv", "venv", "node_modules", "dist", "build", "generated", "__pycache__",
@@ -158,12 +158,16 @@ def scope_files(root, scopes):
         path = root / safe_source_name(scope)
         if not path.exists() or path.is_symlink():
             continue
+        if path.is_file():
+            names.add(scope)
+            continue
         for current, dirs, files in os.walk(path, followlinks=False):
             directories += 1
             if directories > 3000:
                 raise PolicyError("Registration scope exceeds its bounded inventory limit")
             current_path = Path(current)
-            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED and not (current_path / d).is_symlink())
+            dirs[:] = sorted(d for d in dirs if d not in EXCLUDED and not (current_path / d).is_symlink()
+                             and is_safe((current_path / d).relative_to(root).as_posix()))
             for filename in files:
                 item = current_path / filename
                 if item.is_symlink() or not item.is_file():
@@ -171,6 +175,8 @@ def scope_files(root, scopes):
                 if filename == ".env" or filename.startswith(".env.") and filename not in {".env.example", ".env.template", ".env.sample"}:
                     continue
                 relative = item.relative_to(root).as_posix()
+                if not is_safe(relative):
+                    continue
                 if len(names) >= MAX_INVENTORY_FILES:
                     raise PolicyError("Registration scope exceeds its bounded file inventory")
                 names.add(relative)
@@ -202,8 +208,8 @@ def validate_scopes(root, scopes):
         raise PolicyError("A verified repository needs explicit read scopes")
     for value in scopes:
         path = root / safe_source_name(value)
-        if path.is_symlink() or not path.is_dir():
-            raise PolicyError("A reviewed source-directory scope is missing or unsafe")
+        if path.is_symlink() or not (path.is_dir() or path.is_file()) or path.resolve(strict=True) != path:
+            raise PolicyError("A reviewed source path is missing or unsafe")
 
 
 def inspect_test(ident, spec, local, policy, state):
@@ -220,10 +226,35 @@ def inspect_test(ident, spec, local, policy, state):
         raise PolicyError("Use the canonical local checkout path")
     if not root.is_dir() or root.is_symlink():
         return {"id": ident, "status": "unavailable", "reason": "local checkout is not an ordinary directory"}
+    if ident == "test-system-docs":
+        git = LocalGit(str(root), state, spec["owner"], spec["repository"], lambda: None, committed_only=True)
+        return inspect_docs(ident, spec, root, git)
     validate_scopes(root, spec["read"])
     git = LocalGit(str(root), state, spec["owner"], spec["repository"], lambda: None)
     with checkout_lock(git.root):
         return inspect_checkout(ident, spec, root, git)
+
+
+def inspect_docs(ident, spec, root, git):
+    # Authoritative documentation is a separate committed-source capability.
+    # Never pass system_docs through the application source broker, and never
+    # inspect the documentation working tree or index.
+    revision = approved_revision(git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip())
+    overview = git.exact_committed(revision, "system_docs/SYSTEM_OVERVIEW.md")
+    if overview.state != "present":
+        raise PolicyError("The committed authoritative System Docs router is unavailable")
+    instruction = git.exact_committed(revision, "AGENTS.md")
+    if instruction.state != "present":
+        raise PolicyError("The committed authoritative System Docs instructions are unavailable")
+    instructions = {"AGENTS.md": instruction.digest}
+    git.validate_root()
+    if git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip() != revision:
+        raise PolicyError("System Docs HEAD changed during committed-source observation")
+    return {"id": ident, "environment": "TEST_DOCS", "owner": spec["owner"], "repository": spec["repository"],
+            "status": "reviewable", "head": revision, "branch": None, "index": None,
+            "source_mode": "committed_only", "dirty_source_files": None, "dirty_files_sha256": None,
+            "dirty_file_identities": {}, "instruction_files": instructions,
+            "root_identity": list(git.identity), "git_identity": list(git.git_identity), "root": str(root)}
 
 
 def inspect_checkout(ident, spec, root, git):
@@ -233,22 +264,29 @@ def inspect_checkout(ident, spec, root, git):
     source_entry = {"review": {"revision": head["head"], "paths": []}}
     source = RepoSource(git, ident, source_entry, spec["read"], {})
     tracked = set(git.tree(head["head"])) | set(git.index())
-    scoped_tracked = {name for name in tracked if any(name == prefix or name.startswith(prefix.rstrip("/") + "/")
-                                                      for prefix in spec["read"])}
+    scoped_tracked = {name for name in tracked if is_safe(name) and source.allow(name)}
+    if len(scoped_tracked) > MAX_INVENTORY_FILES:
+        raise PolicyError("Registration scope exceeds its bounded tracked file inventory")
     work = scope_files(root, spec["read"])
     dirty_files = {}
-    for name in sorted(scoped_tracked | work):
+    # Registration cannot approve untracked files. Only the existing exact,
+    # independently reviewed untracked capability may expose their contents.
+    for name in sorted(scoped_tracked):
         base, index, current = (source.file(endpoint, name) for endpoint in ("head", "index", "worktree"))
         if (base.state, base.digest, base.mode) != (index.state, index.digest, index.mode) or \
                 (index.state, index.digest, index.mode) != (current.state, current.digest, current.mode):
             dirty_files[name] = {endpoint: [blob.state, blob.digest, blob.mode]
                                  for endpoint, blob in (("head", base), ("index", index), ("worktree", current))}
     instructions = instruction_identities(root, spec["read"])
+    source.entry["review"]["paths"] = sorted(instructions)
+    source.instructions(sorted(scoped_tracked | work))
+    source.validate()
     root_stat, git_stat = root.stat(), (root / ".git").stat()
     return {"id": ident, "environment": spec.get("environment", "TEST_DOCS" if ident == "test-system-docs" else "TEST"),
             "owner": spec["owner"], "repository": spec["repository"],
             "status": "reviewable", "head": head["head"], "branch": head["branch"],
             "index": head["index"], "dirty_source_files": len(dirty_files),
+            "untracked_source_files_excluded": len(work - tracked),
             "dirty_files_sha256": digest(dirty_files), "dirty_file_identities": dirty_files,
             "instruction_files": instructions,
             "root_identity": [root_stat.st_dev, root_stat.st_ino], "git_identity": [git_stat.st_dev, git_stat.st_ino],
