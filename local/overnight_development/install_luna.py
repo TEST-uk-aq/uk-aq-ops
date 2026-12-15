@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 ROOT = Path.home() / ".local/share/uk-aq-overnight"
 BIN = Path.home() / ".local/bin/luna"
 FILES = (
@@ -144,9 +145,22 @@ def validate_version(target):
     if not isinstance(marker, dict):
         raise InstallError("Prepared version marker is invalid")
     files = marker.get("files")
-    if (marker.get("schema") != "uk-aq-luna-installation.v1" or marker.get("profile") not in PROFILES or
-            not isinstance(files, dict) or set(files) != set(FILES)):
-        raise InstallError("Prepared version marker is invalid")
+    revision = marker.get("revision")
+    profile = marker.get("profile")
+    identity = marker.get("source_sha256")
+    if (marker.get("schema") != "uk-aq-luna-installation.v1" or profile not in PROFILES or
+            not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision) or
+            not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity) or
+            not isinstance(files, dict) or not set(FILES) <= set(files) or len(files) > 128):
+        raise InstallError("Prepared version marker is invalid or lacks required runtime modules")
+    if any(not isinstance(name, str) or not re.fullmatch(
+            r"(?:overnight(?:_[a-z0-9_]+)?\.py|oscar_[a-z0-9_]+\.py|install_luna\.py|requirements-[a-z0-9-]+\.txt|[a-z0-9-]+\.example\.json)", name)
+           for name in files):
+        raise InstallError("Prepared version includes an unsupported runtime path")
+    computed = sha(json.dumps({"revision": revision, "files": files, "dirty": []},
+                              sort_keys=True).encode())
+    if computed != identity or target.name != f"{revision[:12]}-{profile}-{identity[:12]}":
+        raise InstallError("Prepared version identity does not match its reviewed clean-source manifest")
     for name, expected in files.items():
         path = target / name
         if (not isinstance(expected, str) or len(expected) != 64 or
@@ -177,6 +191,8 @@ def prepare(args):
     if args.source_sha256 != identity:
         inspect(args)
         raise InstallError("Review the exact source digest, then repeat with --source-sha256")
+    if dirty:
+        raise InstallError("Prepare only a committed clean runtime source set")
     uv = shutil.which("uv")
     if uv is None:
         raise InstallError("Install the reviewed uv executable and make it available on PATH")
