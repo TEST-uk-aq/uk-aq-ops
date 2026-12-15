@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 
 from overnight_checkout import (archive_relative, baseline_files, blob_index, checkout_header,
                                 checkout_identity, git, instructions, read_at,
-                                source_paths, validate_checkout, website_archive_workflow)
+                                source_paths, validate_checkout, verify_docs_pin,
+                                website_archive_workflow)
 from overnight_policy import PolicyError, content_digest, fingerprint
 from overnight_workspace import archive_eligible
 from overnight_workspace import permitted
@@ -27,7 +28,7 @@ def _roots(operator, repo):
     return entry, docs
 
 
-def observe(operator, repo, writes, read_files, *, recorded_archives=None):
+def observe(operator, repo, writes, read_files, *, recorded_archives=None, docs_authority=None):
     writes = source_paths(writes, write=True, empty=True)
     selected = sorted(set(writes) | set(source_paths(read_files, empty=True)))
     if len(selected) > 40 or not selected:
@@ -43,12 +44,18 @@ def observe(operator, repo, writes, read_files, *, recorded_archives=None):
     if (registration.get("root_identity") != identity or
             registration.get("git_identity") != [git_info.st_dev, git_info.st_ino]):
         raise PolicyError("Registered TEST checkout directory identity changed")
-    docs, _ = checkout_identity(docs_entry["root"], docs_entry["owner"], docs_entry["repository"])
     before = checkout_header(root, identity)
     _, staged = blob_index(root, selected)
     files = baseline_files(root, identity, selected)
     authority = instructions(root, identity, {"revision": before["head"], "paths": []}, selected, current=True)
-    docs_head = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    if docs_authority is None:
+        docs, _ = checkout_identity(docs_entry["root"], docs_entry["owner"], docs_entry["repository"])
+        docs_head = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+        authority_revision = docs_head
+    else:
+        authority_revision = docs_authority["revision"]
+        docs_head = verify_docs_pin(docs_entry["root"], docs_entry["owner"], docs_entry["repository"],
+                                    authority_revision, docs_authority["files"])
     day = datetime.now(ZoneInfo("Europe/London")).date().isoformat()
     recorded_archives = recorded_archives or {}
     if set(recorded_archives) - set(writes):
@@ -69,8 +76,9 @@ def observe(operator, repo, writes, read_files, *, recorded_archives=None):
     result = {"repository": repo, "head": before["head"], "head_ref": before["head_ref"],
               "files": files, "staged": {name: [mode.decode(), oid.decode()]
                                             for name, (mode, oid) in staged.items()},
-              "instructions": authority, "docs_revision": docs_head, "archives": archives}
+              "instructions": authority, "docs_revision": authority_revision, "archives": archives}
     result["digest"] = fingerprint(result)
+    result["docs_current_head"] = docs_head
     return result
 
 
@@ -127,7 +135,9 @@ def recorded_result(store, run):
                 and (archive_eligible(Path(name), repo) or name in direct["archive_required"])
                 and name not in archives):
             raise PolicyError("Recorded delegated source change has no required first-copy archive")
-    return {"files": files, "archives": archives}
+    authority = ({"revision": direct["docs_revision"], "files": direct["docs_files"]}
+                 if "docs_revision" in direct else None)
+    return {"files": files, "archives": archives, "docs_authority": authority}
 
 
 def verify_recorded_observation(result, baseline):

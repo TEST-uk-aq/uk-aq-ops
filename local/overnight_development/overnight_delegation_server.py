@@ -86,7 +86,8 @@ def dispatch(store, binding, method, arguments):
         writes = manifest["repos"][repo]["write"]
         reads = sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
         recorded = recorded_result(store, run)
-        baseline = observe(operator, repo, writes, reads, recorded_archives=recorded["archives"])
+        baseline = observe(operator, repo, writes, reads, recorded_archives=recorded["archives"],
+                           docs_authority=recorded.get("docs_authority"))
         verify_recorded_observation(recorded, baseline)
         return {"job": job, "run": row["run"], "baseline": baseline,
                 "recorded_result": recorded,

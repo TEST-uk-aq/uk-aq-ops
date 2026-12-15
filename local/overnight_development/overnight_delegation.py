@@ -149,7 +149,7 @@ class DelegationClient:
         task = request["objectives"][0]["free_form"]["task"]
         recorded = remote["recorded_result"]
         local = observe(self.operator, task["repo"], request["files"], request.get("read_files", []),
-                        recorded_archives=recorded["archives"])
+                        recorded_archives=recorded["archives"], docs_authority=recorded.get("docs_authority"))
         match = compare(local, remote["baseline"])
         if match["status"] == "matched":
             verify_recorded_observation(recorded, local)

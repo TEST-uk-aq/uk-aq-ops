@@ -356,7 +356,41 @@ def prepare_checkout(catalogue, config, repo, request):
             "docs_files": docs_pins}, reads, writes
 
 
-def validate_checkout(run, *, snapshots=()):
+def verify_docs_pin(root, owner, repository, revision, hashes, *, identity=None, require_current=False):
+    """Verify immutable committed authority without making ordinary HEAD advancement a job lock."""
+    if (not isinstance(revision, str) or not REVISION.fullmatch(revision)
+            or not isinstance(hashes, dict) or not hashes):
+        raise PolicyError("Pinned System Docs authority is incomplete")
+    docs, observed_identity = checkout_identity(root, owner, repository)
+    if identity is not None and observed_identity != identity:
+        raise PolicyError("Registered System Docs checkout identity changed")
+    head = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    if require_current and head != revision:
+        raise PolicyError("Current committed System Docs changed before initial admission")
+    try:
+        if git(docs, "cat-file", "-t", revision, limit=32) != b"commit\n":
+            raise PolicyError("Pinned System Docs commit is unavailable")
+    except PolicyError:
+        raise PolicyError("Pinned System Docs commit is unavailable") from None
+    if head != revision:
+        try:
+            git(docs, "merge-base", "--is-ancestor", revision, head, limit=32)
+        except PolicyError:
+            raise PolicyError("Pinned System Docs is outside current HEAD ancestry") from None
+    for name, pinned in hashes.items():
+        if (not isinstance(name, str) or relative(name).parts[0] != "system_docs"
+                or not isinstance(pinned, str) or not re.fullmatch(r"[0-9a-f]{64}", pinned)):
+            raise PolicyError("Recorded System Docs contract identity is invalid")
+        try:
+            body = git(docs, "show", f"{revision}:{name}", limit=MAX_FILE)
+        except PolicyError:
+            raise PolicyError("Pinned System Docs contract object is unavailable") from None
+        if content_digest(screened_source(body)) != pinned:
+            raise PolicyError("Pinned System Docs contract hash differs from the recorded authority")
+    return head
+
+
+def validate_checkout(run, *, snapshots=(), initial_admission=False):
     manifest, config = run["manifest"], run["config"]
     direct = manifest["direct_checkout"]
     repo = manifest["tasks"][0]["repo"]
@@ -377,13 +411,11 @@ def validate_checkout(run, *, snapshots=()):
     if instructions(root, identity, review, direct["files"]) != direct["instructions"]:
         raise PolicyError("Pinned local instructions changed")
     if "docs_revision" in direct:
-        docs, docs_identity = checkout_identity(direct["docs_root"], config["test_owner"], config["docs_repo"])
-        revision = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
-        if docs_identity != direct["docs_identity"] or revision != direct["docs_revision"]:
-            raise PolicyError("Current committed System Docs changed after proposal preparation")
-        for name, pinned in direct["docs_files"].items():
-            if content_digest(screened_source(git(docs, "show", f"{revision}:{name}", limit=MAX_FILE))) != pinned:
-                raise PolicyError("Pinned authoritative System Docs file changed")
+        if manifest.get("docs_revision") != direct["docs_revision"]:
+            raise PolicyError("Recorded System Docs revision differs from the direct job authority")
+        verify_docs_pin(direct["docs_root"], config["test_owner"], config["docs_repo"],
+                        direct["docs_revision"], direct["docs_files"], identity=direct["docs_identity"],
+                        require_current=initial_admission)
     owned = {row["path"]: row for row in snapshots}
     for name, pin in direct["files"].items():
         data, mode = read_checkout_file(root, source_path(name), identity)
@@ -495,13 +527,14 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                 workflow = website_archive_workflow(name, repo)
                 needed = (archive_eligible(relative(name), repo) or workflow or name in required) and name not in exempt
                 if action == "ensure":
+                    # Inspect this exact path before a reused archive or an exemption can complete the batch.
+                    heads, indexed = blob_index(root, [name])
                     instructions(root, identity, entry["review"], [name], archive=True, current=True)
                     observed = archive_one(store, root, identity, name, action="status", exempt=exempt,
                                            required=required, repository=repo)
                     if observed["status"] in ("reused", "exempt") and (observed["status"] == "reused" or not needed):
                         rows.append(observed)
                         continue
-                    heads, indexed = blob_index(root, [name])
                     data, _ = read_at(root, source_path(name, write=not workflow), identity=identity)
                     if data is None:
                         if name not in heads and name not in indexed:
@@ -672,10 +705,11 @@ class DirectWorkspace(Workspace):
         if name not in self.direct["docs_files"]:
             raise PolicyError("System Docs file is outside the reviewed contract scope")
         root = Path(self.direct["docs_root"])
-        info = root.stat()
-        if root.resolve() != root or [info.st_dev, info.st_ino] != self.direct["docs_identity"]:
-            raise PolicyError("Reviewed System Docs checkout changed")
         revision = self.run["manifest"]["docs_revision"]
+        if revision != self.direct["docs_revision"]:
+            raise PolicyError("Recorded System Docs revision differs from the direct job authority")
+        verify_docs_pin(str(root), self.run["config"]["test_owner"], self.run["config"]["docs_repo"],
+                        revision, {name: self.direct["docs_files"][name]}, identity=self.direct["docs_identity"])
         data = screened_source(git(root, "show", f"{revision}:{name}", limit=MAX_FILE))
         if content_digest(data) != self.direct["docs_files"][name]:
             raise PolicyError("Reviewed System Docs content changed")

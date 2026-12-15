@@ -898,7 +898,7 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 if competing:
                     raise PolicyError("Another active local daytime job has this TEST checkout")
                 with checkout_lock(Path(manifest["direct_checkout"]["root"])):
-                    validate_checkout({"manifest": manifest, "config": config})
+                    validate_checkout({"manifest": manifest, "config": config}, initial_admission=True)
             if manifest["mode"] == "overnight":
                 log["git_cache"] = []
                 log["observed_main"] = recheck_sources(store, config, manifest, until, progress=progress,
