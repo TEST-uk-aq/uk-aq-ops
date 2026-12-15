@@ -203,9 +203,6 @@ class Runner:
                     return self.execute_immediate()
             return self.execute_immediate()
         finally:
-            if self.direct and self.store.one("SELECT 1 FROM invocations WHERE run=? AND finished IS NOT NULL ORDER BY started DESC LIMIT 1", self.id):
-                from overnight_delegation_baseline import reservation_finish
-                reservation_finish(self.store, self.run["manifest"]["tasks"][0]["repo"], self.id)
             for sig, handler in old_signals.items():
                 signal.signal(sig, handler)
 
@@ -217,8 +214,6 @@ class Runner:
         config = self.run["config"]
         if self.direct:
             stack.enter_context(checkout_lock(Path(self.direct["root"])))
-            from overnight_delegation_baseline import reservation_resume
-            reservation_resume(self.store, self.run["manifest"]["tasks"][0]["repo"], self.id)
             self.store.event(self.id, "checkout_reserved", "Exclusive local TEST checkout reservation acquired")
             stack.callback(self.store.event, self.id, "checkout_reservation_end", "Invocation released its checkout reservation")
         stack.enter_context(lock(private_dir(Path(config["codex_home"])) / "overnight.lock"))

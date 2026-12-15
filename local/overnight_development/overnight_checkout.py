@@ -435,8 +435,8 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
     keys(expected, (), tuple(paths))
     if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in expected.values()):
         raise PolicyError("Expected values must be reviewed source SHA-256 digests")
-    if (action not in ("status", "prepare", "verify") or
-            action == "prepare" and local["archive_writes"] is not True):
+    if (action not in ("status", "prepare", "verify", "ensure") or
+            action in ("prepare", "ensure") and local["archive_writes"] is not True):
         raise PolicyError("The operator has not enabled standalone archive writes here")
     if any(not permitted(relative(name), entry["policy"]["write"]) for name in paths):
         raise PolicyError("Archive source is outside the reviewed write scope")
@@ -452,6 +452,28 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
             tick()
             try:
                 needed = (archive_eligible(relative(name)) or name in required) and name not in exempt
+                if action == "ensure":
+                    instructions(root, identity, entry["review"], [name], archive=True, current=True)
+                    observed = archive_one(store, root, identity, name, action="status", exempt=exempt,
+                                           required=required)
+                    if observed["status"] in ("reused", "exempt") and (observed["status"] == "reused" or not needed):
+                        rows.append(observed)
+                        continue
+                    heads, indexed = blob_index(root, [name])
+                    if name not in heads and (name not in indexed or indexed[name][0] in (b"100644", b"100755")):
+                        rows.append({"path": name, "status": "exempt", "reason": "no_prior_source"})
+                        continue
+                    data, _ = read_at(root, source_path(name, write=True), identity=identity)
+                    if data is None:
+                        raise PolicyError("Established pre-change source bytes are unavailable")
+                    if baseline_files(root, identity, [name])[name]["dirty"]:
+                        rows.append({"path": name, "status": "uncertain",
+                                     "reason": "pre_change_bytes_require_review"})
+                        continue
+                    rows.append(archive_one(store, root, identity, name, action="prepare", exempt=exempt,
+                                            required=required, provenance="matches_local_head_and_index",
+                                            expected=content_digest(data)))
+                    continue
                 before = expected.get(name)
                 clean_baseline = False
                 if source is None:

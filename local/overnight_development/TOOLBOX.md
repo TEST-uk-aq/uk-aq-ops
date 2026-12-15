@@ -1,6 +1,6 @@
 # UK AQ Luna deterministic toolbox
 
-Use the local `uk-aq-luna` entry from [the private installation runbook](DAYTIME.md). Each operation is callable independently of delegation. The CLI and MCP use the same request schemas and Python implementation. `archive_prepare` can create reviewed TEST first-copy archives. Named structural checks execute offline against a disposable export. Git observations and promotion reports use local evidence.
+Use the local `uk-aq-luna` entry from [the private installation runbook](DAYTIME.md). Each operation is callable independently of delegation. The CLI and MCP use the same request schemas and Python implementation. Call `archive_ensure` before routine eligible TEST source edits on either Mac. Named structural checks execute offline against a disposable export. Git observations and promotion reports use local evidence.
 
 ## Review the private catalogue
 
@@ -103,10 +103,11 @@ The `prior_live` object records the last common TEST commit, bytes and mode for 
 
 ## Choose a function
 
-For CLI calls, use the `luna` wrapper from the installation guide. Pass a small reviewed JSON object via `--request /path/to/request.json`. Use the same JSON fields in MCP. The three archive CLI commands use the original positional form with optional `--page`, and `luna usage-status` needs no request file.
+For CLI calls, use the `luna` wrapper from the installation guide. Pass a small reviewed JSON object via `--request /path/to/request.json`. Use the same JSON fields in MCP. Archive CLI commands take positional repository and exact files; the diagnostic commands also accept `--page`. `luna usage-status` needs no request file.
 
 | MCP function | CLI command | Common request |
 | --- | --- | --- |
+| `archive_ensure` | `archive-ensure` | Exact `repository` and up to 40 `files`; complete success is only `{"status":"done"}`. |
 | `archive_status` | `archive-status` | Exact `repository` and `files`. |
 | `archive_prepare` | `archive-prepare` | Same scope, optionally `expected` SHA-256 values for known first pre-change bytes of dirty files. |
 | `archive_verify` | `archive-verify` | Same scope, with receipt-backed preservation reported independently of current equality. |
@@ -176,4 +177,8 @@ Disable the local MCP entry or return to the prior installed runtime to withdraw
 
 The reviewed registration is a durable checkout identity and permission ceiling. `registration_status` is targeted by repository (or System Docs by default); `inventory: true` explicitly requests the full registered inventory. `registration_review` and `registration_refresh` return no proposal for ordinary committed HEAD, source, index, instruction or System Docs movement. A changed root, Git origin, reviewed policy, new repository or write/archive eligibility requires an inert exact operator review and the existing private CLI apply. These three MCP functions run locally on both Macs; no registration apply, approval minting or LIVE registration is exposed over MCP or Air delegation.
 
-New local toolbox contract searches and context packs select the current committed TEST System Docs HEAD, with an optional caller revision accepted only when it matches that current selection. Applicable committed AGENTS files are selected for the exact source paths and verified against working-tree bytes. Existing job reports keep their pinned authority. Ordinary local reads do not fetch/pull, inspect uncommitted documentation, auto-register a repository or widen source scope. The Air's standalone `archive_prepare` stays disabled; shared first-copy archives required by a delegated job are created only by the reserved Pro controller.
+New local toolbox contract searches and context packs select the current committed TEST System Docs HEAD, with an optional caller revision accepted only when it matches that current selection. Applicable committed AGENTS files are selected for the exact source paths and verified against working-tree bytes. Existing job reports keep their pinned authority. Ordinary local reads do not fetch/pull, inspect uncommitted documentation, auto-register a repository or widen source scope. Both Macs can call local `archive_ensure` under separately enabled reviewed TEST archive eligibility, without Pro connectivity. The Air retains no local Luna executor. Delegated jobs still have their required first copies made by the Pro under local locks.
+
+## Routine one-call TEST archiving
+
+Call `archive_ensure` once with the full bounded list before editing eligible existing source. For example, `luna archive-ensure uk-aq-ops local/overnight_development/overnight.py local/overnight_development/overnight_policy.py`, or call the MCP function with the same repository and files. On complete success the only payload is `{"status":"done"}`. Do not routinely call `archive_status` first or `archive_verify` afterward. The operation checks every file, reuses valid same-day copies without overwriting, creates and verifies missing copies only from established pre-change local bytes, and treats genuine new files and rule-based exemptions as successful no-copy outcomes. An existing manually created or Dropbox-synchronised archive without a controller receipt retains unknown provenance. A dirty source without a valid archive and established pre-change bytes returns an affected-path failure. The older detailed archive functions remain available for explicit diagnosis.

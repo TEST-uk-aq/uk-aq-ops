@@ -11,7 +11,7 @@ import sys
 from overnight import spawn_background
 from overnight_checkout import direct_report
 from overnight_delegation import MARKER, MAX_FRAME, REMOTE
-from overnight_delegation_baseline import compare, observe, reservation_release, reservation_status
+from overnight_delegation_baseline import observe
 from overnight_manager_mcp import Binding, DaytimeRequest
 from overnight_policy import PolicyError, clean, fingerprint, private_dir
 from overnight_preparation import Operator, launch_run, prepare_run, read_object
@@ -87,25 +87,7 @@ def dispatch(store, binding, method, arguments):
         reads = sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
         baseline = observe(operator, repo, writes, reads)
         return {"job": job, "run": row["run"], "baseline": baseline,
-                "report": direct_report(store, row["run"]),
-                "reservation": reservation_status(store, repo)["status"]}
-    if method == "handover_ack":
-        job, expected = arguments.get("job"), arguments.get("baseline_digest")
-        row = binding.job(store, job)
-        if not row["run"] or not isinstance(expected, str):
-            raise PolicyError("Bind the exact completed job and Pro baseline")
-        run = store.run(row["run"])
-        manifest = run["manifest"]
-        repo = manifest["tasks"][0]["repo"]
-        writes = manifest["repos"][repo]["write"]
-        reads = sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
-        if observe(operator, repo, writes, reads)["digest"] != expected:
-            raise PolicyError("Pro working tree changed before handover")
-        if store.one("SELECT 1 FROM events WHERE run=? AND kind='daytime_handover_released'", row["run"]):
-            return {"job": job, "status": "handover_released"}
-        reservation_release(store, repo, job)
-        store.event(row["run"], "daytime_handover_released", "Exact Air and Pro baseline matched")
-        return {"job": job, "status": "handover_released"}
+                "report": direct_report(store, row["run"])}
     return binding.call(method, arguments)
 
 

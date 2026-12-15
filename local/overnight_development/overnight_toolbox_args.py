@@ -167,7 +167,7 @@ class Context(Paged):
 
 
 SCHEMAS = {
-    "archive_status": Archive, "archive_prepare": ArchivePrepare, "archive_verify": Archive,
+    "archive_ensure": Archive, "archive_status": Archive, "archive_prepare": ArchivePrepare, "archive_verify": Archive,
     "repo_status": Status, "repo_changes": Changes, "file_compare": FileCompare, "repo_compare": RepoCompare,
     "promotion_check": Promotion, "structural_check": Check, "contract_find": Contract,
     "config_compare": Config, "dependency_find": Dependency, "log_summary": Log,

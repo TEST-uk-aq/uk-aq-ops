@@ -10,11 +10,7 @@ from zoneinfo import ZoneInfo
 
 from overnight_checkout import (baseline_files, blob_index, checkout_header, checkout_identity,
                                 git, instructions, read_at, source_paths)
-import json
-import time
-
-from overnight_policy import PolicyError, canonical, content_digest, fingerprint, private_dir, slug
-from overnight_state import lock, write_atomic
+from overnight_policy import PolicyError, content_digest, fingerprint
 from overnight_workspace import archive_eligible
 from overnight_workspace import permitted
 
@@ -70,65 +66,3 @@ def compare(left, right):
     mismatches = [name for name in fields if left.get(name) != right.get(name)]
     return {"status": "matched" if not mismatches else "mismatch", "mismatched_fields": mismatches,
             "left_digest": left.get("digest"), "right_digest": right.get("digest")}
-
-
-def _reservation(store, repo):
-    return private_dir(store.root / "daytime-reservations") / (slug(repo) + ".json")
-
-
-def reservation_status(store, repo):
-    path = _reservation(store, repo)
-    if not path.exists():
-        return {"status": "free"}
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def reserve(store, repo, proposal, sha256):
-    with lock(store.root / "daytime-reservation.lock"):
-        path = _reservation(store, repo)
-        if path.exists():
-            raise PolicyError("The Pro shared TEST checkout remains reserved")
-        write_atomic(path, canonical({"status": "admitted", "repo": repo, "proposal": proposal,
-                                      "sha256": sha256, "run": None, "since": time.time()}).encode())
-
-
-def reservation_run(store, repo, proposal, run):
-    with lock(store.root / "daytime-reservation.lock"):
-        path = _reservation(store, repo)
-        value = reservation_status(store, repo)
-        if value.get("proposal") != proposal or value.get("status") != "admitted":
-            raise PolicyError("The Pro checkout reservation changed before execution")
-        value.update(run=run, status="running")
-        write_atomic(path, canonical(value).encode())
-
-
-def reservation_finish(store, repo, run):
-    with lock(store.root / "daytime-reservation.lock"):
-        path = _reservation(store, repo)
-        value = reservation_status(store, repo)
-        if value.get("run") == run and value.get("status") == "running":
-            value["status"] = "handover_pending"
-            write_atomic(path, canonical(value).encode())
-
-
-def reservation_resume(store, repo, run):
-    with lock(store.root / "daytime-reservation.lock"):
-        path = _reservation(store, repo)
-        value = reservation_status(store, repo)
-        if value["status"] == "free":
-            return  # A run pinned to an earlier controller has no Stage 2 marker.
-        if value.get("run") != run or value["status"] not in ("running", "handover_pending"):
-            raise PolicyError("A different job owns the Pro shared checkout")
-        value["status"] = "running"
-        write_atomic(path, canonical(value).encode())
-
-
-def reservation_release(store, repo, proposal, *, failed=False):
-    with lock(store.root / "daytime-reservation.lock"):
-        path = _reservation(store, repo)
-        value = reservation_status(store, repo)
-        if value.get("proposal") != proposal:
-            raise PolicyError("The Pro checkout reservation belongs to another proposal")
-        if not failed and value.get("status") != "handover_pending":
-            raise PolicyError("The Pro invocation has not completed handover")
-        path.unlink()

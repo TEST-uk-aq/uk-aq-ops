@@ -21,7 +21,7 @@ MARKER = "uk-aq-luna-delegation-v1"
 MAX_FRAME = 64000
 READBACK = {"job_status", "job_report", "job_diff", "job_usage", "job_usage_window",
             "daytime_policy_status", "prepare_receipt", "handover"}
-REMOTE = READBACK | {"prepare_daytime", "automatic_admit", "handover_ack"}
+REMOTE = READBACK | {"prepare_daytime", "automatic_admit"}
 
 
 def _frame(stream, timeout):
@@ -149,7 +149,5 @@ class DelegationClient:
         task = request["objectives"][0]["free_form"]["task"]
         local = observe(self.operator, task["repo"], request["files"], request.get("read_files", []))
         match = compare(local, remote["baseline"])
-        if match["status"] == "matched":
-            self.call("handover_ack", {"job": job, "baseline_digest": remote["baseline"]["digest"]})
         return {"job": job, "sync": match, "pro_report": remote["report"],
                 "execution_host": "pro", "route": remote["route"]}

@@ -888,6 +888,15 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
         scheduled = "start_at" in manifest
         with (nullcontext() if scheduled else lock(store.root / "controller.lock")):
             if daytime:
+                competing = store.one("""SELECT id FROM runs WHERE id<>? AND stop_reason IS NULL
+                    AND deadline>? AND status NOT IN ('completed','failed','stopped')
+                    AND json_extract(manifest,'$.development_profile')='daytime'
+                    AND json_extract(manifest,'$.direct_checkout.root')=?
+                    AND EXISTS (SELECT 1 FROM events WHERE events.run=runs.id
+                                AND events.kind='proposal_initial_launch') LIMIT 1""",
+                                      run_id if row["run"] else "", time.time(), manifest["direct_checkout"]["root"])
+                if competing:
+                    raise PolicyError("Another active local daytime job has this TEST checkout")
                 with checkout_lock(Path(manifest["direct_checkout"]["root"])):
                     validate_checkout({"manifest": manifest, "config": config})
             if manifest["mode"] == "overnight":
@@ -901,23 +910,8 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 raise PolicyError("Complete or refresh the matching operator capability review")
             if not scheduled:
                 log["allowance"] = verify_included_allowance(store, config, manifest["usage"], manifest)
-            reserved_repo = manifest["tasks"][0]["repo"] if daytime else None
-            if reserved_repo:
-                from overnight_delegation_baseline import reserve, reservation_release, reservation_run
-                with checkout_lock(Path(manifest["direct_checkout"]["root"])):
-                    validate_checkout({"manifest": manifest, "config": config})
-                    reserve(store, reserved_repo, ident, digest)
-                    if row["run"]:
-                        reservation_run(store, reserved_repo, ident, row["run"])
             if not row["run"]:
-                try:
-                    run_id = authorise(store, ident, digest, review_path, operator_confirmed=daytime)["run"]
-                    if reserved_repo:
-                        reservation_run(store, reserved_repo, ident, run_id)
-                except Exception:
-                    if reserved_repo:
-                        reservation_release(store, reserved_repo, ident, failed=True)
-                    raise
+                run_id = authorise(store, ident, digest, review_path, operator_confirmed=daytime)["run"]
             approved = store.run(run_id)
             if manifest["mode"] == "overnight":
                 require_authority(approved)
@@ -945,9 +939,6 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                     store.update("DELETE FROM events WHERE run=? AND kind='automatic_daytime_admission'", run_id)
                 if store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=? AND status='scheduled'", run_id):
                     store.close_wait(run_id, "scheduled", "launch_failed")
-            if daytime:
-                from overnight_delegation_baseline import reservation_release
-                reservation_release(store, manifest["tasks"][0]["repo"], ident, failed=True)
             raise
         store.event(run_id, "proposal_launched", str(result["launcher_pid"]))
         if scheduled:

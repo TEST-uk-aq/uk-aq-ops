@@ -119,7 +119,7 @@ In the **VS Code Codex extension**, open its gear menu, select MCP servers and r
    luna launch-run "$proposal" --sha256 "$sha256" --caffeinate
    ```
 
-   Leave the checkout to Luna until invocation exit. The reservation coordinates participating controller operations. An arbitrary editor can still write, so the broker checks the approved content, HEAD and index before edits and blocks drift. The controller preserves partial work for independent review.
+   Leave the checkout to Luna until invocation exit and Dropbox synchronisation. The local checkout lock coordinates controller operations on the Pro. An arbitrary editor can still write, so the broker checks the approved content, HEAD and relevant staged entries before edits and blocks drift. The controller preserves partial work for independent review.
 
 3. Use `job_status` on demand, then `job_report` and `job_diff` for the exact job. Review the working tree and named structural results independently. The task diff starts at the approved working-tree bytes, including pre-existing work. A later file change makes the previous exact diff unavailable for that file and the inventory reports the mismatch. The operator can `pause`, `stop` or locally confirm `resume` while the original authority allows it. For rollback, review the evidence and undo only the delegated changes in the ordinary checkout. Keep the first-copy archives.
 
@@ -131,15 +131,13 @@ In the **VS Code Codex extension**, open its gear menu, select MCP servers and r
 
 ## Standalone archives
 
-Use the exact file or up to 40 source paths covered by the reviewed TEST repository. These calls run independently of jobs. Prepare requires `archive_writes` for the registered checkout.
+Use the exact file or up to 40 source paths covered by the reviewed TEST repository. These calls run independently of jobs. Routine `archive_ensure` requires locally enabled archive authority on the registered checkout.
 
 ```sh
-luna archive-status uk-aq-ops src/example.py
-luna archive-prepare uk-aq-ops src/example.py src/another.py
-luna archive-verify uk-aq-ops src/example.py
+luna archive-ensure uk-aq-ops src/example.py src/another.py
 ```
 
-The MCP equivalents are `archive_status`, `archive_prepare` and `archive_verify`, each taking `repository` and `files`. If dirty source has no archive, prepare reports uncertain. When the operator can establish the current dirty bytes are the first pre-change version, supply its reviewed digest through an `expected` map or a private JSON object via `--expected`. An existing archive is reused without overwrite. Verification reports current-source equality independently of first-copy receipts. Archives created outside the controller have unknown first-copy provenance. A changed or missing receipt-backed archive blocks an affected write.
+The MCP equivalent is `archive_ensure`, taking `repository` and `files` and returning only `{"status":"done"}` on complete success. Call it before edits; a separate status or verification call is not routine. If dirty source has no archive, it reports the affected path as uncertain rather than substituting HEAD bytes. Existing manually created or Dropbox-synchronised archives are reusable with unknown receipt provenance. `archive_status`, `archive_prepare` and `archive_verify` retain their detailed diagnostic semantics; `archive_prepare` can accept reviewed pre-change digests for exceptional dirty source. A changed or missing receipt-backed archive blocks an affected write.
 
 ## Usage reports
 
@@ -178,16 +176,16 @@ For supported scoped Sol evidence enter a whole-phase record through `usage-reco
 
 ## Acceptance and runtime rollback
 
-After separately authorised installation, demonstrate a meaningful TEST task from each interactive client, independently review the actual edits and verify the existing index, scoped archives, model settings, usage and stop results. Demonstrate archive prepare and reuse from a local client without a delegated model turn. Verify ordinary overnight retention, and confirm the prior Oscar connection still resolves its own binding. Record missing telemetry, incomplete comparisons and any client or stop condition that remains unexercised. Real TEST functional validation remains a separate operator action.
+After separately authorised installation, demonstrate a meaningful TEST task from each interactive client, independently review the actual edits and verify the existing index, scoped archives, model settings, usage and stop results. Demonstrate repeat `archive_ensure` calls on both Macs, including Air local use without Pro connectivity, without a delegated model turn. Verify ordinary overnight retention, and confirm the prior Oscar connection still resolves its own binding. Record missing telemetry, incomplete comparisons and any client or stop condition that remains unexercised. Real TEST functional validation remains a separate operator action.
 
 To withdraw the new interface, disable the interactive `uk-aq-luna` entry. Use the prior private runtime for proposals pinned to it. Preserve the shared state, authentication vault, archives and ordinary working trees.
 
 ## Stage 2 bounded admission and two-Mac handover
 
-The Pro's private standing policy starts in `manual` mode. A trusted operator separately installs and activates `automatic_bounded` for named clients, TEST repositories, source/check/archive ceilings, included-use model settings, reserves, per-job limits, aggregate limits and expiry. `daytime_policy_status` reads the active mode. `automatic_admit` accepts only an exact prepared daytime job ID and full fingerprint; it rechecks the policy, capability evidence, current committed docs/instructions, selected files and staged entries, checkout reservation and fresh allowance. If the policy is absent, revoked, stale or exceeded, the job remains inert. It never switches to manual approval automatically. Exceptional manual jobs still use the Pro-local `launch-run` command and macOS dialog. Automatic resume is not exposed; a Pro-local resume retains its manual confirmation.
+The Pro's private standing policy starts in `manual` mode. A trusted operator separately installs and activates `automatic_bounded` for named clients, TEST repositories, source/check/archive ceilings, included-use model settings, reserves, per-job limits, aggregate limits and expiry. `daytime_policy_status` reads the active mode. `automatic_admit` accepts only an exact prepared daytime job ID and full fingerprint; it rechecks the policy, capability evidence, current committed docs/instructions, selected files and staged entries, local checkout lock and fresh allowance. If the policy is absent, revoked, stale or exceeded, the job remains inert. It never switches to manual approval automatically. Exceptional manual jobs still use the Pro-local `launch-run` command and macOS dialog. Automatic resume is not exposed; a Pro-local resume retains its manual confirmation.
 
 On the Air, local toolbox calls stay local. A separate restricted SSH binding exposes inert `prepare_daytime`, `prepare_receipt`, `automatic_admit`, exact bound job status/report/diff/usage and `job_handover`. The route is chosen before dispatch: local SSH first, Tailscale fallback only for connection unavailability. An interrupted dispatched request is not replayed. Use `prepare_receipt` with the returned stable request identity after an uncertain preparation response, or exact job readback after uncertain admission. The Pro remains the only executor and allowance source.
 
-Before delegated preparation and again at admission, the Air and Pro independently compare the exact selected working bytes/modes, logical staged Git entries, HEAD, applicable committed instructions, committed System Docs and existing first-copy archives. A mismatch blocks the job pending actual Dropbox synchronisation or operator reconciliation. The Pro owns the shared checkout reservation through archive creation, editing and handover. After invocation exit, `job_handover` compares the Air's new local observation with the Pro's exact result; it releases the reservation only after equality. It does not import a patch, copy source or treat a Dropbox status icon as proof. Ordinary external editors remain outside the cooperative reservation and cause drift stops when detected.
+Before delegated preparation and again at admission, the Air and Pro independently compare the exact selected working bytes/modes, logical staged Git entries, HEAD, applicable committed instructions, committed System Docs and existing first-copy archives. A mismatch blocks the job pending actual Dropbox synchronisation or operator reconciliation. During the Pro invocation, Sol leaves that repository to Luna. After invocation exit and Dropbox synchronisation, `job_handover` compares the Air's new local observation with the Pro's exact result. It does not release a cross-host reservation, import a patch, copy source or treat a Dropbox status icon as proof. Local locks and scoped drift checks remain; the operator coordinates single-writer use across machines.
 
 The installed operator can disable automatic admission immediately; running approved work retains its exact original pins and recovery rules. Stage 2 source changes alone do not install, activate or accept this runtime. Follow [the two-Mac installation and rollback procedure](INSTALLATION.md#stage-2-two-mac-upgrade-migration-and-rollback) before real TEST acceptance.

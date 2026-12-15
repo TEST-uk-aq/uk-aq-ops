@@ -283,12 +283,13 @@ def parser():
             sub.add_argument("--evidence", required=True)
             sub.add_argument("--observed-revision")
             sub.add_argument("--result", choices=["confirmed", "rejected", "needs_rollback"], required=True)
-    for action in ("status", "prepare", "verify"):
+    for action in ("ensure", "status", "prepare", "verify"):
         archive = commands.add_parser(f"archive-{action}", aliases=[f"archive_{action}"])
         archive.set_defaults(command=f"archive-{action}")
         archive.add_argument("repository")
         archive.add_argument("files", nargs="+")
-        archive.add_argument("--page", type=int, choices=range(1,5), default=1)
+        if action != "ensure":
+            archive.add_argument("--page", type=int, choices=range(1,5), default=1)
         if action == "prepare":
             archive.add_argument("--expected", type=Path, help="JSON object of operator-reviewed pre-change digests")
 
@@ -496,8 +497,11 @@ def main():
             expected_file = getattr(args, "expected", None)
             expected = read_object(expected_file, private=False, limit=16_384) if expected_file else None
             result = Toolbox(store, Operator(args.operator)).call(args.command.replace("-", "_"), {
-                "repository": args.repository, "files": args.files, "expected": expected, "page": args.page})
+                "repository": args.repository, "files": args.files, "expected": expected,
+                "page": getattr(args, "page", 1)})
             json_output(result)
+            if args.command == "archive-ensure":
+                return int(result["status"] != "done")
             failed = {"blocked", "uncertain"}
             if args.command == "archive-verify":
                 failed.add("missing")

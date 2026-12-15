@@ -8,11 +8,12 @@ import io
 import json
 from pathlib import Path
 import re
+import sqlite3
 import time
 
 from overnight_checkout import checkout_lock, read_at
 from overnight_installation import profile_for
-from overnight_policy import (LONDON, WINDOWS, PolicyError, canonical, contains_secret, fingerprint, keys, relative,
+from overnight_policy import (LONDON, WINDOWS, PolicyError, canonical, clean, contains_secret, fingerprint, keys, relative,
                               slug, utc, validate_check_rules, validate_test_owner, validate_tool_profiles)
 from overnight_preparation import archive_operation, private_file, private_path, private_parent, unique_fields
 from overnight_state import SHARED_OMISSION, LockBusy, shared_prose
@@ -25,6 +26,7 @@ from overnight_usage import aggregate_usage, allowance_report
 from overnight_workspace import Workspace
 
 OPERATIONS = {
+    "archive_ensure": "Ensure required same-day TEST first copies locally; routine complete success returns only done.",
     "archive_status": "Inspect exact TEST first-copy archives.",
     "archive_prepare": "Prepare missing first-copy TEST archives in reviewed scope.",
     "archive_verify": "Verify receipt-backed TEST archives and current equality.",
@@ -88,6 +90,21 @@ class Toolbox:
     def call(self, name, request):
         if name not in OPERATIONS:
             raise PolicyError("Unsupported local toolbox operation")
+        if name == "archive_ensure":
+            try:
+                return self.archive_ensure(request)
+            except (LockBusy, Drift, Unavailable, PolicyError, OSError, ValueError, TypeError,
+                    KeyError, TimeoutError, UnicodeError, sqlite3.Error) as exc:
+                reason = ("local_checkout_busy" if isinstance(exc, LockBusy) else
+                          "local_source_drift" if isinstance(exc, Drift) else
+                          "local_archive_authority_disabled" if isinstance(exc, PolicyError) and
+                          str(exc) == "The operator has not enabled standalone archive writes here" else
+                          "registered_test_archive_scope_unavailable" if isinstance(exc, (Unavailable, PolicyError)) else
+                          "unsafe_or_unreadable_file")
+                paths = request.get("files", [])
+                return {"status": "blocked", "files": [{"path": name if isinstance(name, str) and is_safe(name)
+                                                         else "<invalid-path>", "reason": reason}
+                                                        for name in paths[:40]]}
         started = time.monotonic()
         result = {"operation": name, "environment": "TEST", "observed_at": utc(),
                   "scope": {key: request[key] for key in ("repository", "left_repository", "right_repository",
@@ -216,15 +233,27 @@ class Toolbox:
             if right is not left:
                 right.validate()
 
-    def archive(self, request, action):
+    def archive_report(self, request, action):
         if action == "prepare" and profile_for(__file__) == "toolbox-client":
-            raise PolicyError("Shared-checkout archive creation needs Pro coordination, which this client profile does not provide")
+            raise PolicyError("Use local archive_ensure for routine toolbox-client first-copy archiving")
         repo, files = request["repository"], request["files"]
         entry, settings = self.registered(repo)
         git = LocalGit(entry["local_checkout"]["root"], self.store.root, self.config["test_owner"], repo, self.tick)
         source = RepoSource(git, repo, entry, entry["policy"]["write"], settings)
-        report = archive_operation(self.store, self.operator, repo, files, action, request.get("expected"),
-                                   source=source, tick=self.tick, mirror=self.job_resolver is None)
+        return archive_operation(self.store, self.operator, repo, files, action, request.get("expected"),
+                                 source=source, tick=self.tick, mirror=self.job_resolver is None)
+
+    def archive_ensure(self, request):
+        report = self.archive_report(request, "ensure")
+        failures = [{"path": item["path"], "reason": clean(item.get("reason", item["status"]), 160)}
+                    for item in report["files"] if item["status"] not in ("created", "reused", "exempt")]
+        if failures:
+            completed = [item["path"] for item in report["files"] if item["status"] in ("created", "reused", "exempt")]
+            return {"status": "incomplete", "files": failures, "completed_paths": completed}
+        return {"status": "done"}
+
+    def archive(self, request, action):
+        report = self.archive_report(request, action)
         items = report["files"]
         counts = Counter(item["status"] for item in items)
         blocked = sum(counts[key] for key in ("uncertain", "blocked"))
