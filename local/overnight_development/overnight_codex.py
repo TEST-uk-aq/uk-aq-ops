@@ -16,7 +16,7 @@ import threading
 import time
 
 from overnight_isolation import SANDBOX, capture, egress_proxy, minimal_env, profile, terminate
-from overnight_policy import (PolicyError, contains_secret, load_json, overnight_auth_home,
+from overnight_policy import (PolicyError, contains_secret, load_json, overnight_auth_home, rate_observation,
                               private_dir, private_file)
 from overnight_state import lock, write_atomic
 
@@ -29,6 +29,9 @@ REQUIRED = {
     "turn/start": {"threadId", "environments", "outputSchema", "sandboxPolicy", "input"},
     "turn/interrupt": {"threadId", "turnId"}, "turn/steer": {"threadId", "expectedTurnId", "input"},
 }
+SPEED_TIERS = {"standard": "default", "fast": "priority"}
+DEFAULT_MODEL = "gpt-6-luna"
+
 FLAGS = (
     "--strict-config", "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
     "--disable", "multi_agent", "--disable", "goals", "--disable", "shell_tool", "--disable", "shell_snapshot",
@@ -50,6 +53,9 @@ LOCAL_ACTIONS = {
     "delete": ("path", "expected"),
     "check": ("name",),
     "shared_findings": ("query",),
+    "archive_status": ("path",),
+    "archive_prepare": ("path",),
+    "archive_verify": ("path",),
 }
 BROKER_ACTIONS = {**LOCAL_ACTIONS, "evidence": ("name", "query")}
 DISPOSITIONS = ("addressed", "blocked", "not_applicable")
@@ -167,7 +173,8 @@ class Codex:
         self.responses = {}
         self.events = deque()
         self.sequence = 0
-        self.reasoning_by_model = {}
+        self._catalogue = None
+        self.token_notifications = False
         self.settings = {}
 
     def __enter__(self):
@@ -260,7 +267,13 @@ class Codex:
                           self.cwd, minimal_env(scratch), 30, tick=self.tick)
         if code:
             raise ProtocolError(f"Installed Codex could not generate its protocol schema (exit {code})")
-        self.capabilities = methods(scratch / "schema")
+        schema = scratch / "schema"
+        self.capabilities = methods(schema)
+        token_schema = schema / "v2/ThreadTokenUsageUpdatedNotification.json"
+        if token_schema.is_file():
+            doc = load_json(token_schema)
+            fields = doc.get("definitions", {}).get("TokenUsageBreakdown", {}).get("properties", {})
+            self.token_notifications = {"inputTokens", "cachedInputTokens", "outputTokens"} <= fields.keys()
         port = self.resources.enter_context(egress_proxy())
         endpoint = f"http://127.0.0.1:{port}"
         env.update({"HTTPS_PROXY": endpoint, "HTTP_PROXY": endpoint, "ALL_PROXY": endpoint})
@@ -362,7 +375,9 @@ class Codex:
                 self.send({"id": entry["id"], "error": {"code": -32601, "message": "Operator capability unavailable"}})
             else:
                 self.responses[entry["id"]] = entry
-        elif entry.get("method") in {"item/started", "item/completed", "turn/completed", "account/rateLimits/updated",
+        elif entry.get("method") == "thread/tokenUsage/updated" and not self.token_notifications:
+            return
+        elif entry.get("method") in {"thread/tokenUsage/updated", "model/rerouted", "item/started", "item/completed", "turn/completed", "account/rateLimits/updated",
                                     "error", "thread/settings/updated", "thread/goal/updated"}:
             if len(self.events) >= 2048:
                 raise ProtocolError("Codex event backlog exceeded its limit")
@@ -379,6 +394,10 @@ class Codex:
             if "model" not in self.capabilities.get(method, ()):
                 raise PolicyError("Installed Codex cannot select the reviewed model")
             args["model"] = model
+        speed = self.config.get("codex_speed")
+        if speed:
+            self.select_executor(model, {effort}, speed)
+            args["serviceTier"] = SPEED_TIERS[speed]
         if effort is not None:
             if "effort" not in self.capabilities.get("turn/start", ()) or "model/list" not in self.capabilities:
                 raise PolicyError("Installed Codex cannot validate and set the reviewed reasoning effort")
@@ -401,41 +420,94 @@ class Codex:
         effective = protocol_label(reply.get("reasoningEffort"))
         self.settings = {"model": resolved, "effective_effort": effective,
                          "effort_source": "thread_response" if effective is not None else None}
+        if speed:
+            self.record_selection(reply, effort, effort_field="reasoningEffort")
         return reply["thread"]["id"]
+
+    def model_catalogue(self):
+        if self._catalogue is not None:
+            return self._catalogue
+        if "model/list" not in self.capabilities:
+            raise PolicyError("Installed Codex cannot list available models")
+        models = []
+        cursor = None
+        for _ in range(10):
+            args = {"limit": 100, "includeHidden": True}
+            if cursor is not None:
+                args["cursor"] = cursor
+            reply = self.call("model/list", args)
+            if not isinstance(reply, dict) or not isinstance(reply.get("data"), list):
+                break
+            models.extend(item for item in reply["data"] if isinstance(item, dict))
+            cursor = reply.get("nextCursor")
+            if cursor is None:
+                self._catalogue = models
+                return models
+            if not isinstance(cursor, str) or not 0 < len(cursor) <= 4096:
+                break
+        raise PolicyError("Codex model catalogue is unavailable or incomplete")
+
+    @staticmethod
+    def supported_efforts(entry):
+        return {item["reasoningEffort"] for item in entry.get("supportedReasoningEfforts", [])
+                if isinstance(item, dict) and protocol_label(item.get("reasoningEffort"))
+                and item["reasoningEffort"] != "ultra"}
+
+    def select_executor(self, requested, efforts, speed):
+        for method in ("thread/start", "thread/resume", "turn/start"):
+            if not {"model", "serviceTier"} <= self.capabilities.get(method, set()):
+                raise PolicyError(f"Installed Codex cannot pin the executor model and speed for {method}")
+        if "effort" not in self.capabilities["turn/start"]:
+            raise PolicyError("Installed Codex cannot pin the reasoning effort per turn")
+        entries = [item for item in self.model_catalogue() if item.get("hidden") is False and (
+            item.get("model") == (requested or DEFAULT_MODEL))]
+        if len(entries) != 1:
+            raise PolicyError("The requested executor model has no unique available catalogue entry")
+        entry = entries[0]
+        model = protocol_label(entry.get("model"))
+        if not model or "reserve" in (model + str(entry.get("displayName", ""))).casefold():
+            raise PolicyError("Luna Reserve and unavailable model aliases cannot be admitted")
+        if not efforts <= self.supported_efforts(entry):
+            raise PolicyError("The installed model does not support every requested reasoning effort")
+        tiers = {item.get("id") for item in entry.get("serviceTiers", []) if isinstance(item, dict)}
+        # Explicit 'default' is the protocol's Standard selection, independent of catalogue defaults.
+        if speed != "standard" and SPEED_TIERS[speed] not in tiers:
+            raise PolicyError("The installed model does not advertise the requested speed")
+        return model
+
+    def record_selection(self, reply, effort, *, effort_field="effort"):
+        model = protocol_label(reply.get("model"))
+        effective = protocol_label(reply.get(effort_field))
+        tier = reply.get("serviceTier")
+        expected = SPEED_TIERS[self.config["codex_speed"]]
+        if (model != self.config["codex_model"] or reply.get("modelProvider") != "openai"
+                or (reply.get(effort_field) is not None and effective != effort)
+                or (tier is not None and tier != expected)):
+            raise PolicyError("Codex reported settings outside the approved executor selection")
+        self.settings.update(model=model, effective_effort=effective,
+                             effort_source=effort_field if effective is not None else None,
+                             reported_speed=self.config["codex_speed"] if tier == expected else None)
 
     def validate_effort(self, effort):
         if effort is None:
             return
         model = self.settings["model"]
-        supported = self.reasoning_by_model.get(model)
-        if supported is None:
-            cursor = None
-            for _ in range(10):
-                args = {"limit": 100, "includeHidden": True}
-                if cursor is not None:
-                    args["cursor"] = cursor
-                reply = self.call("model/list", args)
-                if not isinstance(reply, dict) or not isinstance(reply.get("data"), list):
-                    break
-                entry = next((item for item in reply["data"] if isinstance(item, dict) and model
-                              and model in (item.get("model"), item.get("id"))), None)
-                if entry is not None:
-                    options = entry.get("supportedReasoningEfforts")
-                    if isinstance(options, list):
-                        supported = {item["reasoningEffort"] for item in options if isinstance(item, dict)
-                                     and protocol_label(item.get("reasoningEffort")) and item["reasoningEffort"] != "ultra"}
-                        self.reasoning_by_model[model] = supported
-                    break
-                cursor = reply.get("nextCursor")
-                if not isinstance(cursor, str) or not 0 < len(cursor) <= 4096:
-                    break
-        if supported is None:
-            raise PolicyError("Codex model catalogue could not confirm reasoning support for the selected model")
-        if effort not in supported:
-            levels = ", ".join(sorted(supported)) or "none advertised"
-            raise PolicyError(f"Requested reasoning effort {effort} is unsupported for {model} (supported: {levels})")
+        entry = next((item for item in self.model_catalogue() if model and model in
+                      (item.get("model"), item.get("id"))), None)
+        if entry is None or effort not in self.supported_efforts(entry):
+            raise PolicyError("Codex model catalogue could not confirm the requested reasoning effort")
         if self.settings["effective_effort"] not in (None, effort):
             raise PolicyError("Codex thread reported a different reasoning effort from the reviewed setting")
+
+    def allowance(self, reply, policy, observed):
+        if self.config.get("codex_speed"):
+            buckets = reply.get("rateLimitsByLimitId") if isinstance(reply, dict) else None
+            item = (buckets.get(policy["bucket"]) if buckets and isinstance(buckets, dict) else
+                    reply.get("rateLimits") if isinstance(reply, dict) else None)
+            if "reserve" in policy["bucket"].casefold() or (isinstance(item, dict) and item.get("normalModelSlug")):
+                return None
+        return rate_observation(reply, policy["bucket"], observed,
+                                account_pin=self.config.get("codex_account_sha256"), policy=policy)
 
     def tool_result(self, request_id, result, *, success=True):
         self.send({"id": request_id, "result": {"success": success,
@@ -448,6 +520,8 @@ class Codex:
                 "outputSchema": SHARED_OUTPUT_SCHEMA if shared_findings else OUTPUT_SCHEMA}
         if effort is not None:
             args["effort"] = effort
+        if speed := self.config.get("codex_speed"):
+            args.update(model=self.config["codex_model"], serviceTier=SPEED_TIERS[speed])
         return args
 
     def __exit__(self, *_):

@@ -38,12 +38,12 @@ def reviewed_instruction_pins(checkout, review, root):
 
 def catalogue_review(config, catalogue, root, *, cache=False):
     """Resolve trusted local adapters and retain the reviewed instruction identities."""
-    keys(catalogue, ("defaults", "repositories", "operations"), ("objectives",))
+    keys(catalogue, ("defaults", "repositories", "operations"), ("objectives", "usage_profiles", "local_system_docs"))
     if not isinstance(catalogue["repositories"], dict) or not isinstance(catalogue["operations"], dict):
         raise PolicyError("Catalogue repositories and operations must be named objects")
     for name, entry in catalogue["repositories"].items():
         slug(name)
-        keys(entry, ("policy",), ("review",))
+        keys(entry, ("policy",), ("review", "local_checkout"))
         if "review" not in entry:
             continue
         review = entry["review"]
@@ -129,7 +129,7 @@ def compile_manifest(config, catalogue, request, root, *, provisional=False, pre
     if not isinstance(request["repositories"], dict):
         raise PolicyError("Select named repository profiles")
     for name, selection in request["repositories"].items():
-        keys(selection, (), ("branch", "git", "checks"))
+        keys(selection, (), ("branch", "git", "checks", "baseline_revision"))
         entry = catalogue["repositories"].get(name)
         if not entry:
             raise PolicyError(f"Repository profile is unavailable: {name}")
@@ -142,6 +142,8 @@ def compile_manifest(config, catalogue, request, root, *, provisional=False, pre
         base["git"] = git
         if "branch" in selection:
             base["branch"] = selection["branch"]
+        if "baseline_revision" in selection:
+            base["baseline_revision"] = selection["baseline_revision"]
         manifest["repos"][name] = base
     requested_ops = request.get("operations", [])
     if not isinstance(requested_ops, list) or any(name not in catalogue["operations"] for name in requested_ops):
@@ -168,7 +170,8 @@ def summary(store, ident):
         raise PolicyError("Unknown run proposal")
     manifest = json.loads(row["manifest"])
     config = json.loads(row["config"])
-    return {"proposal": ident, "sha256": row["sha256"], "capabilities_sha256": row["capabilities"],
+    return {"proposal": ident, "sha256": row["sha256"],
+            **({"direct_checkout": manifest["direct_checkout"]} if "direct_checkout" in manifest else {}), "capabilities_sha256": row["capabilities"],
             "created_at": utc(row["created"]), "authorised_run": row["run"],
             "deadline": manifest["deadline"], "start_at": manifest.get("start_at"), "mode": manifest["mode"],
             "baseline_policy": manifest.get("baseline_policy", "strict"),
@@ -177,7 +180,9 @@ def summary(store, ident):
             "follow_up_templates": manifest.get("templates", []),
             "historical_findings": manifest.get("historical_findings", {}),
             "action_delivery": config.get("action_delivery", "direct"),
-            "codex_model": config.get("codex_model"), "reasoning_effort": manifest.get("reasoning_effort"),
+            "codex_model": config.get("codex_model"), "codex_speed": config.get("codex_speed"),
+            "development_profile": manifest.get("development_profile"), "usage_phase": manifest.get("usage_phase"),
+            "manager_account": manifest.get("manager_account"), "reasoning_effort": manifest.get("reasoning_effort"),
             "shared_findings": {
                 "policy": manifest.get("shared_findings"),
                 "scope": SHARED_FINDINGS_SCOPE if manifest.get("shared_findings") else "Disabled for this legacy proposal."
@@ -190,7 +195,7 @@ def summary(store, ident):
                            for name, spec in manifest["operations"].items()}}
 
 
-def authorise(store, ident, digest, evidence_path=None):
+def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=False):
     from overnight_remote import evidence_authority, require_authority
     with lock(store.root / "proposals.lock"):
         row = store.one("SELECT * FROM proposals WHERE id=?", ident)
@@ -200,10 +205,12 @@ def authorise(store, ident, digest, evidence_path=None):
         manifest = json.loads(row["manifest"])
         if fingerprint([config, manifest, row["capabilities"]]) != digest:
             raise PolicyError("Stored proposal no longer matches its fingerprint")
+        if manifest.get("development_profile") == "daytime" and not operator_confirmed:
+            raise PolicyError("Daytime proposals require exact launch-run and local operator confirmation")
         validate_config(config, store.root)
         validate_manifest(manifest, config, store.root)
         has_evidence = any(op["class"] == "evidence" for op in manifest["operations"].values())
-        if manifest["mode"] == "overnight" or has_evidence:
+        if manifest["mode"] == "overnight" or has_evidence or "direct_checkout" in manifest:
             if not evidence_path:
                 raise PolicyError("Supply the operator-verified catalogue capability record")
             verified = load_json(private_file(evidence_path.expanduser()))

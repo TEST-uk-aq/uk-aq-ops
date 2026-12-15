@@ -417,13 +417,16 @@ def overnight_auth_home():
 def validate_config(config, root, *, fill_tool_hashes=False):
     keys(config, ("version", "codex_binary", "codex_home", "repositories_root", "test_owner", "docs_repo"),
          ("git_credentials", "git_author", "authority", "docs_checkout", "tool_profiles", "tools_root",
-          "action_delivery", "codex_model", "codex_account_sha256"))
+          "action_delivery", "codex_model", "codex_speed", "codex_account_sha256"))
     if type(config["version"]) is not int or config["version"] != 1:
         raise PolicyError("Unsupported controller configuration version")
     if config.get("action_delivery", "direct") not in ("direct", "structured_only"):
         raise PolicyError("Action delivery must be direct or structured_only")
     if "codex_model" in config and contains_secret(slug(config["codex_model"])):
         raise PolicyError("Invalid Codex model identifier")
+    if "codex_speed" in config:
+        if config["codex_speed"] not in ("standard", "fast") or not config.get("codex_model"):
+            raise PolicyError("Pin an exact Codex model and supported speed")
     for field in ("codex_home", "repositories_root"):
         config[field] = str(outside_sync(Path(text(config[field], field))))
     runtime = Path(config["codex_home"])
@@ -517,7 +520,8 @@ def validate_manifest(manifest, config, root, *, provisional=False):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
                     "max_tasks", "repos", "operations", "tasks", "exclusions"),
          ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256", "start_at", "baseline_policy",
-          "exhaustion_policy", "management_minutes", "historical_findings"))
+          "exhaustion_policy", "management_minutes", "historical_findings", "development_profile",
+          "manager_client", "manager_account", "usage_phase", "direct_checkout", "codex_sha256"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
     if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:
@@ -538,12 +542,41 @@ def validate_manifest(manifest, config, root, *, provisional=False):
     integer(manifest["turns_per_task"], 1, 100, "turns_per_task")
     integer(manifest["experiments_per_task"], 1, 20, "experiments_per_task")
     integer(manifest["max_tasks"], 1, 100, "max_tasks")
+    profile = manifest.get("development_profile")
+    if profile is not None:
+        if (profile not in ("daytime", "overnight") or
+                manifest["mode"] != ("local" if profile == "daytime" else "overnight")
+                or not re.fullmatch(r"[0-9a-f]{64}", manifest.get("codex_sha256", ""))
+                or not config.get("codex_account_sha256") or not config.get("codex_speed")
+                or not manifest.get("reasoning_effort") or not manifest.get("docs_revision")
+                or manifest.get("manager_account") not in ("same", "separate", "unknown")
+                or manifest.get("usage_phase") not in ("implementation", "rework")):
+            raise PolicyError("A development profile requires pinned TEST, executor and account settings")
+        if profile == "daytime":
+            if ("start_at" in manifest or "exhaustion_policy" in manifest or manifest.get("templates")
+                    or len(manifest["tasks"]) != 1 or len(manifest["repos"]) != 1 or manifest["operations"]
+                    or manifest["max_tasks"] != 1 or manifest["experiments_per_task"] != 1
+                    or "direct_checkout" not in manifest or "git_credentials" in config
+                    or any(spec["git"] for spec in manifest["repos"].values())):
+                raise PolicyError("Daytime requires one immediate local-only objective")
+            if "manager_client" in manifest:
+                slug(manifest["manager_client"])
+        elif "manager_client" in manifest or "direct_checkout" in manifest:
+            raise PolicyError("The local manager binding is restricted to daytime")
+    elif any(key in manifest for key in ("manager_client", "manager_account", "usage_phase", "direct_checkout", "codex_sha256")):
+        raise PolicyError("Select a development profile")
     usage = manifest["usage"]
     if isinstance(usage, dict) and usage.get("mode") == "disabled":
         keys(usage, ("mode", "operator_reason"))
         text(usage["operator_reason"], "usage disable reason", 500)
     else:
-        keys(usage, ("mode", "bucket", "poll_seconds", "max_age_seconds", *WINDOWS))
+        keys(usage, ("mode", "bucket", "poll_seconds", "max_age_seconds", *WINDOWS), ("window_plan",))
+        if "window_plan" in usage:
+            plan = usage["window_plan"]
+            keys(plan, ("plan_type", "absent_window", "operator_evidence"))
+            slug(plan["plan_type"])
+            if plan["absent_window"] not in WINDOWS or contains_secret(text(plan["operator_evidence"], "window evidence", 500)):
+                raise PolicyError("Pin the plan and reviewed evidence for one legitimately absent window")
         if usage["mode"] != "required":
             raise PolicyError("Explicitly select required or disabled usage monitoring")
         slug(usage["bucket"])
@@ -766,7 +799,7 @@ def paid_capacity(payload):
                for item in snapshots if isinstance(item, dict) for credits in [item.get("credits")])
 
 
-def rate_observation(payload, bucket, observed):
+def rate_observation(payload, bucket, observed, *, account_pin=None, policy=None):
     if not isinstance(payload, dict):
         return None
     buckets = payload.get("rateLimitsByLimitId") or {}
@@ -780,9 +813,15 @@ def rate_observation(payload, bucket, observed):
     result = {"paid_capacity": paid_capacity(payload), "bucket": bucket, "observed_at": utc(observed), "observed_epoch": observed,
               "ordinary_usage_allowed": payload.get("ordinaryUsageAllowed"),
               "limit_reached": bool(snapshot.get("rateLimitReachedType") or snapshot.get("spendControlReached"))}
+    backend_account = payload.get("accountId")
+    if account_pin:
+        # Private comparison key. The identifier and the pin never appear in usage output.
+        result["_account_key"] = fingerprint([account_pin, backend_account]) if (
+            isinstance(backend_account, str) and 0 < len(backend_account) <= 256) else None
+    pending = {"primary": snapshot.get("primary"), "secondary": snapshot.get("secondary")}
+    plan = (policy or {}).get("window_plan")
     names = {duration: name for name, duration in WINDOWS.items()}
-    for slot in ("primary", "secondary"):
-        item = snapshot.get(slot)
+    for item in pending.values():
         if not isinstance(item, dict):
             continue
         name = names.get(item.get("windowDurationMins"))
@@ -794,7 +833,12 @@ def rate_observation(payload, bucket, observed):
                 or type(reset) not in {float, int} or not math.isfinite(reset)
                 or not observed < reset <= observed + 8 * 86400):
             return None
-        result[name] = {"remaining": 100 - used, "reset_at": utc(reset), "reset_epoch": reset}
+        result[name] = {"remaining": 100 - used, "reset_at": utc(reset), "reset_epoch": reset,
+                        "duration_minutes": item["windowDurationMins"]}
+    if (plan and snapshot.get("planType") == plan["plan_type"] and
+            sum(item is None for item in pending.values()) == 1 and len(WINDOWS.keys() & result.keys()) == 1
+            and plan["absent_window"] not in result):
+        result["not_applicable_windows"] = [plan["absent_window"]]
     return result
 
 
@@ -815,4 +859,6 @@ def usage_stop(observation, policy, now):
 def usage_available(observation, policy, now):
     return (observation is not None and observation["ordinary_usage_allowed"] is True
             and not observation.get("paid_capacity") and now - observation["observed_epoch"] <= policy["max_age_seconds"]
-            and all(name in observation and now < observation[name]["reset_epoch"] for name in WINDOWS))
+            and 0 <= now - observation["observed_epoch"]
+            and all((name in observation and now < observation[name]["reset_epoch"]) or
+                    name in observation.get("not_applicable_windows", ()) for name in WINDOWS))

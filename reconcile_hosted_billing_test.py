@@ -256,9 +256,14 @@ def main():
         check(len(raw_snap) == head['bytes'] and sha(raw_snap) == head['sha256'], 'SNAPSHOT_DIGEST')
         snap = unpack(raw_snap)
         meta = {'environment':'TEST','source':source,**PROVENANCE,'schema':1,'policy':sha(raw_policy),'version':version}
-        expected = make_snapshot(facts, source, policy, meta)
-        check(all(snap[k] == expected[k] for k in expected if k != 'rows')
-              and set(snap) == set(expected), 'SNAPSHOT_METADATA_OR_DISCLOSURE')
+        # Compare the same JSON representation as the collector publishes.
+        # In particular, COLUMNS is a tuple before serialization and a list
+        # after decoding the stored snapshot.
+        expected = json.loads(json_bytes(make_snapshot(facts, source, policy, meta)))
+        check(set(snap) == set(expected), f'{source.upper()}_SNAPSHOT_FIELDS')
+        for key in sorted(set(expected) - {'rows'}):
+            check(snap[key] == expected[key],
+                  f'{source.upper()}_SNAPSHOT_METADATA_{key.upper()}')
         check(len(snap['rows']) == head['row_count'] and sorted(map(tuple,snap['rows'])) == sorted(map(tuple,expected['rows'])), 'SNAPSHOT_PROJECTION')
         check(json.loads(json_bytes(observed_history(expected['coverage']))) == head['coverage'], 'POINTER_COVERAGE')
 

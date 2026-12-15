@@ -19,6 +19,9 @@ from overnight_policy import (CONTROL, MANAGER_COMPLETED, MANAGER_REVIEWED, MANA
                               integer, keys, slug, text, utc, validate_task)
 
 
+from overnight_usage import public_sample
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS proposals (
     id TEXT PRIMARY KEY, created REAL NOT NULL, config TEXT NOT NULL, manifest TEXT NOT NULL,
@@ -72,6 +75,10 @@ CREATE INDEX IF NOT EXISTS operations_resource_validation ON operations (resourc
 CREATE TABLE IF NOT EXISTS deployed (
     resource TEXT PRIMARY KEY, target TEXT NOT NULL, revision TEXT, recorded REAL NOT NULL,
     operation TEXT NOT NULL, last_known INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local_archive_receipts (
+    checkout TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, created REAL NOT NULL,
+    provenance TEXT NOT NULL, PRIMARY KEY(checkout,path)
 );
 CREATE TABLE IF NOT EXISTS usage (
     id INTEGER PRIMARY KEY, run TEXT NOT NULL, observed REAL NOT NULL, snapshot TEXT
@@ -510,7 +517,7 @@ class Store:
         return run
 
     def prepare(self, config, manifest, *, proposal=None):
-        if any(key in manifest for key in ("start_at", "exhaustion_policy", "historical_findings")) and (
+        if any(key in manifest for key in ("start_at", "exhaustion_policy", "historical_findings", "development_profile")) and (
                 proposal is None or not self.one(
                 "SELECT 1 FROM proposal_preflights WHERE proposal=?", proposal)):
             raise PolicyError("Use exact prepared proposal authorisation for these run settings")
@@ -1139,8 +1146,8 @@ class Store:
                 "latest_recorded_validations": latest_validations,
             }
         usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? ORDER BY id DESC LIMIT 1", run_id)
-        last_known_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND snapshot IS NOT NULL ORDER BY id DESC LIMIT 1", run_id)
-        first_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND snapshot IS NOT NULL ORDER BY id LIMIT 1", run_id)
+        last_known_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND json_extract(snapshot,'$.observed_epoch') IS NOT NULL ORDER BY id DESC LIMIT 1", run_id)
+        first_usage = self.one("SELECT observed,snapshot FROM usage WHERE run=? AND json_extract(snapshot,'$.observed_epoch') IS NOT NULL ORDER BY id LIMIT 1", run_id)
         timings = self.rows("SELECT message FROM events WHERE run=? AND kind='codex_timing' AND json_valid(message) "
                             "ORDER BY id DESC LIMIT ?", run_id, DIAGNOSTIC_LIMIT + 1)
         return {"id": run_id, "mode": run["manifest"]["mode"], "status": run["status"], "phase": run["phase"],
@@ -1161,12 +1168,12 @@ class Store:
                 "deployed": deployed,
                 "usage_mode": run["manifest"]["usage"]["mode"],
                 "usage_policy": run["manifest"]["usage"],
-                "starting_usage": json.loads(first_usage["snapshot"]) if first_usage else None,
+                "starting_usage": public_sample(json.loads(first_usage["snapshot"])) if first_usage else None,
                 "usage_observed_at": utc(usage["observed"]) if usage else None,
-                "usage": json.loads(usage["snapshot"]) if usage and usage["snapshot"] else None,
-                "last_known_usage": json.loads(last_known_usage["snapshot"]) if last_known_usage else None,
+                "usage": public_sample(json.loads(usage["snapshot"])) if usage and usage["snapshot"] else None,
+                "last_known_usage": public_sample(json.loads(last_known_usage["snapshot"])) if last_known_usage else None,
                 "broker_diagnostics": self.diagnostics(run_id),
-                "evidence": self.rows("SELECT occurred,kind,message FROM events WHERE run=? AND kind!='codex_timing' "
+                "evidence": self.rows("SELECT occurred,kind,message FROM events WHERE run=? AND kind NOT IN ('codex_timing','usage_turn_admitted','usage_operator') "
                                       "ORDER BY id DESC LIMIT 100", run_id)}
 
 

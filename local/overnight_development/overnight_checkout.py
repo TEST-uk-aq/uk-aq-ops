@@ -1,0 +1,580 @@
+"""Approved ordinary TEST checkouts and deterministic local archives."""
+from contextlib import contextmanager
+from datetime import datetime
+from difflib import unified_diff
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import time
+from uuid import uuid4
+
+from overnight_policy import (LONDON, REVISION, PolicyError, canonical, contains_secret, content_digest,
+                              fingerprint, keys, private_dir, relative, slug)
+from overnight_remote import AUTHORITY_MARKER
+from overnight_state import lock
+from overnight_workspace import MAX_FILE, Workspace, archive_eligible, permitted, safe_name
+
+MAX_PATHS = 40
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def source_path(value, *, write=False):
+    path = relative(value)
+    if any(ord(ch) < 32 or ch in ":*?[]\\" for ch in value) or contains_secret(value):
+        raise PolicyError("Use a screened source path")
+    if any(part.casefold() in {"private", "secrets", "credentials", "logs", "backups", "transcripts"}
+           or part.casefold().startswith((".env", "credentials.", "secrets.", "auth.", ".venv", ".vscode"))
+           or part.casefold().endswith((".local.json", ".local.toml", ".local.yaml", ".local.yml"))
+           or part.casefold().endswith((".log", ".bak", ".zip", ".tar", ".gz"))
+           for part in path.parts):
+        raise PolicyError("Private, credential and generated paths are outside the checkout capability")
+    safe_name(path, write=write)
+    return path
+
+
+def source_paths(values, *, write=False, empty=False):
+    if not isinstance(values, list) or not int(not empty) <= len(values) <= MAX_PATHS:
+        raise PolicyError("Supply a bounded list of exact source paths")
+    paths = [source_path(value, write=write).as_posix() for value in values]
+    if len({path.casefold() for path in paths}) != len(paths):
+        raise PolicyError("Use distinct source paths")
+    return sorted(paths)
+
+
+@contextmanager
+def parent_fd(root, path, *, create=False, identity=None):
+    # Each step is anchored to a descriptor; symlink swaps cannot redirect a write.
+    fd = os.open(root, DIR_FLAGS)
+    try:
+        st = os.fstat(fd)
+        if identity is not None and list(identity) != [st.st_dev, st.st_ino]:
+            raise PolicyError("Approved checkout directory identity changed")
+        for part in path.parts[:-1]:
+            if create:
+                try:
+                    os.mkdir(part, mode=0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_fd(fd, name, limit=MAX_FILE):
+    try:
+        leaf = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        return None, None
+    with os.fdopen(leaf, "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
+            raise PolicyError("Expected a small regular file without links")
+        data = handle.read(limit + 1)
+        after = os.fstat(handle.fileno())
+        stamp = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+        current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if len(data) > limit or stamp(before) != stamp(after) or stamp(after) != stamp(current):
+            raise PolicyError("File changed during the broker read")
+        return data, stat.S_IMODE(before.st_mode)
+
+
+def read_at(root, path, *, identity=None, limit=MAX_FILE):
+    try:
+        with parent_fd(root, path, identity=identity) as fd:
+            return read_fd(fd, path.name, limit)
+    except FileNotFoundError:
+        return None, None
+
+
+def screened_source(data):
+    if data is not None and contains_secret(data.decode("utf-8")):
+        raise PolicyError("Probable credential in scoped source")
+    return data
+
+
+def git(root, *args, limit=4_000_000, missing=False):
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_OPTIONAL_LOCKS": "0", "GIT_LITERAL_PATHSPECS": "1", "GIT_NO_LAZY_FETCH": "1",
+           "GIT_NO_REPLACE_OBJECTS": "1"}
+    if args[0] == "check-ignore":
+        del env["GIT_LITERAL_PATHSPECS"]
+    try:
+        result = subprocess.run(["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                                 "-c", "protocol.allow=never", *args],
+                                cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=10, check=False)
+    except subprocess.TimeoutExpired:
+        raise PolicyError("Local Git metadata check timed out") from None
+    if missing and result.returncode == 1:
+        return b""
+    if result.returncode or len(result.stdout) > limit:
+        raise PolicyError("Local Git metadata check failed")
+    return result.stdout
+
+
+def checkout_identity(root, owner, repository):
+    if not isinstance(root, str) or not Path(root).is_absolute():
+        raise PolicyError("Register an absolute ordinary TEST checkout path")
+    path = Path(root)
+    if path.resolve(strict=True) != path or not path.is_dir() or (path / ".git").is_symlink() or not (path / ".git").is_dir():
+        raise PolicyError("Register a real ordinary TEST checkout without linked Git metadata")
+    if git(path, "rev-parse", "--show-toplevel").decode().rstrip("\n") != str(path):
+        raise PolicyError("Registered path differs from the Git checkout root")
+    remote = git(path, "config", "--local", "--no-includes", "--get-all", "remote.origin.url")
+    expected = f"{owner}/{repository}"
+    approved = {f"{prefix}{expected}{suffix}\n".encode()
+                for prefix in ("https://github.com/", "git@github.com:", "ssh://git@github.com/")
+                for suffix in ("", ".git")}
+    if remote not in approved:
+        raise PolicyError("Registered checkout must have the exact approved TEST origin")
+    info = path.stat()
+    return path, [info.st_dev, info.st_ino]
+
+
+def checkout_lock(path):
+    directory = private_dir(Path.home() / ".local/state/uk-aq-overnight-checkout-locks")
+    return lock(directory / (fingerprint(str(path)) + ".lock"))
+
+
+def checkout_header(root, identity):
+    from pathlib import PurePosixPath
+    head = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    if not REVISION.fullmatch(head):
+        raise PolicyError("Expected a pinned local Git HEAD")
+    git_dir = root / ".git"
+    if git_dir.is_symlink() or (git_dir / "index.lock").exists():
+        raise PolicyError("Local Git metadata is unsafe or the index is being changed")
+    index_data, _ = read_at(root, PurePosixPath(".git/index"), identity=identity, limit=32_000_000)
+    # The primary index includes the split-index object identity. Fingerprint those objects too.
+    split = git(root, "rev-parse", "--shared-index-path").decode().strip()
+    shared_data = None
+    if split:
+        if not re.fullmatch(r"\.git/sharedindex\.[0-9a-f]{40,64}", split):
+            raise PolicyError("Unexpected split-index path")
+        shared_data, _ = read_at(root, relative(split), identity=identity, limit=32_000_000)
+        if shared_data is None:
+            raise PolicyError("Split-index object is unavailable")
+    branch = git(root, "symbolic-ref", "--quiet", "HEAD", missing=True).decode().strip()
+    if branch and (not branch.startswith("refs/heads/") or contains_secret(branch)):
+        raise PolicyError("Unsafe local HEAD reference")
+    return {"head": head, "head_ref": branch or None, "index": fingerprint([content_digest(index_data), content_digest(shared_data)])}
+
+
+def instructions(root, identity, review, scope, *, archive=False):
+    revision = review["revision"]
+    if not REVISION.fullmatch(revision):
+        raise PolicyError("Pin the reviewed local instruction revision")
+    selected = {"AGENTS.md"}
+    for name in review.get("paths", []):
+        if relative(name).name not in ("AGENTS.md", "AGENTS.override.md"):
+            raise PolicyError("Pin only reviewed AGENTS instruction files")
+        selected.add(name)
+    applicable = {"AGENTS.md", "AGENTS.override.md"}
+    for name in scope:
+        for directory in relative(name).parents:
+            applicable.update(str(directory / filename) for filename in ("AGENTS.md", "AGENTS.override.md"))
+    result = {}
+    for name in sorted(selected | applicable):
+        path = relative(name)
+        body, _ = read_at(root, path, identity=identity)
+        if body is None:
+            if name in selected:
+                raise PolicyError("A reviewed local instruction file is missing")
+            continue
+        if name not in selected:
+            raise PolicyError("Review the applicable local AGENTS files before granting this scope")
+        screened_source(body)
+        if body != git(root, "show", f"{revision}:{name}", limit=MAX_FILE):
+            raise PolicyError("Local AGENTS instructions differ from the operator-reviewed revision")
+        if name == "AGENTS.md" and not archive and AUTHORITY_MARKER.encode() not in body.splitlines():
+            raise PolicyError("The repository has no reviewed controller-managed implementation opt-in")
+        result[name] = content_digest(body)
+    return result
+
+
+def blob_index(root, paths):
+    if not paths:
+        return {}, {}
+    head = {}
+    for record in git(root, "ls-tree", "-rz", "HEAD", "--", *paths).split(b"\0"):
+        if record:
+            meta, name = record.split(b"\t", 1)
+            head[name.decode()] = (meta.split()[0], meta.split()[2])
+    index = {}
+    for record in git(root, "ls-files", "--stage", "-z", "--", *paths).split(b"\0"):
+        if record:
+            meta, name = record.split(b"\t", 1)
+            mode, object_id, stage = meta.split()
+            if stage != b"0":
+                raise PolicyError("Conflicted index paths are outside delegated scope")
+            index[name.decode()] = (mode, object_id)
+    return head, index
+
+
+def baseline_files(root, identity, paths):
+    heads, indexed = blob_index(root, paths)
+    if paths and git(root, "check-ignore", "--", *paths, missing=True):
+        raise PolicyError("An ignored local file is outside the approved source boundary")
+    algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
+    if algorithm not in ("sha1", "sha256"):
+        raise PolicyError("Unsupported Git object format")
+    result = {}
+    for name in paths:
+        body, mode = read_at(root, relative(name), identity=identity)
+        screened_source(body)
+        work = None if body is None else (
+            b"100755" if mode & 0o100 else b"100644",
+            hashlib.new(algorithm, f"blob {len(body)}\0".encode() + body).hexdigest().encode())
+        if name in indexed and indexed[name][0] not in (b"100755", b"100644"):
+            raise PolicyError("Git links or special paths are outside delegated scope")
+        result[name] = {"sha256": content_digest(body), "mode": mode,
+                        "dirty": heads.get(name) != indexed.get(name) or indexed.get(name) != work}
+    return result
+
+
+def register(catalogue, config, repo):
+    slug(repo)
+    entry = catalogue["repositories"].get(repo)
+    if entry is None or repo.casefold() == config["docs_repo"].casefold():
+        raise PolicyError("Select a registered ordinary TEST repository")
+    local = entry.get("local_checkout")
+    if local is None or "review" not in entry:
+        raise PolicyError("Select an operator-registered local checkout with reviewed instructions")
+    keys(local, ("root", "archive_writes"), ("archive_exempt", "archive_required"))
+    if type(local["archive_writes"]) is not bool:
+        raise PolicyError("Archive writes require explicit local enablement")
+    identity = checkout_identity(local["root"], config["test_owner"], repo)
+    return entry, local, *identity
+
+
+def prepare_checkout(catalogue, config, repo, request):
+    entry, local, path, identity = register(catalogue, config, repo)
+    writes = source_paths(request.get("files"), write=True, empty=True)
+    reads = sorted(set(source_paths(request.get("read_files", []), empty=True)) | set(writes))
+    dirty = source_paths(request.get("allow_dirty", []), empty=True)
+    if len({name.casefold() for name in reads}) != len(reads) or len(reads) > MAX_PATHS or any(not permitted(relative(name), entry["policy"]["read"]) for name in reads):
+        raise PolicyError("Use bounded files within the reviewed read scope")
+    if any(not permitted(relative(name), entry["policy"]["write"]) for name in writes):
+        raise PolicyError("Use exact writable paths within the reviewed checkout scope")
+    review = entry["review"]
+    with checkout_lock(path):
+        header = checkout_header(path, identity)
+        applicable = instructions(path, identity, review, reads)
+        baseline = baseline_files(path, identity, reads)
+        if checkout_header(path, identity) != header:
+            raise PolicyError("Checkout changed during baseline review")
+        if {name for name, item in baseline.items() if item["dirty"]} != set(dirty):
+            actual = sorted(name for name, item in baseline.items() if item["dirty"])
+            raise PolicyError("Explicitly review the exact pre-existing scoped edits: " + ", ".join(actual))
+        if request.get("baseline_revision", header["head"]) != header["head"]:
+            raise PolicyError("Requested HEAD differs from the registered checkout")
+        if writes and not entry["policy"].get("checks"):
+            raise PolicyError("Register a named structural check for edited source")
+    docs_root = catalogue.get("local_system_docs")
+    docs, docs_identity = checkout_identity(docs_root, config["test_owner"], config["docs_repo"])
+    revision = catalogue["defaults"].get("docs_revision")
+    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
+        raise PolicyError("Pin the reviewed local TEST System Docs revision")
+    contracts = request.get("contracts", [])
+    if not isinstance(contracts, list) or len(contracts) > 8:
+        raise PolicyError("Select up to eight relevant contract paths")
+    allowed = {"system_docs/SYSTEM_OVERVIEW.md", "system_docs/overnight_development/README.md",
+               "system_docs/overnight_development/contract.md"}
+    for name in contracts:
+        if not relative(name).parts[0] == "system_docs" or not name.endswith(".md") or contains_secret(name):
+            raise PolicyError("Pin named Markdown files from authoritative System Docs")
+        allowed.add(name)
+    docs_pins = {name: content_digest(screened_source(git(docs, "show", f"{revision}:{name}", limit=MAX_FILE)))
+                 for name in sorted(allowed)}
+    return {"root": str(path), "identity": identity, **header, "files": baseline, "instructions": applicable,
+            "instruction_revision": review["revision"],
+            "archive_exempt": source_paths(local.get("archive_exempt", []), empty=True),
+            "archive_required": source_paths(local.get("archive_required", []), empty=True),
+            "docs_root": str(docs), "docs_identity": docs_identity, "docs_files": docs_pins}, reads, writes
+
+
+def validate_checkout(run, *, snapshots=()):
+    manifest, config = run["manifest"], run["config"]
+    direct = manifest["direct_checkout"]
+    repo = manifest["tasks"][0]["repo"]
+    root, identity = checkout_identity(direct["root"], config["test_owner"], repo)
+    if identity != direct["identity"] or checkout_header(root, identity) != {
+            key: direct[key] for key in ("head", "head_ref", "index")}:
+        raise PolicyError("Approved checkout HEAD or index drifted")
+    review = {"revision": direct["instruction_revision"], "paths": list(direct["instructions"])}
+    if instructions(root, identity, review, direct["files"]) != direct["instructions"]:
+        raise PolicyError("Pinned local instructions changed")
+    owned = {row["path"]: row for row in snapshots}
+    for name, pin in direct["files"].items():
+        data, mode = read_at(root, relative(name), identity=identity)
+        row = owned.get(name)
+        expected = (row["expected"], row["pending"]) if row else (pin["sha256"],)
+        if content_digest(data) not in expected or (data is not None and mode != (
+                (row["mode"] or 0o600) if row else pin["mode"])):
+            raise PolicyError(f"Unexpected outside change in scope: {name}")
+    return root
+
+
+def archive_one(store, root, identity, name, *, action, exempt, required=(), provenance=None, expected=None):
+    path = source_path(name, write=True)
+    if name in exempt or (name not in required and not archive_eligible(path)):
+        return {"path": name, "status": "exempt"}
+    data, mode = read_at(root, path, identity=identity)
+    screened_source(data)
+    day = datetime.now(LONDON).date().isoformat()
+    archive = relative(f"archive/{day}/{name}")
+    base = {"path": name, "archive": str(archive), "date_london": day}
+    digest = content_digest(data)
+    base["source_sha256"] = digest
+    if expected is not None and expected != digest:
+        raise PolicyError("Current source does not match the reviewed pre-change digest")
+    archived, _ = read_at(root, archive, identity=identity)
+    known = store.one("SELECT sha256 FROM local_archive_receipts WHERE checkout=? AND path=?",
+                      fingerprint([str(root), identity]), str(archive))
+    if archived is not None:
+        screened_source(archived)
+        archived_hash = content_digest(archived)
+        if known and known["sha256"] != archived_hash:
+            raise PolicyError("Recorded archive bytes have changed")
+        return {**base, "status": "uncertain" if action == "verify" and not known else "reused",
+                "archive_sha256": archived_hash, "matches_current": archived_hash == digest,
+                "first_copy_evidence": "controller_receipt" if known else "unknown"}
+    if known:
+        raise PolicyError("A recorded first copy is missing")
+    if data is None:
+        return {**base, "status": "exempt", "reason": "no_existing_source"}
+    if not provenance:
+        return {**base, "status": "uncertain", "reason": "pre_change_bytes_require_review"}
+    if action != "prepare":
+        return {**base, "status": "missing", "first_copy_evidence": "absent"}
+    with parent_fd(root, archive, create=True, identity=identity) as fd:
+        temp = f".uk-aq-archive-{uuid4().hex}.tmp"
+        try:
+            write_temp(fd, temp, data, mode)
+            if read_fd(fd, temp)[0] != data or read_at(root, path, identity=identity) != (data, mode):
+                raise PolicyError("Source or archive copy changed before publication")
+            try:
+                os.link(temp, archive.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                return archive_one(store, root, identity, name, action="status", exempt=exempt, required=required, expected=digest)
+        finally:
+            try:
+                os.unlink(temp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+        if read_fd(fd, archive.name)[0] != data:
+            raise PolicyError("Exact published archive could not be verified")
+        os.fsync(fd)
+    store.update("INSERT INTO local_archive_receipts VALUES (?,?,?,?,?)",
+                 fingerprint([str(root), identity]), str(archive), digest, time.time(), provenance)
+    return {**base, "status": "created", "archive_sha256": digest, "matches_current": True,
+            "first_copy_evidence": "controller_receipt"}
+
+
+def write_temp(fd, name, data, mode):
+    leaf = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    with os.fdopen(leaf, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fchmod(handle.fileno(), mode if mode is not None else 0o600)
+        os.fsync(handle.fileno())
+
+
+def standalone_archive(store, operator, repo, files, action, expected=None):
+    entry, local, root, identity = register(operator.catalogue(), operator.controller_config(), repo)
+    paths = source_paths(files, write=True)
+    expected = expected or {}
+    keys(expected, (), tuple(paths))
+    if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in expected.values()):
+        raise PolicyError("Expected values must be reviewed source SHA-256 digests")
+    if action not in ("status", "prepare", "verify") or action == "prepare" and not local["archive_writes"]:
+        raise PolicyError("The operator has not enabled standalone archive writes here")
+    if any(not permitted(relative(name), entry["policy"]["write"]) for name in paths):
+        raise PolicyError("Archive source is outside the reviewed write scope")
+    exempt = source_paths(local.get("archive_exempt", []), empty=True)
+    required = source_paths(local.get("archive_required", []), empty=True)
+    if set(required) & set(exempt):
+        raise PolicyError("Archive overrides must be disjoint")
+    rows = []
+    with checkout_lock(root):
+        for name in paths:
+            try:
+                instructions(root, identity, entry["review"], [name], archive=True)
+                item = (baseline_files(root, identity, [name])[name]
+                        if (archive_eligible(relative(name)) or name in required) and name not in exempt else None)
+                provenance = ("operator_reviewed_pre_change" if name in expected else
+                              "matches_local_head_and_index" if item and not item["dirty"] else None)
+                rows.append(archive_one(store, root, identity, name, action=action, exempt=exempt,
+                                        required=required, provenance=provenance, expected=expected.get(name)))
+            except (PolicyError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+                rows.append({"path": name, "status": "blocked",
+                             "reason": str(exc) if isinstance(exc, PolicyError) else "unsafe_or_unreadable_file"})
+    return {"repository": repo, "operation": f"archive_{action}", "files": rows}
+
+
+class DirectWorkspace(Workspace):
+    def __init__(self, store, run, task, tick):
+        self.direct = run["manifest"]["direct_checkout"]
+        super().__init__(store, run, task, Path(self.direct["root"]), tick)
+
+    def file(self, path):
+        return screened_source(read_at(self.path, path.relative_to(self.path), identity=self.direct["identity"])[0])
+
+    def reconcile(self):
+        validate_checkout(self.run, snapshots=self.rows())
+        super().reconcile()
+
+    def archive_for(self, name, action, *, expected=None):
+        if not isinstance(name, str) or name not in self.spec["write"]:
+            raise PolicyError("Use an exact approved checkout file for archive operations")
+        pin = self.direct["files"][name]
+        receipt = archive_one(self.store, self.path, self.direct["identity"], name, action=action,
+                              exempt=self.direct["archive_exempt"], required=self.direct["archive_required"],
+                              expected=expected, provenance=None if pin["dirty"] else "reviewed_checkout_baseline")
+        if action == "prepare":
+            self.store.event(self.run["id"], "direct_archive", canonical(receipt))
+        return receipt
+
+    def archive(self, path, before, mode):
+        if before is None:
+            return None
+        receipt = self.archive_for(str(path), "prepare", expected=content_digest(before))
+        if receipt["status"] == "uncertain":
+            raise PolicyError("Archive the reviewed dirty source before editing it")
+        return {"path": receipt.get("archive", str(path)), "status": receipt["status"]}
+
+    def save(self, name, content, expected=None, **options):
+        if not isinstance(name, str) or name not in self.spec["write"]:
+            raise PolicyError("Use an exact approved checkout file")
+        self.reconcile()
+        target = self.scoped(name, write=True)
+        # The existing journal records exact screened pre-change bytes and the intended digest.
+        result = super().save(name, content, expected, **options)
+        if self.file(target) != content:
+            raise PolicyError("Source changed after the broker write")
+        return result
+
+    def apply(self, target, content, mode):
+        name = target.relative_to(self.path).as_posix()
+        path = source_path(name, write=True)
+        row = next(row for row in self.rows() if row["path"] == name)
+        self.tick()
+        validate_checkout(self.run, snapshots=self.rows())
+        with parent_fd(self.path, path, create=content is not None, identity=self.direct["identity"]) as fd:
+            temporary = f".uk-aq-edit-{uuid4().hex}.tmp"
+            try:
+                if content is not None:
+                    write_temp(fd, temporary, content, mode)
+                if checkout_header(self.path, self.direct["identity"]) != {
+                        key: self.direct[key] for key in ("head", "head_ref", "index")}:
+                    raise PolicyError("Approved checkout HEAD or index changed before the broker write")
+                self.store.assert_open(self.run["id"])
+                current, current_mode = read_fd(fd, path.name)
+                if (content_digest(current) != row["expected"] or
+                        current is not None and current_mode != (row["mode"] or 0o600)):
+                    raise PolicyError("Source changed before the broker write")
+                if content is None:
+                    os.unlink(path.name, dir_fd=fd)
+                else:
+                    os.replace(temporary, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+                os.fsync(fd)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+
+    def docs(self, name, start=None, end=None):
+        if name not in self.direct["docs_files"]:
+            raise PolicyError("System Docs file is outside the reviewed contract scope")
+        root = Path(self.direct["docs_root"])
+        info = root.stat()
+        if root.resolve() != root or [info.st_dev, info.st_ino] != self.direct["docs_identity"]:
+            raise PolicyError("Reviewed System Docs checkout changed")
+        revision = self.run["manifest"]["docs_revision"]
+        data = screened_source(git(root, "show", f"{revision}:{name}", limit=MAX_FILE))
+        if content_digest(data) != self.direct["docs_files"][name]:
+            raise PolicyError("Reviewed System Docs content changed")
+        lines = data.decode().splitlines(keepends=True)
+        if start is None and end is None and len(data) > 48_000:
+            return {"path": f"docs:{name}", "lines": len(lines), "hint": "Select a smaller line range"}
+        if start is not None or end is not None:
+            try:
+                first, last = int(start or 0), int(end or 0)
+            except (TypeError, ValueError):
+                raise PolicyError("Use valid one-based line bounds") from None
+            if not 1 <= first <= last <= len(lines) or last - first >= 601:
+                raise PolicyError("Use valid one-based line bounds")
+            lines = lines[first - 1:last]
+        content = "".join(lines)
+        if len(content.encode()) > 48_000:
+            raise PolicyError("Select a smaller line range")
+        return {"path": f"docs:{name}", "sha256": content_digest(data), "text": content}
+
+
+def direct_report(store, run_id):
+    run = store.run(run_id)
+    direct = run["manifest"].get("direct_checkout")
+    if not direct:
+        raise PolicyError("This run does not use a direct working tree")
+    rows = store.rows("SELECT task,path,expected,pending FROM snapshots WHERE run=? ORDER BY task,path", run_id)
+    changes = []
+    for row in rows:
+        name = row["path"]
+        before = direct["files"][name]
+        if row["expected"] == before["sha256"] and not row["pending"]:
+            continue
+        try:
+            data, mode = read_at(Path(direct["root"]), relative(name), identity=direct["identity"])
+            screened_source(data)
+            current = content_digest(data)
+        except (PolicyError, OSError, UnicodeError):
+            current, mode = None, None
+        changes.append({"path": name, "objective": row["task"], "before_sha256": before["sha256"],
+                        "delegated_sha256": row["expected"], "current_sha256": current, "current_mode": mode,
+                        "pre_existing_change": before["dirty"], "unresolved_write": row["pending"] is not None,
+                        "matches_delegated_result": current == row["expected"] and row["pending"] is None})
+    return {"head": direct["head"], "approved_paths": sorted(direct["files"]), "changes": changes,
+            "archives": [json.loads(row["message"]) for row in store.rows(
+                "SELECT message FROM events WHERE run=? AND kind='direct_archive' ORDER BY id DESC LIMIT 40", run_id)]}
+
+
+def direct_diff(store, run_id, name, page):
+    run = store.run(run_id)
+    direct = run["manifest"].get("direct_checkout")
+    if not direct or name not in direct["files"] or type(page) is not int or not 1 <= page <= 2000:
+        raise PolicyError("Select an exact scoped file and bounded diff page")
+    row = store.one("SELECT original,expected,pending FROM snapshots WHERE run=? AND path=?", run_id, name)
+    if row is None or row["pending"]:
+        return {"path": name, "state": "no_confirmed_write"}
+    try:
+        data, _ = read_at(Path(direct["root"]), relative(name), identity=direct["identity"])
+        screened_source(data)
+        screened_source(row["original"])
+    except (PolicyError, OSError, UnicodeError):
+        return {"path": name, "state": "diff_withheld"}
+    if content_digest(data) != row["expected"]:
+        return {"path": name, "state": "working_tree_has_changed", "delegated_sha256": row["expected"]}
+    before, after = ((value or b"").decode().splitlines(keepends=True) for value in (row["original"], data))
+    pages, current, size = [], [], 0
+    for line in unified_diff(before, after, "before/" + name, "after/" + name):
+        length = len(line.encode())
+        if length > 8000 or contains_secret(line):
+            return {"path": name, "state": "diff_withheld"}
+        if size + length > 8000:
+            pages.append("".join(current))
+            current, size = [], 0
+        current.append(line)
+        size += length
+    if current:
+        pages.append("".join(current))
+    return {"path": name, "state": "verified", "page": page, "pages": len(pages),
+            "next_page": page + 1 if page < len(pages) else None,
+            "diff": pages[page - 1] if page <= len(pages) else None}

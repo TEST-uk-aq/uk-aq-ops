@@ -10,19 +10,21 @@ import sys
 import time
 from uuid import uuid4
 
-from overnight_codex import Codex, ProtocolError
+from overnight_codex import Codex, ProtocolError, protocol_label
+from overnight_checkout import direct_diff, direct_report
 from overnight_isolation import verify_isolation
 from overnight_policy import (PolicyError, clean, integer, keys, load_json, private_dir, rate_observation,
                               slug, start_epoch, text, validate_config, validate_manifest)
 from overnight_runner import Runner
 from overnight_proposals import propose, summary as proposal_summary
 from overnight_preparation import (
-    Operator, approve_proposal, bind_launched, bind_oscar, capability_review, launch_run, objective_page, preflight,
-    prepare_run, read_object,
+    Operator, approve_proposal, archive_operation, bind_launched, bind_oscar, capability_review, confirm_local_operation, launch_run, objective_page, preflight,
+    prepare_run, read_object, require_daytime_launch,
     reviewed_objectives,
 )
 from overnight_state import Store, lock, render_report, unique_fields
 from overnight_remote import Operations
+from overnight_usage import aggregate_usage, record_operator_usage, usage_report
 from overnight_review import Approval, METHODS as REVIEW_METHODS, receipt as review_receipt, request_review
 
 
@@ -32,6 +34,7 @@ def json_output(value):
 
 def launcher(store, run_id, *, background, caffeinate):
     run = store.run(run_id)
+    require_daytime_launch(store, run)
     if run["stop_reason"]:
         raise PolicyError(f'Run is permanently stopped: {run["stop_reason"]}')
     if run["manifest"].get("exhaustion_policy") and not store.one(
@@ -61,8 +64,8 @@ def spawn_background(store, run_id, *, caffeinate):
 def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None, remote=False,
           management_until=None, management_from=None):
     """Attach a trusted bridge to this process's stdio. The bridge gets no operator verbs."""
-    if run_id:
-        store.run(run_id)
+    if run_id and store.run(run_id)["manifest"].get("development_profile") == "daytime":
+        raise PolicyError("Direct daytime jobs use the independent local manager interface")
     views = {"status", "tasks", "experiments", "evidence", "report"}
     controls = {"submit": {"task"}, "reprioritise": {"task", "priority"}, "steer": {"task", "message"},
                 "pause": set(), "stop": set(), "complete": {"wait_id"}}
@@ -93,16 +96,23 @@ def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None, rem
                                                      for name, entry in operator.history.items()}
                 elif operator is not None and method == "prepare_run":
                     keys(params, ("request",))
+                    if params["request"].get("profile") == "daytime":
+                        raise PolicyError("Daytime proposals use the local manager interface")
                     result = prepare_run(store, operator, params["request"])
                 elif operator is not None and method == "preflight":
                     keys(params, ("id",))
-                    result = preflight(store, slug(params["id"]))
+                    ident = slug(params["id"])
+                    if proposal_summary(store, ident).get("development_profile") == "daytime":
+                        raise PolicyError("Daytime proposals use the local manager interface")
+                    result = preflight(store, ident)
                 elif operator is None and method == "propose":
                     keys(params, ("request",))
                     result = propose(store, config, catalogue, params["request"])
                 elif method == "proposal":
                     keys(params, ("id",))
                     result = proposal_summary(store, slug(params["id"]))
+                    if result.get("development_profile") == "daytime":
+                        raise PolicyError("Daytime proposals use the local manager interface")
                 else:
                     raise PolicyError("Unsupported Oscar proposal action")
             elif method == "previous_findings":
@@ -268,11 +278,31 @@ def parser():
             sub.add_argument("--evidence", required=True)
             sub.add_argument("--observed-revision")
             sub.add_argument("--result", choices=["confirmed", "rejected", "needs_rollback"], required=True)
+    for action in ("status", "prepare", "verify"):
+        archive = commands.add_parser(f"archive-{action}", aliases=[f"archive_{action}"])
+        archive.set_defaults(command=f"archive-{action}")
+        archive.add_argument("repository")
+        archive.add_argument("files", nargs="+")
+        if action == "prepare":
+            archive.add_argument("--expected", type=Path, help="JSON object of operator-reviewed pre-change digests")
+    for name in ("daytime-report", "daytime-diff", "usage", "usage-record"):
+        command = commands.add_parser(name)
+        command.add_argument("run")
+        if name == "daytime-diff":
+            command.add_argument("path")
+            command.add_argument("--page", type=int, default=1)
+        elif name == "usage-record":
+            command.add_argument("record", type=Path)
+    window = commands.add_parser("usage-window")
+    window.add_argument("period", choices=("day", "week"))
+    window.add_argument("date")
+    window.add_argument("--run")
     commands.add_parser("runs")
     commands.add_parser("boundary", help="run the offline macOS isolation probe")
     protocol = commands.add_parser("protocol", help="check private app-server and read account metadata without a model turn")
     protocol.add_argument("--config", required=True, type=Path)
     protocol.add_argument("--bucket")
+    protocol.add_argument("--models", action="store_true", help="Show screened installed model capabilities")
     login = protocol.add_mutually_exclusive_group()
     login.add_argument("--login-if-missing", action="store_true")
     login.add_argument("--reauthenticate", action="store_true")
@@ -374,6 +404,13 @@ def main():
                            reauthenticate=args.reauthenticate) as codex:
                     result = {"codex": codex.version, "transport": "private stdio", "account": "chatgpt",
                               "connected_mcp": 0, "goals": "thread/goal/set" in codex.capabilities}
+                    if args.models:
+                        result["models"] = [
+                            {"model": protocol_label(item.get("model")), "efforts": sorted(codex.supported_efforts(item)),
+                             "advertised_tiers": [protocol_label(tier.get("id")) for tier in item.get("serviceTiers", [])
+                                                  if isinstance(tier, dict) and protocol_label(tier.get("id"))]}
+                            for item in codex.model_catalogue() if item.get("hidden") is False
+                            and protocol_label(item.get("model"))][:100]
                     if args.bucket:
                         result["usage"] = rate_observation(codex.call("account/rateLimits/read", timeout=12),
                                                            slug(args.bucket), time.time())
@@ -386,6 +423,26 @@ def main():
             return oscar(store, operator=Operator(args.operator))
         elif args.command == "prepare-run":
             json_output(prepare_run(store, Operator(args.operator), read_object(args.request, private=False, limit=32768)))
+        elif args.command.startswith("archive-"):
+            expected_file = getattr(args, "expected", None)
+            expected = read_object(expected_file, private=False, limit=16_384) if expected_file else None
+            result = archive_operation(store, Operator(args.operator), args.repository, args.files,
+                                       args.command.removeprefix("archive-"), expected)
+            json_output(result)
+            failed = {"blocked", "uncertain"}
+            if args.command == "archive-verify":
+                failed.add("missing")
+            return int(any(item["status"] in failed for item in result["files"]))
+        elif args.command == "daytime-report":
+            json_output({"implementation": view(store, args.run, "report"), "working_tree": direct_report(store, args.run)})
+        elif args.command == "daytime-diff":
+            json_output(direct_diff(store, args.run, args.path, args.page))
+        elif args.command == "usage":
+            json_output(usage_report(store, args.run))
+        elif args.command == "usage-record":
+            json_output(record_operator_usage(store, args.run, read_object(args.record, private=False, limit=8192)))
+        elif args.command == "usage-window":
+            json_output(aggregate_usage(store, args.period, args.date, run_id=args.run))
         elif args.command == "preflight":
             json_output(preflight(store, args.id))
         elif args.command == "capability-review":
@@ -421,6 +478,10 @@ def main():
                                    "FROM runs ORDER BY created DESC LIMIT 100"))
         elif args.command in {"start", "resume"}:
             if args.command == "resume":
+                run = store.run(args.run)
+                if run["manifest"].get("development_profile") == "daytime":
+                    require_daytime_launch(store, run)
+                    confirm_local_operation("Resume approved daytime TEST run", args.run, run["scope_hash"])
                 store.control(args.run, "resume", {})
             return launcher(store, args.run, background=args.background, caffeinate=args.caffeinate)
         elif args.command == "oscar":
@@ -448,7 +509,7 @@ def main():
         else:
             data = load_json(args.task, 32768) if args.command == "submit" else vars(args)
             json_output(store.control(args.run, args.command, data))
-    except (PolicyError, ProtocolError, TypeError, KeyError, OSError, ValueError, RecursionError, sqlite3.Error) as exc:
+    except (PolicyError, ProtocolError, TypeError, KeyError, OSError, ValueError, RecursionError, sqlite3.Error, subprocess.SubprocessError) as exc:
         print(f"Overnight controller error: {clean(exc, 500)}", file=sys.stderr)
         return 1
     return 0

@@ -12,16 +12,18 @@ from uuid import uuid4
 from overnight_codex import (ACTIONS, ACTION_FIELDS, BROKER_ACTIONS, DISPOSITIONS, LOCAL_ACTIONS,
                              Codex, ProtocolError, protocol_label, turn_error, wire_text)
 from overnight_isolation import verify_isolation
+from overnight_checkout import DirectWorkspace, checkout_lock, validate_checkout
 from overnight_policy import (MANAGER_COMPLETED, SHARED_FINDINGS, WINDOWS, PolicyError, bounded_finding, canonical, clean, contains_secret,
-                              controller_fingerprint, fingerprint, keys, private_dir, paid_capacity, rate_observation,
+                              controller_fingerprint, file_hash, fingerprint, keys, private_dir, paid_capacity,
                               relative, slug, start_epoch, text, usage_available, usage_stop, validate_config,
                               validate_manifest)
-from overnight_preparation import record_invocation, recheck_sources
+from overnight_preparation import record_invocation, recheck_sources, require_daytime_launch
 from overnight_remote import (
     Git, Operations, PinnedBaselineConflict, WorkspaceFetchTimeout, evidence_authority, require_authority,
 )
 from overnight_state import FINDING_FIELDS, Invocation, LockBusy, lock, validate_aggregates
 from overnight_workspace import Workspace, permitted, safe_name
+from overnight_usage import TurnTokens, public_sample
 
 
 class Stopped(Exception):
@@ -40,6 +42,7 @@ class TurnTiming:
     """Only derived timings, allowlisted protocol metadata and controller identifiers."""
     def __init__(self, task, settings):
         self.started = time.monotonic()
+        self.tokens = TurnTokens()
         self.retry_started = None
         self.interrupt_rpc = None
         self.interrupt_started = None
@@ -78,6 +81,7 @@ class TurnTiming:
     def finish(self):
         self.end_retry()
         self.data["elapsed_ms"] = elapsed_ms(self.started)
+        self.data["token_counters"] = self.tokens.report()
 
 
 class Runner:
@@ -86,6 +90,8 @@ class Runner:
         self.run = store.run(run_id)
         self.id = run_id
         self.mode = self.run["manifest"]["mode"]
+        self.development_profile = self.run["manifest"].get("development_profile")
+        self.direct = self.run["manifest"].get("direct_checkout")
         self.share_findings = self.run["manifest"].get("shared_findings") == SHARED_FINDINGS
         self.delivered_findings = None
         self.delivered_history = set()
@@ -123,7 +129,7 @@ class Runner:
                 raise Suspended("Operator pause" if current["paused"] else "Controller interrupted")
         return current
 
-    def check_usage(self, *, required=True, force=False):
+    def check_usage(self, *, required=True, force=False, stage="periodic"):
         if self.usage["mode"] == "disabled":
             return
         now = time.time()
@@ -133,13 +139,18 @@ class Runner:
                                         tick=lambda: self.tick(safe_finish=True))
                 if paid_capacity(reply):
                     self.store.latch(self.id, "Codex reported available paid usage credits; included-only operation required")
-                self.observation = rate_observation(reply, self.usage["bucket"], time.time())
+                self.observation = self.codex.allowance(reply, self.usage, time.time())
+                if self.observation:
+                    self.observation.update(stage=stage, objective=self.task["id"] if self.task else None)
             except ProtocolError:
                 self.observation = None
             now = time.time()
             self.next_usage = now + self.usage["poll_seconds"]
+            record = self.observation or ({"available": False, "stage": stage,
+                                           "objective": self.task["id"] if self.task else None}
+                                          if self.development_profile else None)
             self.store.update("INSERT INTO usage (run,observed,snapshot) VALUES (?,?,?)",
-                              self.id, now, canonical(self.observation) if self.observation else None)
+                              self.id, now, canonical(record) if record is not None else None)
         reason = usage_stop(self.observation, self.usage, now)
         if reason:
             self.store.latch(self.id, reason)
@@ -201,6 +212,10 @@ class Runner:
 
     def lock_resources(self, stack):
         config = self.run["config"]
+        if self.direct:
+            stack.enter_context(checkout_lock(Path(self.direct["root"])))
+            self.store.event(self.id, "checkout_reserved", "Exclusive local TEST checkout reservation acquired")
+            stack.callback(self.store.event, self.id, "checkout_reservation_end", "Invocation released its checkout reservation")
         stack.enter_context(lock(private_dir(Path(config["codex_home"])) / "overnight.lock"))
         if self.mode == "overnight":
             stack.enter_context(lock(private_dir(Path(config["repositories_root"])) / "overnight.lock"))
@@ -220,8 +235,11 @@ class Runner:
             self.store.latch(self.id, "Codex reported that included allowance or spend control was reached")
             self.tick()
         now = time.time()
-        observed = rate_observation(reply, self.usage["bucket"], now)
-        if not observed or not all(window in observed for window in WINDOWS):
+        observed = codex.allowance(reply, self.usage, now)
+        if observed:
+            observed["stage"] = "scheduled_admission"
+        if not observed or not all(window in observed or window in observed.get("not_applicable_windows", ())
+                                   for window in WINDOWS):
             return observed, "allowance_unavailable"
         if usage_stop(observed, self.usage, now) or not usage_available(observed, self.usage, now):
             return observed, "waiting_for_included_allowance"
@@ -341,6 +359,13 @@ class Runner:
         return code
 
     def verify_runtime(self):
+        require_daytime_launch(self.store, self.run)
+        if self.direct:
+            snapshots = self.store.rows("SELECT path,expected,pending,mode FROM snapshots WHERE run=?", self.id)
+            validate_checkout(self.run, snapshots=snapshots)
+        if self.development_profile and self.run["manifest"]["codex_sha256"] != file_hash(
+                Path(self.run["config"]["codex_binary"])):
+            raise PolicyError("The approved Codex executable changed")
         pin = self.run["manifest"].get("controller_sha256")
         if pin and pin != controller_fingerprint():
             raise PolicyError("The authorised controller source pin changed")
@@ -392,7 +417,11 @@ class Runner:
                 self.git = Git(self.store, self.run, self.admission_for_remote, self.log.log)
                 if not waiting:
                     self.recover_reversals()
-            self.run_task_loop()
+            try:
+                self.run_task_loop()
+            finally:
+                if self.development_profile and self.codex.process and self.codex.process.poll() is None:
+                    self.check_usage(required=False, force=True, stage="invocation_end")
         return self.completion_code()
 
     def completion_code(self):
@@ -562,14 +591,18 @@ class Runner:
             raise PolicyError(f'Unresolved workspace from task {previous["id"]}; continue another repository')
         self.store.update("UPDATE tasks SET status='running' WHERE run=? AND id=?", self.id, task["id"])
         self.log.begin(f'{task["id"]} workspace and session')
-        if self.git:
-            path = self.git.prepare(task["repo"])
-            baseline = self.git.state(task["repo"])["head"]
+        if self.direct:
+            baseline = self.direct["head"]
+            self.workspace = DirectWorkspace(self.store, self.run, task, self.admission)
         else:
-            path = self.store.root / self.id / "workspaces" / task["id"]
-            path.mkdir(mode=0o700, parents=True, exist_ok=True)
-            baseline = "local workspace with no deployment"
-        self.workspace = Workspace(self.store, self.run, task, path, self.local_check_progress)
+            if self.git:
+                path = self.git.prepare(task["repo"])
+                baseline = self.git.state(task["repo"])["head"]
+            else:
+                path = self.store.root / self.id / "workspaces" / task["id"]
+                path.mkdir(mode=0o700, parents=True, exist_ok=True)
+                baseline = "local workspace with no deployment"
+            self.workspace = Workspace(self.store, self.run, task, path, self.local_check_progress)
         if self.git:
             pending = self.git.pending_candidate(self.workspace)
             if pending:
@@ -616,6 +649,10 @@ class Runner:
                    "experiment": task["experiment"], "experiment_limit": self.run["manifest"]["experiments_per_task"],
                    "turns_remaining": self.run["manifest"]["turns_per_task"] - task["turns"],
                    "prior_controller_result": context, "operator_steering": steering and steering["message"]}
+        if self.direct:
+            details["direct_checkout"] = {"head": self.direct["head"], "contracts": sorted(self.direct["docs_files"]),
+                                          "pre_existing_edits": [name for name, item in self.direct["files"].items()
+                                                                 if item["dirty"]]}
         evidence = {name: {**{k: op["scope"][k] for k in ("provider", "kinds")}, "resource": op["resource"]}
                     for name, op in self.run["manifest"]["operations"].items()
                     if op["repo"] == task["repo"] and op["class"] == "evidence"
@@ -685,6 +722,13 @@ class Runner:
             "baseline and candidate, check changes, and diagnose a failed approach before trying a materially different one. "
             "Requests never grant credentials or broaden scope. Preserve active domain contracts."
         )
+        if self.direct:
+            instructions += (
+                " This is an approved ordinary TEST checkout. Follow its reviewed AGENTS files and listed docs: paths. "
+                "Preserve pre-existing edits. Use exact approved paths and named checks. Use retain to finish validated "
+                "working-tree edits or block to leave partial work for review. Use archive_status, archive_prepare or "
+                "archive_verify with an exact approved path if required. Never request revert, commit or deployment."
+            )
         if self.share_findings:
             shared_delivery = (
                 "Use a standalone structured action or a batch step. " if self.structured_only else
@@ -727,16 +771,23 @@ class Runner:
         return row
 
     def begin_turn(self, task, content):
+        if self.development_profile:
+            self.check_usage(required=False, force=True, stage="pre_turn")
         self.await_admission()
         # Reserve before writing to stdio. A slow child never holds a SQLite writer lock.
+        timing = self.turn_timing.data
         with self.store.tx():
             self.store.assert_open(self.id)
             if self.shutdown:
                 raise Suspended("Controller interrupted")
             task["turns"] += 1
             self.store.update("UPDATE tasks SET turns=? WHERE run=? AND id=?", task["turns"], self.id, task["id"])
+            timing["admitted_at"] = time.time()
+            if self.development_profile:
+                self.store.event(self.id, "usage_turn_admitted", canonical({
+                    key: timing[key] for key in ("task", "turn_number", "admitted_at", "requested_model",
+                                                 "requested_effort", "requested_speed")}))
         self.tick()
-        timing = self.turn_timing.data
         started = time.monotonic()
         timing["turn_start"] = "unconfirmed"
         self.unsettled_turn = True
@@ -825,7 +876,7 @@ class Runner:
 
     def turn_allowance(self):
         if self.observation and time.time() - self.observation["observed_epoch"] <= self.usage["max_age_seconds"]:
-            return self.observation
+            return public_sample(self.observation)
         return None
 
     def process_task(self, task):
@@ -838,6 +889,8 @@ class Runner:
                 else:
                     timing = TurnTiming(task, {**self.codex.settings, **self.thread_timing,
                                                "requested_effort": self.requested_effort,
+                                               "requested_model": self.run["config"].get("codex_model"),
+                                               "requested_speed": self.run["config"].get("codex_speed"),
                                                "account_allowance_before": self.turn_allowance()})
                     self.turn_timing = timing
                     self.thread_timing = {}
@@ -939,8 +992,36 @@ class Runner:
                     continue
                 if params.get("threadId") != task["thread"]:
                     continue
+                if method == "thread/tokenUsage/updated":
+                    if params.get("turnId") == turn:
+                        timing.tokens.observe(params.get("tokenUsage"))
+                    continue
+                if method == "model/rerouted" and params.get("turnId") == turn and self.development_profile:
+                    timing.data.update(selection_conflict=True, model=protocol_label(params.get("toModel")))
+                    self.store.latch(self.id, "Codex rerouted outside the approved executor selection")
+                    if not interrupted:
+                        interrupted = Stopped("Codex rerouted outside the approved executor selection")
+                        stop_at = time.monotonic() + 8
+                        self.interrupt(task, turn)
+                    continue
                 if method == "thread/settings/updated":
                     settings = params.get("threadSettings")
+                    if self.development_profile and isinstance(settings, dict):
+                        try:
+                            self.codex.record_selection(settings, self.requested_effort)
+                            timing.data.update(self.codex.settings)
+                        except PolicyError:
+                            timing.data.update(selection_conflict=True, model=protocol_label(settings.get("model")),
+                                               effective_effort=protocol_label(settings.get("effort")),
+                                               reported_speed={"default": "standard", "priority": "fast"}.get(
+                                                   protocol_label(settings.get("serviceTier"))))
+                            reason = "Codex reported settings outside the approved executor selection"
+                            self.store.latch(self.id, reason)
+                            if not interrupted:
+                                interrupted = Stopped(reason)
+                                stop_at = time.monotonic() + 8
+                                self.interrupt(task, turn)
+                        continue
                     if isinstance(settings, dict) and settings.get("modelProvider") == "openai":
                         model = protocol_label(settings.get("model"))
                         effort = protocol_label(settings.get("effort"))
@@ -1229,7 +1310,9 @@ class Runner:
             path = action.get("path")
             if not isinstance(path, str):
                 raise PolicyError("read requires a path")
-            if path.startswith("docs:") and self.git:
+            if path.startswith("docs:") and self.direct:
+                result = work.docs(path.removeprefix("docs:"), action.get("start_line"), action.get("end_line"))
+            elif path.startswith("docs:") and self.git:
                 result = self.git.docs(path.removeprefix("docs:"))
             else:
                 result = work.read(path, action.get("start_line"), action.get("end_line"))
@@ -1252,6 +1335,12 @@ class Runner:
                 except sqlite3.Error:
                     self.log.log("Unable to persist the archive event to SQLite")
                 self.log.log(message)
+        elif kind in ("archive_status", "archive_prepare", "archive_verify"):
+            if not self.direct:
+                raise PolicyError("Standalone archive actions use direct daytime checkout scope")
+            self.admission()
+            work.reconcile()
+            result = work.archive_for(action.get("path"), kind.removeprefix("archive_"))
         elif kind == "check":
             name = action.get("name")
             if name not in work.spec.get("checks", {}):
@@ -1425,6 +1514,8 @@ class Runner:
             elif has_blocker:
                 task_status = "blocked"
         elif outcome == "revert":
+            if self.direct:
+                raise PolicyError("Direct daytime edits stay available for operator review and rollback")
             if self.git and experiment["candidate"] and experiment["candidate"] != experiment["baseline"]:
                 if Operations(self.store, self.run, self.admission_for_remote).candidate_has_impact(experiment["candidate"]):
                     raise PolicyError("Resolve active or uncertain TEST deployment before reverting code")

@@ -1,0 +1,179 @@
+# UK AQ Luna Development Controller
+
+Sol designs and reviews the change. The controller runs Luna against the approved ordinary TEST checkout and leaves source and archive copies unstaged. Use each previously approved overnight run's pinned installation for that run. Overnight continues to use its isolated candidate workspaces. Keep Oscar's existing service and binding on its reviewed installation.
+
+## Private installation on the Pro
+
+After separate operator approval, run from the root of the reviewed TEST Ops checkout using the installed CPython 3.14 and `uv`. Use a fresh install directory and retain the earlier runtime.
+
+```sh
+umask 077
+luna_src="$(pwd -P)/local/overnight_development"
+luna_dir="$HOME/.local/share/uk-aq-overnight/daytime-2026-12-15"
+luna_state="$HOME/.local/state/uk-aq-overnight"
+luna_settings="$HOME/.config/uk-aq-overnight/daytime"
+luna_operator="$luna_settings/operator.json"
+
+test ! -e "$luna_dir" || { printf '%s\n' "Choose a fresh luna_dir"; return 1 2>/dev/null || exit 1; }
+install -d -m 700 "$luna_dir" "$luna_dir/controller" "$luna_settings"
+install -m 600 "$luna_src"/overnight*.py "$luna_src"/oscar_mcp*.py \
+    "$luna_src/oscar_billing.py" "$luna_src/requirements-oscar-mcp.txt" "$luna_dir/controller/"
+python3.14 -m venv "$luna_dir/venv"
+uv --no-config pip sync --python "$luna_dir/venv/bin/python" --require-hashes \
+    --default-index https://pypi.org/simple "$luna_dir/controller/requirements-oscar-mcp.txt"
+uv --no-config pip check --python "$luna_dir/venv/bin/python"
+
+luna() {
+  "$luna_dir/venv/bin/python" -E -s -B "$luna_dir/controller/overnight.py" \
+      --root "$luna_state" --operator "$luna_operator" "$@"
+}
+```
+
+Make a mode-`0600` operator file and catalogue under `$luna_settings`. Use the existing `version`, `controller_config`, `catalogue` and `capability_review` fields. Point `controller_config` to the existing dedicated ChatGPT controller configuration and `capability_review` to a new private review file. The optional `manager_account` is `same`, `separate` or `unknown`, without account identifiers. Reuse the existing dedicated sign-in and controller state. Ensure paid capacity is disabled for the dedicated account. If sign-in is needed, use the [existing private procedure](README.md#persistent-overnight-sign-in).
+
+In the private catalogue, make these additions while retaining the existing defaults and named structural checks.
+
+| Where | Field | Reviewed value |
+| --- | --- | --- |
+| Catalogue | `local_system_docs` | Absolute local TEST System Docs checkout. |
+| Catalogue defaults | `docs_revision` | `e208caa2c2962732243199aeca86730c055ffcfd` for this amendment, or the exact later authority you review. The commit must already be available locally. |
+| Repository entry | `review.revision` and `review.paths` | Local commit with the reviewed root and applicable nested AGENTS files, plus their relative paths. The working-tree instruction bytes must match. |
+| Repository entry | `local_checkout` | For example `{"root":"/absolute/path/to/TEST-uk-aq-ops","archive_writes":true,"archive_exempt":[],"archive_required":[]}`. The final two arrays are optional disjoint exact-path overrides reviewed against that repo's rules. |
+| Repository policy | `read`, `write`, `checks` | Reviewed source path limits and named structural checks. Each request selects exact source files and any extra read-only check inputs within those limits. |
+| Catalogue | `usage_profiles` | Optional `daytime` and `overnight` entries. Each may raise a `weekly` or `five_hour` reserve or buffer above the catalogue minimum. |
+
+Register an ordinary checkout with its own `.git` directory and a matching TEST origin. The direct profile reads local Git metadata and pinned instructions. The working tree, including explicitly reviewed dirty files, is the source baseline.
+
+```sh
+luna boundary
+luna protocol --config '/absolute/private/path/to/controller-config.json' --models --bucket codex
+```
+
+These preflights inspect the boundary and supported metadata without an executor turn.
+
+## VS Code and Codex desktop
+
+Create `$luna_settings/manager.json` mode `0600`, substituting the absolute paths.
+
+```json
+{
+  "version": 1,
+  "state": "/Users/OPERATOR/.local/state/uk-aq-overnight",
+  "operator": "/Users/OPERATOR/.config/uk-aq-overnight/daytime/operator.json",
+  "client": "pro-interactive"
+}
+```
+
+```sh
+/usr/bin/env -i "$luna_dir/venv/bin/python" -E -s -B \
+    "$luna_dir/controller/overnight_manager_mcp.py" \
+    --settings "$luna_settings/manager.json" --check-config
+```
+
+Add this block to the interactive Codex `config.toml`, normally `~/.codex/config.toml`. Substitute the real paths because literal argv entries do not expand shell variables.
+
+```toml
+[mcp_servers.uk-aq-luna]
+command = "/usr/bin/env"
+args = ["-i", "/Users/OPERATOR/.local/share/uk-aq-overnight/daytime-2026-12-15/venv/bin/python", "-E", "-s", "-B", "/Users/OPERATOR/.local/share/uk-aq-overnight/daytime-2026-12-15/controller/overnight_manager_mcp.py", "--settings", "/Users/OPERATOR/.config/uk-aq-overnight/daytime/manager.json"]
+startup_timeout_sec = 15
+tool_timeout_sec = 180
+default_tools_approval_mode = "writes"
+```
+
+In the **VS Code Codex extension**, open its gear menu, select MCP servers and restart the extension after the change. In the **Codex desktop app**, open Settings → MCP servers and restart. An Add server form can use the same command and arguments with STDIO transport. Configure the entry once if the clients share the interactive config file. A shared entry represents one trusted local binding and still needs the exact per-job ID. Use distinct settings and client names for separate local client configurations. The adapter runs via local stdio on the Pro. Codex tool prompts do not confer launch authority. [OpenAI MCP configuration](https://learn.chatgpt.com/docs/extend/mcp)
+
+## Prepare, approve and review a task
+
+1. Sol calls `prepare_daytime` with one objective, the exact writable `files`, extra `read_files`, acceptance criteria and a future London deadline within 24 hours. Explicitly review and list any pre-existing scoped edits in `allow_dirty`. Additional `contracts` must name relevant Markdown paths in the pinned TEST System Docs. The CLI fallback is `luna prepare-run "$luna_settings/request.json"` with the same fields plus `"profile":"daytime"`. Replace the example deadline and paths with the real ones.
+
+   ```json
+   {
+     "profile": "daytime",
+     "deadline": "2026-12-15T16:00:00+00:00",
+     "files": ["src/example.py"],
+     "allow_dirty": [],
+     "objectives": [{"free_form": {"task": {
+       "id": "bounded-fix",
+       "repo": "uk-aq-ops",
+       "objective": "Describe the bounded implementation.",
+       "completion": "Run the named structural check and record the result.",
+       "completion_criteria": {"syntax": "The named syntax check passes."}
+     }}}]
+   }
+   ```
+
+   Leave `profile` out of the MCP request. New prepared daytime and overnight runs select `gpt-6-luna`, `high` and `standard` by default. Model, effort and speed alternatives are exact proposal inputs and require installed capability support. Fast requires the advertised Fast tier and the same included-only allowance gates. Keep the reviewed reserve and buffer minima. An operator-reviewed plan with a legitimately absent window may set `window_plan` with `plan_type`, `absent_window` and `operator_evidence` in that profile. Unknown enforced windows block admission.
+
+2. Review the returned proposal and full fingerprint locally. Confirm the exact checkout, scope, dirty baseline, instructions, checks, model and deadline. If capability evidence is missing or stale, save the template and enter the reviewed evidence and `expires_at_epoch` in the configured private capability review file. Its expiry must cover the deadline. Run `launch-run` yourself in Terminal, then confirm the proposal and fingerprint in the macOS dialog.
+
+   ```sh
+   luna proposal "$proposal"
+   luna preflight "$proposal"
+   luna capability-review "$proposal" > "$luna_settings/capabilities.template.json"
+   # Complete the reviewed evidence in the configured private capability_review file.
+   luna launch-run "$proposal" --sha256 "$sha256" --caffeinate
+   ```
+
+   Leave the checkout to Luna until invocation exit. The reservation coordinates participating controller operations. An arbitrary editor can still write, so the broker checks the approved content, HEAD and index before edits and blocks drift. The controller preserves partial work for independent review.
+
+3. Use `job_status` on demand, then `job_report` and `job_diff` for the exact job. Review the working tree and named structural results independently. The task diff starts at the approved working-tree bytes, including pre-existing work. A later file change makes the previous exact diff unavailable for that file and the inventory reports the mismatch. The operator can `pause`, `stop` or locally confirm `resume` while the original authority allows it. For rollback, review the evidence and undo only the delegated changes in the ordinary checkout. Keep the first-copy archives.
+
+   ```sh
+   luna status "$run"
+   luna daytime-report "$run"
+   luna daytime-diff "$run" src/example.py --page 1
+   ```
+
+## Standalone archives
+
+Use the exact file or up to 40 source paths covered by the reviewed TEST repository. These calls run independently of jobs. Prepare requires `archive_writes` for the registered checkout.
+
+```sh
+luna archive-status uk-aq-ops src/example.py
+luna archive-prepare uk-aq-ops src/example.py src/another.py
+luna archive-verify uk-aq-ops src/example.py
+```
+
+The MCP equivalents are `archive_status`, `archive_prepare` and `archive_verify`, each taking `repository` and `files`. If dirty source has no archive, prepare reports uncertain. When the operator can establish the current dirty bytes are the first pre-change version, supply its reviewed digest through an `expected` map or a private JSON object via `--expected`. An existing archive is reused without overwrite. Verification reports current-source equality independently of first-copy receipts. Archives created outside the controller have unknown first-copy provenance. A changed or missing receipt-backed archive blocks an affected write.
+
+## Usage reports
+
+```sh
+luna usage "$run"
+luna usage-window day 2026-12-15
+luna usage-window week 2026-12-15
+luna usage-window week 2026-12-15 --run "$run"
+luna usage-record "$run" "$luna_settings/review-usage.json"
+```
+
+Use `job_usage` and `job_usage_window` in MCP for the exact job. Windows use Europe/London calendar days and Monday-start weeks. Automatic attribution covers executor token counters observed for admitted turns. Included allowance observations are account-wide and can include concurrent or unrelated activity, lag and reset effects. The controller reports Standard-speed rate-card equivalents using the approved 14 December 2026 reference. [OpenAI pricing](https://developers.openai.com/codex/pricing)
+
+Illustrative usage excerpt with synthetic figures:
+
+```json
+{
+  "manager_executor_account_relationship": "separate",
+  "allowance": {
+    "windows": {
+      "weekly": {"remaining_percent": 77, "segment_consumption_percentage_points": 2, "fresh": true},
+      "five_hour": {"remaining_percent": 88, "segment_consumption_percentage_points": null, "fresh": true}
+    }
+  },
+  "phases": {
+    "design": {"coverage": "unknown", "equivalent_credits": null},
+    "implementation": {"coverage": "complete", "admitted_turns": 3, "equivalent_credits": 0.0395},
+    "review": {"coverage": "unknown", "equivalent_credits": null},
+    "rework": {"coverage": "unknown", "equivalent_credits": null}
+  },
+  "comparison": {"status": "insufficient_data"}
+}
+```
+
+For supported scoped Sol evidence enter a whole-phase record through `usage-record` with `phase`, numeric `started_epoch` and `finished_epoch`, `turns`, `outcome` and a safe `provenance` label. Actual work also takes `model`, `reasoning_effort` and `speed`, plus optional `tokens` fields `input`, `cached_input`, `output`, `reasoning` and `cache_write`. Include unsuccessful work in phase totals. For unused rework record `outcome: "not_applicable"`, zero turns and identical start and end. A prior completed Sol-only job can use `phase: "sol_baseline"` with a `comparability` object listing screened labels for `scope`, `complexity`, `quality` and `review_and_rework_included: true`. Compare only jobs with equivalent quality and reliable coverage. A separate Luna rework job can select `usage_phase: "rework"` and appears under rework in calendar aggregates. Review its cost with the original job.
+
+## Acceptance and runtime rollback
+
+After separately authorised installation, demonstrate a meaningful TEST task from each interactive client, independently review the actual edits and verify the existing index, scoped archives, model settings, usage and stop results. Demonstrate archive prepare and reuse from a local client without a delegated model turn. Verify ordinary overnight retention, and confirm the prior Oscar connection still resolves its own binding. Record missing telemetry, incomplete comparisons and any client or stop condition that remains unexercised. Real TEST functional validation remains a separate operator action.
+
+To withdraw the new interface, disable the interactive `uk-aq-luna` entry. Use the prior private runtime for proposals pinned to it. Preserve the shared state, authentication vault, archives and ordinary working trees.
