@@ -18,13 +18,14 @@ from overnight_policy import (PolicyError, clean, integer, keys, load_json, priv
 from overnight_runner import Runner
 from overnight_proposals import propose, summary as proposal_summary
 from overnight_preparation import (
-    Operator, approve_proposal, archive_operation, bind_launched, bind_oscar, capability_review, confirm_local_operation, launch_run, objective_page, preflight,
+    Operator, approve_proposal, bind_launched, bind_oscar, capability_review, confirm_local_operation, launch_run, objective_page, preflight,
     prepare_run, read_object, require_daytime_launch,
     reviewed_objectives,
 )
 from overnight_state import Store, lock, render_report, unique_fields
 from overnight_remote import Operations
 from overnight_usage import aggregate_usage, record_operator_usage, usage_report
+from overnight_toolbox import OPERATIONS as TOOLBOX_OPERATIONS, Toolbox
 from overnight_review import Approval, METHODS as REVIEW_METHODS, receipt as review_receipt, request_review
 
 
@@ -283,8 +284,15 @@ def parser():
         archive.set_defaults(command=f"archive-{action}")
         archive.add_argument("repository")
         archive.add_argument("files", nargs="+")
+        archive.add_argument("--page", type=int, choices=range(1,5), default=1)
         if action == "prepare":
             archive.add_argument("--expected", type=Path, help="JSON object of operator-reviewed pre-change digests")
+
+    for name, description in TOOLBOX_OPERATIONS.items():
+        if name.startswith("archive_"):
+            continue
+        command = commands.add_parser(name.replace("_", "-"), help=description)
+        command.add_argument("--request", type=Path, help="JSON request with the local MCP tool fields")
     for name in ("daytime-report", "daytime-diff", "usage", "usage-record"):
         command = commands.add_parser(name)
         command.add_argument("run")
@@ -426,13 +434,21 @@ def main():
         elif args.command.startswith("archive-"):
             expected_file = getattr(args, "expected", None)
             expected = read_object(expected_file, private=False, limit=16_384) if expected_file else None
-            result = archive_operation(store, Operator(args.operator), args.repository, args.files,
-                                       args.command.removeprefix("archive-"), expected)
+            result = Toolbox(store, Operator(args.operator)).call(args.command.replace("-", "_"), {
+                "repository": args.repository, "files": args.files, "expected": expected, "page": args.page})
             json_output(result)
             failed = {"blocked", "uncertain"}
             if args.command == "archive-verify":
                 failed.add("missing")
-            return int(any(item["status"] in failed for item in result["files"]))
+            return int(result["status"] in {"blocked", "busy", "stale", "unavailable", "truncated"} or
+                       any(result.get("counts", {}).get(state, 0) for state in failed))
+        elif args.command.replace("-", "_") in TOOLBOX_OPERATIONS:
+            from overnight_toolbox_args import validate_request
+            name = args.command.replace("-", "_")
+            params = read_object(args.request, private=False, limit=32768) if args.request else {}
+            result = Toolbox(store, Operator(args.operator)).call(name, validate_request(name, params))
+            json_output(result)
+            return int(result["status"] in {"blocked", "busy", "stale", "unavailable"})
         elif args.command == "daytime-report":
             json_output({"implementation": view(store, args.run, "report"), "working_tree": direct_report(store, args.run)})
         elif args.command == "daytime-diff":

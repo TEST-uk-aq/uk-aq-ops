@@ -21,9 +21,11 @@ from pydantic import AfterValidator, Field, StringConstraints, ValidationError
 from overnight import view
 from overnight_checkout import MAX_PATHS, direct_diff, direct_report
 from overnight_policy import PolicyError, clean, keys, private_dir, slug
-from overnight_preparation import Operator, archive_operation, prepare_run, private_path, read_object
+from overnight_preparation import Operator, prepare_run, private_path, read_object
 from overnight_state import Store
 from overnight_usage import aggregate_usage, usage_report
+from overnight_toolbox import OPERATIONS, Toolbox
+from overnight_toolbox_args import SCHEMAS
 from oscar_mcp import (Arguments, Effort, FreeFormSelection, Name, Percentage, ProposalId, TemplateSelection,
                        TOOL_OUTPUT_BYTES, Tool, encode_json, london_deadline, serve_tunnel_stdio)
 from oscar_mcp_output import project
@@ -74,15 +76,6 @@ class UsageWindow(Job):
     date: Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 
 
-class Archive(Arguments):
-    repository: Name
-    files: Annotated[list[FilePath], Field(min_length=1, max_length=MAX_PATHS)]
-
-
-class ArchivePrepare(Archive):
-    expected: Annotated[dict[FilePath, Digest], Field(max_length=MAX_PATHS)] = Field(default_factory=dict)
-
-
 TOOLS = {
     "prepare_daytime": Tool(Prepare, "Prepare a bounded, inert direct TEST proposal. The operator approves and launches locally.", write=True),
     "job_status": Tool(Job, "Read status for the exact locally bound job.", idempotent=True),
@@ -91,11 +84,8 @@ TOOLS = {
                      idempotent=True),
     "job_usage": Tool(Job, "Read per-job and per-objective usage and coverage.", idempotent=True),
     "job_usage_window": Tool(UsageWindow, "Read daily or weekly usage attributable to this job.", idempotent=True),
-    "archive_status": Tool(Archive, "Inspect the dated archive status of exact registered TEST source files.", idempotent=True),
-    "archive_prepare": Tool(ArchivePrepare, "Create missing required first-copy archives within the reviewed TEST scope.",
-                            write=True, idempotent=True),
-    "archive_verify": Tool(Archive, "Verify archive identity and distinguish receipt-backed preservation from current equality.",
-                           idempotent=True),
+    **{name: Tool(SCHEMAS[name], description, write=name == "archive_prepare", idempotent=True)
+       for name, description in OPERATIONS.items()},
 }
 
 
@@ -147,9 +137,8 @@ class Binding:
                 request = {**params["request"], "profile": "daytime"}
                 draft = prepare_run(store, Operator(self.operator), request, manager_client=self.client)
                 return self.approval(draft)
-            if name.startswith("archive_"):
-                return archive_operation(store, Operator(self.operator), params["repository"], params["files"],
-                                         name.removeprefix("archive_"), params.get("expected"))
+            if name in OPERATIONS:
+                return Toolbox(store, Operator(self.operator), job_resolver=self.job).call(name, params)
             job = self.job(store, params["job"])
             run_id = job["run"]
             if run_id is None or not store.one(
@@ -209,7 +198,7 @@ async def serve(binding):
         return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=message)])
 
     server = Server(SERVER_NAME, version="1.0.0", on_list_tools=list_tools, on_call_tool=call_tool,
-                    instructions="Local TEST job and archive access. The operator reviews and launches exact proposals in Terminal. "
+                    instructions="Local deterministic development evidence and TEST job access. The operator reviews and launches exact proposals in Terminal. "
                                  "Leave the reserved checkout to Luna until its invocation exits.")
     await serve_tunnel_stdio(server)
 

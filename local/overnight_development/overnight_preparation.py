@@ -349,7 +349,7 @@ def management_window(operator, manifest, now):
 
 
 @contextmanager
-def record_invocation(root, action, *, failure_code=lambda _: 1):
+def record_invocation(root, action, *, failure_code=lambda _: 1, mirror=True):
     directory = root / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{action}_{uuid4().hex[:8]}"
     directory.mkdir(mode=0o700)
     started, monotonic = time.time(), time.monotonic()
@@ -363,7 +363,8 @@ def record_invocation(root, action, *, failure_code=lambda _: 1):
                 handle.write(entry + "\n")
             except OSError:
                 print("Warning: unable to append preparation log", file=sys.stderr, flush=True)
-            print(entry, file=sys.stderr, flush=True)
+            if mirror:
+                print(entry, file=sys.stderr, flush=True)
 
         def heartbeat():
             while not done.wait(15):
@@ -396,10 +397,10 @@ def record_invocation(root, action, *, failure_code=lambda _: 1):
             log(f"Finished {action} exit={code} elapsed={elapsed}s report={directory / 'report.json'}")
 
 
-def archive_operation(store, operator, repository, files, action, expected=None):
-    with record_invocation(store.root, f"archive-{action}") as (log, _, progress):
+def archive_operation(store, operator, repository, files, action, expected=None, *, mirror=True, **scope):
+    with record_invocation(store.root, f"archive-{action}", mirror=mirror) as (log, _, progress):
         progress(f"Checking {len(files)} explicit local TEST archive path(s)")
-        result = standalone_archive(store, operator, repository, files, action, expected)
+        result = standalone_archive(store, operator, repository, files, action, expected, **scope)
         log.update(result)
         return result
 

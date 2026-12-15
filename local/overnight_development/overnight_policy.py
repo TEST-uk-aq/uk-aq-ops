@@ -414,6 +414,11 @@ def overnight_auth_home():
     return path
 
 
+def validate_test_owner(owner):
+    if not slug(owner).casefold().startswith("test-"):
+        raise PolicyError("Configure the separately named TEST GitHub owner")
+
+
 def validate_config(config, root, *, fill_tool_hashes=False):
     keys(config, ("version", "codex_binary", "codex_home", "repositories_root", "test_owner", "docs_repo"),
          ("git_credentials", "git_author", "authority", "docs_checkout", "tool_profiles", "tools_root",
@@ -445,9 +450,7 @@ def validate_config(config, root, *, fill_tool_hashes=False):
     if not binary.is_file() or not os.access(binary, os.X_OK) or is_within(binary, runtime) or is_within(binary, repos):
         raise PolicyError("Use a trusted installed Codex binary outside the managed trees")
     config["codex_binary"] = str(binary)
-    slug(config["test_owner"])
-    if not config["test_owner"].casefold().startswith("test-"):
-        raise PolicyError("Configure the separately named TEST GitHub owner")
+    validate_test_owner(config["test_owner"])
     slug(config["docs_repo"])
     for field in ("git_credentials", "authority"):
         if config.get(field):
@@ -514,6 +517,30 @@ def eligible_local_baselines(manifest):
 
 def allows_baseline_advance(manifest):
     return manifest.get("baseline_policy") == LOCAL_PINNED_BASELINE and eligible_local_baselines(manifest)
+
+
+def validate_check_rules(checks, config):
+    if not isinstance(checks, dict) or len(checks) > 20:
+        raise PolicyError("Invalid structural checks")
+    for check, rule in checks.items():
+        slug(check)
+        if "profile" in rule:
+            keys(rule, ("profile", "steps", "timeout"))
+            profile = config.get("tool_profiles", {}).get(rule["profile"])
+            steps = rule["steps"]
+            if not profile or not isinstance(steps, list) or not 1 <= len(steps) <= 12:
+                raise PolicyError("Select an approved tool profile and up to 12 steps")
+            allowed = profile["executables"]
+        else:
+            keys(rule, ("argv", "timeout"))
+            steps = [rule["argv"]]
+            allowed = {"/usr/bin/python3", "/bin/sh", "/bin/bash", "/usr/bin/true", "/usr/bin/false"}
+        for argv in steps:
+            if not isinstance(argv, list) or not argv or argv[0] not in allowed:
+                raise PolicyError("Structural check executable is outside the approved profile")
+            for argument in argv:
+                text(argument, "structural check argument", 4000)
+        integer(rule["timeout"], 1, 180, "structural check timeout")
 
 
 def validate_manifest(manifest, config, root, *, provisional=False):
@@ -642,27 +669,7 @@ def validate_manifest(manifest, config, root, *, provisional=False):
             if "pr" in spec["git"] and "push" not in spec["git"]:
                 raise PolicyError("Pull request permission requires explicit push authority")
         if "checks" in spec:
-            if not isinstance(spec["checks"], dict) or len(spec["checks"]) > 20:
-                raise PolicyError("Invalid structural checks")
-            for check, rule in spec["checks"].items():
-                slug(check)
-                if "profile" in rule:
-                    keys(rule, ("profile", "steps", "timeout"))
-                    profile = config.get("tool_profiles", {}).get(rule["profile"])
-                    steps = rule["steps"]
-                    if not profile or not isinstance(steps, list) or not 1 <= len(steps) <= 12:
-                        raise PolicyError("Select an approved tool profile and up to 12 steps")
-                    allowed = profile["executables"]
-                else:
-                    keys(rule, ("argv", "timeout"))
-                    steps = [rule["argv"]]
-                    allowed = {"/usr/bin/python3", "/bin/sh", "/bin/bash", "/usr/bin/true", "/usr/bin/false"}
-                for argv in steps:
-                    if not isinstance(argv, list) or not argv or argv[0] not in allowed:
-                        raise PolicyError("Structural check executable is outside the approved profile")
-                    for argument in argv:
-                        text(argument, "structural check argument", 4000)
-                integer(rule["timeout"], 1, 180, "structural check timeout")
+            validate_check_rules(spec["checks"], config)
     ops = manifest["operations"]
     if not isinstance(ops, dict) or len(ops) > 20:
         raise PolicyError("Authorise at most 20 named operations")

@@ -1,5 +1,7 @@
 # UK AQ Luna Development Controller
 
+See [the deterministic toolbox runbook](TOOLBOX.md) for standalone local functions and their catalogue.
+
 Sol designs and reviews the change. The controller runs Luna against the approved ordinary TEST checkout and leaves source and archive copies unstaged. Use each previously approved overnight run's pinned installation for that run. Overnight continues to use its isolated candidate workspaces. Keep Oscar's existing service and binding on its reviewed installation.
 
 ## Private installation on the Pro
@@ -9,7 +11,7 @@ After separate operator approval, run from the root of the reviewed TEST Ops che
 ```sh
 umask 077
 luna_src="$(pwd -P)/local/overnight_development"
-luna_dir="$HOME/.local/share/uk-aq-overnight/daytime-2026-12-15"
+luna_dir="$HOME/.local/share/uk-aq-overnight/daytime-toolbox-2026-12-15"
 luna_state="$HOME/.local/state/uk-aq-overnight"
 luna_settings="$HOME/.config/uk-aq-overnight/daytime"
 luna_operator="$luna_settings/operator.json"
@@ -17,10 +19,12 @@ luna_operator="$luna_settings/operator.json"
 test ! -e "$luna_dir" || { printf '%s\n' "Choose a fresh luna_dir"; return 1 2>/dev/null || exit 1; }
 install -d -m 700 "$luna_dir" "$luna_dir/controller" "$luna_settings"
 install -m 600 "$luna_src"/overnight*.py "$luna_src"/oscar_mcp*.py \
-    "$luna_src/oscar_billing.py" "$luna_src/requirements-oscar-mcp.txt" "$luna_dir/controller/"
+    "$luna_src/oscar_billing.py" "$luna_src/requirements-oscar-mcp.txt" \
+    "$luna_src/requirements-toolbox.txt" "$luna_dir/controller/"
 python3.14 -m venv "$luna_dir/venv"
 uv --no-config pip sync --python "$luna_dir/venv/bin/python" --require-hashes \
-    --default-index https://pypi.org/simple "$luna_dir/controller/requirements-oscar-mcp.txt"
+    --default-index https://pypi.org/simple "$luna_dir/controller/requirements-oscar-mcp.txt" \
+    "$luna_dir/controller/requirements-toolbox.txt"
 uv --no-config pip check --python "$luna_dir/venv/bin/python"
 
 luna() {
@@ -75,7 +79,7 @@ Add this block to the interactive Codex `config.toml`, normally `~/.codex/config
 ```toml
 [mcp_servers.uk-aq-luna]
 command = "/usr/bin/env"
-args = ["-i", "/Users/OPERATOR/.local/share/uk-aq-overnight/daytime-2026-12-15/venv/bin/python", "-E", "-s", "-B", "/Users/OPERATOR/.local/share/uk-aq-overnight/daytime-2026-12-15/controller/overnight_manager_mcp.py", "--settings", "/Users/OPERATOR/.config/uk-aq-overnight/daytime/manager.json"]
+args = ["-i", "/Users/OPERATOR/.local/share/uk-aq-overnight/daytime-toolbox-2026-12-15/venv/bin/python", "-E", "-s", "-B", "/Users/OPERATOR/.local/share/uk-aq-overnight/daytime-toolbox-2026-12-15/controller/overnight_manager_mcp.py", "--settings", "/Users/OPERATOR/.config/uk-aq-overnight/daytime/manager.json"]
 startup_timeout_sec = 15
 tool_timeout_sec = 180
 default_tools_approval_mode = "writes"

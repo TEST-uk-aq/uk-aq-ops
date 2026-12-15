@@ -394,14 +394,19 @@ def write_temp(fd, name, data, mode):
         os.fsync(handle.fileno())
 
 
-def standalone_archive(store, operator, repo, files, action, expected=None):
-    entry, local, root, identity = register(operator.catalogue(), operator.controller_config(), repo)
+def standalone_archive(store, operator, repo, files, action, expected=None, *, source=None, tick=lambda: None):
+    if source is None:
+        entry, local, root, identity = register(operator.catalogue(), operator.controller_config(), repo)
+    else:
+        entry, root, identity = source.entry, source.git.root, list(source.git.identity)
+        local = entry["local_checkout"]
     paths = source_paths(files, write=True)
     expected = expected or {}
     keys(expected, (), tuple(paths))
     if any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in expected.values()):
         raise PolicyError("Expected values must be reviewed source SHA-256 digests")
-    if action not in ("status", "prepare", "verify") or action == "prepare" and not local["archive_writes"]:
+    if (action not in ("status", "prepare", "verify") or
+            action == "prepare" and local["archive_writes"] is not True):
         raise PolicyError("The operator has not enabled standalone archive writes here")
     if any(not permitted(relative(name), entry["policy"]["write"]) for name in paths):
         raise PolicyError("Archive source is outside the reviewed write scope")
@@ -411,18 +416,35 @@ def standalone_archive(store, operator, repo, files, action, expected=None):
         raise PolicyError("Archive overrides must be disjoint")
     rows = []
     with checkout_lock(root):
+        if source is not None:
+            source.validate()
         for name in paths:
+            tick()
             try:
-                instructions(root, identity, entry["review"], [name], archive=True)
-                item = (baseline_files(root, identity, [name])[name]
-                        if (archive_eligible(relative(name)) or name in required) and name not in exempt else None)
+                needed = (archive_eligible(relative(name)) or name in required) and name not in exempt
+                before = expected.get(name)
+                clean_baseline = False
+                if source is None:
+                    instructions(root, identity, entry["review"], [name], archive=True)
+                    clean_baseline = needed and not baseline_files(root, identity, [name])[name]["dirty"]
+                else:
+                    source.instructions([name])
+                    if needed:
+                        head, index, work = (source.file(endpoint, name) for endpoint in ("head", "index", "worktree"))
+                        if work.state not in ("present", "missing"):
+                            raise PolicyError("Archive requires reviewed regular TEST source")
+                        clean_baseline = head == index == work
+                        if before is None:
+                            before = work.digest if work.state == "present" else "missing"
                 provenance = ("operator_reviewed_pre_change" if name in expected else
-                              "matches_local_head_and_index" if item and not item["dirty"] else None)
+                              "matches_local_head_and_index" if clean_baseline else None)
                 rows.append(archive_one(store, root, identity, name, action=action, exempt=exempt,
-                                        required=required, provenance=provenance, expected=expected.get(name)))
+                                        required=required, provenance=provenance, expected=before))
             except (PolicyError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
                 rows.append({"path": name, "status": "blocked",
                              "reason": str(exc) if isinstance(exc, PolicyError) else "unsafe_or_unreadable_file"})
+        if source is not None:
+            source.validate()
     return {"repository": repo, "operation": f"archive_{action}", "files": rows}
 
 

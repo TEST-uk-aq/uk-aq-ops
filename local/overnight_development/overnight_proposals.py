@@ -77,7 +77,10 @@ def catalogue_review(config, catalogue, root, *, cache=False):
 
 def resolve_catalogue(store, config, catalogue, *, cache=False):
     config = validate_config(deepcopy(config), store.root, fill_tool_hashes=True)
-    catalogue = catalogue_review(config, deepcopy(catalogue), store.root, cache=cache)
+    catalogue = deepcopy(catalogue)
+    # The local manager's standalone sources and promotion reviews convey no executor authority.
+    catalogue.pop("toolbox", None)
+    catalogue = catalogue_review(config, catalogue, store.root, cache=cache)
     return config, catalogue
 
 

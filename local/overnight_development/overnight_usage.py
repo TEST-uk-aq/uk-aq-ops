@@ -148,18 +148,18 @@ def sample_rows(store, run):
     return observations
 
 
-def turn_entries(store, run):
+def turn_entries(store, run, *, limit=-1):
     # Pick one diagnostic per admitted ordinal. An interrupted process can leave a reserved ordinal with no row.
     return store.rows("""SELECT occurred,message FROM events WHERE id IN (
         SELECT MAX(id) FROM events WHERE run=? AND kind IN ('codex_timing','usage_turn_admitted')
         AND json_valid(message)
         GROUP BY json_extract(message,'$.task'),json_extract(message,'$.turn_number')
-        ) ORDER BY id""", run)
+        ) ORDER BY id LIMIT ?""", run, limit)
 
 
-def turn_measurements(store, run, phase):
+def turn_measurements(store, run, phase, *, limit=-1):
     entries = []
-    for row in turn_entries(store, run):
+    for row in turn_entries(store, run, limit=limit):
         item = json.loads(row["message"])
         tokens = item.get("token_counters")
         # App-server delivers cumulative snapshots without a final usage receipt.
@@ -323,7 +323,7 @@ def usage_report(store, run_id):
             "comparison": comparison, "rate_reference": rate_reference()}
 
 
-def aggregate_usage(store, period, iso_date, *, run_id=None):
+def aggregate_usage(store, period, iso_date, *, run_id=None, by_model=False, tick=lambda: None):
     try:
         day = date.fromisoformat(iso_date)
         if day.isoformat() != iso_date or period not in ("day", "week"):
@@ -341,17 +341,38 @@ def aggregate_usage(store, period, iso_date, *, run_id=None):
         WHERE events.kind IN ('codex_timing','usage_turn_admitted','usage_operator') AND json_valid(events.message) AND
           COALESCE(json_extract(events.message,'$.admitted_at'),json_extract(events.message,'$.at'),events.occurred)>=?
           AND COALESCE(json_extract(events.message,'$.admitted_at'),json_extract(events.message,'$.at'),events.occurred)<?
-          {where}""", lower, upper, *params)
+          {where} ORDER BY runs.id DESC LIMIT ?""", lower, upper, *params, 51 if by_model else -1)
     phases = {phase: [] for phase in PHASES}
+    models = {}
     accounted_runs = set()
-    for row in runs:
+    truncated = by_model and len(runs) > 50
+    for row in runs[:50] if by_model else runs:
+        tick()
         phase = json.loads(row["manifest"]).get("usage_phase", "implementation")
-        entries = turn_measurements(store, row["id"], phase) + manual_records(store, row["id"])
+        turns = turn_measurements(store, row["id"], phase, limit=1001 if by_model else -1)
+        truncated |= by_model and len(turns) > 1000
+        entries = (turns[:1000] if by_model else turns) + manual_records(store, row["id"])
         for item in entries:
             if item["phase"] in phases and lower <= item["at"] < upper:
                 phases[item["phase"]].append(item)
                 accounted_runs.add(row["id"])
-    return {"period": period, "from_london": start.isoformat(), "until_london": end.isoformat(),
+                if by_model:
+                    reported = item.get("reported", {}).get("model")
+                    model = reported if isinstance(reported, str) and not contains_secret(reported) else "unknown"
+                    models.setdefault((model, item["phase"]), []).append(item)
+    report = {"period": period, "from_london": start.isoformat(), "until_london": end.isoformat(),
             "allocation": "By turn admission or operator phase completion. Only recorded work is included.",
             "included_runs": len(accounted_runs), "phases": {key: total_measurements(items) for key, items in phases.items()},
             "rate_reference": rate_reference()}
+    if by_model:
+        groups = sorted(models.items())
+        report.update(by_model_phase=[{"model": model, "phase": phase, **total_measurements(items)}
+                                      for (model, phase), items in groups[:20]],
+                      coverage="truncated" if truncated or len(groups)>20 else "recorded_work",
+                      model_phase_groups_omitted=max(0,len(groups)-20))
+        if truncated:
+            # The retained groups are observed subtotals when the bounded ledger is incomplete.
+            for row in [*report["phases"].values(),*report["by_model_phase"]]:
+                if row["coverage"]=="complete":
+                    row.update(coverage="partial", equivalent_credits=None)
+    return report
