@@ -1390,7 +1390,7 @@ class Runner:
                 raise PolicyError("Experiment already has a committed candidate; retain or revert it before editing")
             content = action.get("content")
             if kind != "delete" and not isinstance(content, str):
-                raise PolicyError("write requires replacement UTF-8 content")
+                raise PolicyError(f"{kind} requires replacement UTF-8 content in the content field")
             if kind == "edit":
                 result = work.edit(action.get("path"), action.get("find"), content, action.get("expected"))
             else:
