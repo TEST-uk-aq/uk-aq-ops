@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from overnight_policy import (LONDON, REVISION, PolicyError, canonical, clean, contains_secret, content_digest,
                               fingerprint, integer, keys, private_dir, relative, slug)
-from overnight_isolation import daytime_container
+from overnight_isolation import daytime_container, native_command
 from overnight_remote import AUTHORITY_MARKER
 from overnight_state import lock
 from overnight_workspace import MAX_FILE, Workspace, archive_eligible, permitted, safe_name
@@ -822,7 +822,9 @@ class DirectWorkspace(Workspace):
             return {"status": "confirmed", "exit_code": 0, "elapsed_ms": round((time.monotonic() - started) * 1000),
                     "input_sha256": fingerprint([self.direct["head"], self.direct["index"], self.candidate_hash()]),
                     "coverage": "reviewed source journal", "untrusted_data": result}
-        if rule["image"] is None:
+        native = authority.get("native")
+        image = rule.get("image")
+        if not native and not image:
             raise PolicyError("Only verified Git inspection is enabled for this repository")
         selectors = request.get("inputs")
         if not isinstance(selectors, list) or not 1 <= len(selectors) <= 60:
@@ -866,8 +868,11 @@ class DirectWorkspace(Workspace):
             seconds = min(seconds, int(self.run["deadline"] - time.time()))
             if seconds <= 0:
                 raise PolicyError("Insufficient time before the run deadline for local execution")
-            result = daytime_container(export, root / "client", authority["container"], rule["image"],
-                                        argv, seconds, tick=self.tick)
+            if native:
+                result = native_command(export, root / "scratch", native, argv, seconds, tick=self.tick)
+            else:
+                result = daytime_container(export, root / "client", authority["container"], image,
+                                            argv, seconds, tick=self.tick)
             self.reconcile()
             if identity != self.input_digest(self.inputs(selected)):
                 raise PolicyError("Local execution inputs changed during the command")
@@ -875,14 +880,16 @@ class DirectWorkspace(Workspace):
         if result["exit_code"] in (126, 127):
             result["status"] = "missing_or_inaccessible_executable"
         screen = output.decode("utf-8", errors="replace")
-        if len(output) > 8192:
+        limited = result.pop("output_limited", False) or len(output) > 8192
+        if limited:
             screen = "[withheld: command exceeded the output capture limit]"
         elif contains_secret(screen):
             screen = "[withheld: probable credential]"
         return {**result, "input_sha256": identity,
                 "coverage": {"input_files": len(inputs), "input_bytes": sum(len(body) for _, body, _ in inputs),
-                             "scope": "screened source export", "image": rule["image"]},
-                "output_truncated": len(output) > 4000,
+                             "scope": "screened source export", "backend": "native" if native else "docker",
+                             **({"image": image} if image else {})},
+                "output_truncated": limited or len(output) > 4000,
                 "untrusted_output": clean(screen, 4000)}
 
     def search(self, query):

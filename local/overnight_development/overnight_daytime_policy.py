@@ -14,13 +14,17 @@ import re
 import time
 
 from overnight_policy import (PolicyError, canonical, contains_secret, evidence_profile, file_hash, fingerprint,
-                              integer, keys, overnight_auth_home, private_dir, private_file, relative, slug,
+                              integer, is_within, keys, overnight_auth_home, private_dir, private_file, relative, slug,
                               text, validate_check_rules, validate_config)
 from overnight_state import lock, unique_fields, write_atomic
 
 
 # Bump when daytime isolation, protected-path or source/broker semantics materially change.
-SECURITY_BOUNDARY_VERSION = 2
+SECURITY_BOUNDARY_VERSION = 3
+NATIVE_DEPENDENCY_PREFIXES = tuple(Path(path) for path in (
+    "/opt/local/lib", "/opt/homebrew/Cellar", "/opt/homebrew/lib",
+    "/usr/local/Cellar", "/usr/local/lib", "/Library/Developer/CommandLineTools/Library/Frameworks",
+))
 EXTENSIONS = {"read_only_evidence", "local_execution"}
 
 
@@ -122,12 +126,77 @@ def validate(policy):
 
 
 def validate_local_execution(rule):
-    keys(rule, ("image", "max_calls", "timeout"))
-    image = rule["image"]
-    if image is not None and (not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image)):
-        raise PolicyError("Pin the complete local Linux image ID, or select inspection only with null")
+    if isinstance(rule, dict) and rule.get("backend") == "native":
+        keys(rule, ("backend", "tool_profile", "read_roots", "max_calls", "timeout"))
+        if rule["tool_profile"] is not None:
+            slug(rule["tool_profile"])
+        roots = rule["read_roots"]
+        if not isinstance(roots, list) or len(roots) > 16:
+            raise PolicyError("Select up to 16 reviewed native dependency directories")
+        for path in roots:
+            text(path, "native dependency directory", 500)
+            if not Path(path).is_absolute() or any(ord(char) < 32 for char in path) or contains_secret(path):
+                raise PolicyError("Select absolute screened native dependency paths")
+        if len(set(roots)) != len(roots):
+            raise PolicyError("Native dependency directories must be distinct")
+    else:
+        keys(rule, ("image", "max_calls", "timeout"))
+        image = rule["image"]
+        if image is not None and (not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image)):
+            raise PolicyError("Pin the complete local Linux image ID, or select inspection only with null")
     integer(rule["max_calls"], 1, 20, "local execution calls per job")
     integer(rule["timeout"], 1, 120, "local execution seconds")
+
+
+def native_binding(store_root, config, rule, private_paths=()):
+    from fnmatch import fnmatchcase
+    import stat
+    from overnight_isolation import (NATIVE_BOOTSTRAP, NATIVE_CODEX_VERSION, NATIVE_DENIED_NAMES, NATIVE_OUTPUT_LIMIT,
+                                     NATIVE_PROFILE, NATIVE_PROFILE_VERSION, NATIVE_SHELLS)
+
+    binary = Path(config["codex_binary"])
+    profile_name = rule["tool_profile"]
+    profile = config.get("tool_profiles", {}).get(profile_name) if profile_name else {"executables": {}, "assets": []}
+    if profile is None or set(profile["executables"]) & (NATIVE_SHELLS.keys() | {"git"}):
+        raise PolicyError("Select a reviewed native tool profile with no reserved aliases")
+    executables = dict(NATIVE_SHELLS)
+    tools = {}
+    for name, item in profile["executables"].items():
+        if Path(item["resolved"]).stat().st_mode & (stat.S_ISUID | stat.S_ISGID):
+            raise PolicyError("Native tools must run without set-id privileges")
+        executables[name] = item["resolved"]
+        tools["tool-" + name] = item
+    tools.update({f"asset-{index}": item for index, item in enumerate(profile["assets"])})
+    roots = {}
+    for raw in rule["read_roots"]:
+        path = Path(raw)
+        if path.resolve(strict=True) != path or not path.is_dir() or not any(
+                path != prefix and is_within(path, prefix) for prefix in NATIVE_DEPENDENCY_PREFIXES):
+            raise PolicyError("Use canonical subdirectories of reviewed native package installations")
+        info = path.stat()
+        if info.st_uid not in {0, os.getuid()} or info.st_mode & 0o022:
+            raise PolicyError("Native dependency directories must be owner-controlled")
+        roots[str(path)] = [info.st_dev, info.st_ino, info.st_mode]
+    home = Path.home().resolve()
+    private = sorted({str(path) for path in private_paths})
+    if any(not Path(path).is_absolute() or any(ord(char) < 32 for char in path) for path in private):
+        raise PolicyError("Invalid private native profile exclusions")
+    deny = {*private, str(store_root), config["codex_home"], config["repositories_root"], str(overnight_auth_home()),
+            *(str(home / name) for name in (".codex", ".config", ".ssh", ".aws", ".gnupg", "Library/Keychains")),
+            "/private/tmp", "/private/var/tmp", "/private/var/run", "/usr/bin/sudo", "/usr/bin/su", "/usr/bin/newgrp",
+            "/usr/bin/login", "/usr/bin/crontab", "/usr/bin/at"}
+    files = sorted({item[key] for item in tools.values() for key in ("path", "resolved")})
+    if (any(is_within(Path(path), Path(parent)) for path in [*files, *roots] for parent in deny)
+            or any(fnmatchcase(part.casefold(), pattern) for path in [*files, *roots]
+                   for part in Path(path).parts for pattern in NATIVE_DENIED_NAMES)
+            or any((parent / ".git").exists() for path in [*files, *roots] for parent in Path(path).parents)):
+        raise PolicyError("Native dependencies overlap a checkout or protected controller or credential paths")
+    return {"version": NATIVE_PROFILE_VERSION, "profile": NATIVE_PROFILE, "codex_version": NATIVE_CODEX_VERSION,
+            "binary": str(binary), "binary_sha256": file_hash(binary),
+            "executables": executables, "tools": tools, "files": files, "read_roots": roots, "deny": sorted(deny), "private_paths": private,
+            "profile_semantics": {"root": "deny", "minimal": "read", "source": "read", "scratch": "write",
+                                  "network": False, "denied_names": list(NATIVE_DENIED_NAMES),
+                                  "bootstrap_sha256": fingerprint(NATIVE_BOOTSTRAP), "output_bytes": NATIVE_OUTPUT_LIMIT}}
 
 
 def reviewed_evidence(store, config, catalogue, policy):
@@ -168,11 +237,14 @@ def public_evidence(operations):
 
 
 def capabilities_for(boundary, repo):
-    if boundary["version"] < SECURITY_BOUNDARY_VERSION:
+    if boundary["version"] == 1:
         return None, {}
-    return {"version": boundary["version"], "local_execution": boundary["local_execution"].get(repo),
-            "container": boundary["container"] if boundary["local_execution"].get(repo, {}).get("image") else None}, {
-        name: op for name, op in boundary["read_only_evidence"].items() if op["repo"] == repo}
+    local = boundary["local_execution"].get(repo)
+    capabilities = {"version": boundary["version"], "local_execution": local,
+                    "container": boundary["container"] if local and local.get("image") else None}
+    if boundary["version"] == SECURITY_BOUNDARY_VERSION:
+        capabilities["native"] = boundary["native"].get(repo)
+    return capabilities, {name: op for name, op in boundary["read_only_evidence"].items() if op["repo"] == repo}
 
 
 def marker(store):
@@ -203,6 +275,8 @@ def security_boundary(store, operator, policy):
     catalogue = operator.catalogue()
     tools = {rule["profile"] for repo in policy["repositories"]
              for rule in catalogue["repositories"][repo].get("daytime_checks", {}).values() if "profile" in rule}
+    native_rules = {repo: rule for repo, rule in policy.get("local_execution", {}).items() if rule.get("backend") == "native"}
+    tools.update(rule["tool_profile"] for rule in native_rules.values() if rule["tool_profile"])
     config["tool_profiles"] = {name: config.get("tool_profiles", {})[name] for name in tools}
     validate_config(config, store.root, fill_tool_hashes=True)
     if config["action_delivery"] != "structured_only":
@@ -233,7 +307,7 @@ def security_boundary(store, operator, policy):
     state_info = store.root.stat()
     extended = EXTENSIONS <= policy.keys()
     boundary = {
-        "version": SECURITY_BOUNDARY_VERSION if extended else 1, "environment": "TEST", "test_owner": config["test_owner"],
+        "version": SECURITY_BOUNDARY_VERSION if native_rules else 2 if extended else 1, "environment": "TEST", "test_owner": config["test_owner"],
         "repositories": repositories,
         "system_docs": [config["docs_repo"], str(docs), docs_identity],
         "executor": {"profile": "full-controller", "uid": os.getuid(), "state": str(store.root),
@@ -255,10 +329,17 @@ def security_boundary(store, operator, policy):
         from overnight_isolation import daytime_container_binding
 
         local = policy["local_execution"]
-        container = daytime_container_binding() if any(rule["image"] for rule in local.values()) else None
+        container = daytime_container_binding() if any(rule.get("image") for rule in local.values()) else None
         reads = reviewed_evidence(store, config, catalogue, policy)
         boundary.update(read_only_evidence=reads, local_execution=local, container=container)
-        boundary["broker"].update(operations=sorted(reads), shell=container is not None)
+        boundary["broker"].update(operations=sorted(reads), shell=container is not None or bool(native_rules))
+    if native_rules:
+        private = [operator.path, operator.config_path, operator.catalogue_path, operator.review_path, operator.daytime_policy]
+        private.extend(entry["path"] for entry in operator.history.values())
+        if operator.oscar:
+            private.append(Path(operator.oscar["settings"]).expanduser())
+        boundary["native"] = {repo: native_binding(store.root, config, rule, private)
+                              for repo, rule in native_rules.items()}
     return boundary
 
 
@@ -278,7 +359,8 @@ def policy_review(store, operator):
             "test_owner": boundary["test_owner"], "repositories": boundary["repositories"],
             "broker": boundary["broker"],
             "read_only_evidence": public_evidence(boundary.get("read_only_evidence", {})),
-            "local_execution": boundary.get("local_execution", {})}
+            "local_execution": boundary.get("local_execution", {}),
+            "native_commands": {repo: sorted(binding["executables"]) for repo, binding in boundary.get("native", {}).items()}}
 
 
 def current(store, operator):
@@ -319,6 +401,8 @@ def status(store, operator, *, client=None, transport=None, repository=None):
         if capabilities is not None:
             state["standing_evidence"] = public_evidence(operations)
             state["local_execution"] = capabilities["local_execution"]
+            if capabilities.get("native"):
+                state["native_commands"] = sorted(capabilities["native"]["executables"])
     return state
 
 
@@ -349,8 +433,13 @@ def activate(store, operator, digest):
             if boundary.get("container"):
                 from overnight_isolation import verify_daytime_container
 
-                for image in sorted({rule["image"] for rule in boundary["local_execution"].values() if rule["image"]}):
+                for image in sorted({rule["image"] for rule in boundary["local_execution"].values() if rule.get("image")}):
                     verify_daytime_container(store.root, boundary["container"], image)
+            if boundary.get("native"):
+                from overnight_isolation import verify_native_command
+
+                # All native profiles share the same helper and containment semantics.
+                verify_native_command(store.root, next(iter(boundary["native"].values())))
         confirm_local_operation("Activate bounded daytime TEST policy", policy["id"], digest)
         if _private_json(operator.daytime_policy)[1] != actual or (
                 boundary is not None and security_boundary(store, operator, policy) != boundary):

@@ -678,14 +678,24 @@ class Runner:
         if self.local_execution:
             details["local_execution"] = {"max_seconds": self.local_execution["timeout"],
                                           "max_calls": self.local_execution["max_calls"],
-                                          "script_image": self.local_execution["image"]}
+                                          "script_image": self.local_execution.get("image")}
+            native = self.daytime_capabilities.get("native")
+            if native:
+                details["local_execution"]["native_commands"] = sorted(native["executables"])
             details["local_execution_instructions"] = (
                 'Use local_exec with the query field set to a JSON object with argv. '
                 'For Git inspection use ["git","status"] or ["git","diff","path", "page"]. '
                 'For scripts supply an argv vector, inputs from the approved repository (paths or prefixes), '
-                'and optional seconds. Script execution needs the reviewed offline image. Source is read-only '
-                'at /work and /scratch is disposable. Use the controlled edit broker for source changes. '
+                'and optional seconds. Use the controlled edit broker for source changes. '
                 'Treat output as observations. These checks do not satisfy named structural checks or remote acceptance.')
+            if native:
+                details["local_execution_instructions"] += (
+                    " Use a listed native alias and write outputs to TMPDIR. The source working directory is read-only. "
+                    "Native commands are single-process. Subprocesses, pipelines and background jobs are unavailable.")
+            elif self.local_execution.get("image"):
+                details["local_execution_instructions"] += " The reviewed offline image uses /work and /scratch."
+            else:
+                details["local_execution_instructions"] += " This repository permits Git inspection only."
         evidence = {name: {**{k: op["scope"][k] for k in ("provider", "kinds")}, "resource": op["resource"]}
                     for name, op in self.run["manifest"]["operations"].items()
                     if op["repo"] == task["repo"] and op["class"] == "evidence"

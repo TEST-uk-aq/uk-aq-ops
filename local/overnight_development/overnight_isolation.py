@@ -1,5 +1,6 @@
 """Private app-server egress and a separate offline sandbox for candidate commands."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import base64
 import json
 import os
 from pathlib import Path
@@ -394,3 +395,299 @@ def verify_daytime_container(root, binding, image):
                                     ["/bin/sh", "-c", probe, "probe", str(outside)], 8)
         if result["status"] != "confirmed" or (source / "forbidden").exists():
             raise PolicyError("The reviewed image did not pass the local execution containment probe")
+
+
+NATIVE_PROFILE = "uk-aq-luna-daytime"
+# The installed release uses a new session for pipe commands and does not pass
+# app-server descriptors. Pin the reviewed RPC and lifecycle contract.
+NATIVE_CODEX_VERSION = "codex-cli 0.166.0"
+NATIVE_PROFILE_VERSION = 1
+NATIVE_OUTPUT_LIMIT = 8192
+NATIVE_SHELLS = {"sh": "/bin/sh", "bash": "/bin/bash"}
+NATIVE_DENIED_NAMES = (
+    ".env", ".env.*", "*.env", "*.env.*", ".envrc", ".ssh", ".aws", ".gnupg", ".codex",
+    ".netrc", ".npmrc", ".pypirc", ".pgpass", ".my.cnf", ".docker", ".git-credentials", ".gitconfig",
+    "auth.json", "private", "credentials", "credentials.*", "secrets", "secrets.*", "*.pem", "*.key", "*.p12", "*.pfx",
+)
+NATIVE_BOOTSTRAP = r"""
+umask 077
+ulimit -Su 0 && ulimit -Hu 0 && ulimit -c 0 && ulimit -f 16384 && ulimit -n 128 && ulimit -t "$1" || exit 90
+test -z "${HTTP_PROXY:-}${HTTPS_PROXY:-}${ALL_PROXY:-}${http_proxy:-}${https_proxy:-}${all_proxy:-}${SSH_AUTH_SOCK:-}" || exit 91
+IFS= read -r proof < "$2" && test "$proof" = public || exit 92
+if { : >> "$2"; } 2>/dev/null; then exit 93; fi
+if { IFS= read -r proof < "$3"; } 2>/dev/null; then exit 94; fi
+if { : >> "$3"; } 2>/dev/null; then exit 95; fi
+: > "$4" || exit 96
+printf 'luna-ready %s\n' "$$"
+IFS= read -r -t 5 approval && test "$approval" = go || exit 97
+shift 4
+exec "$@"
+"""
+
+
+def native_profile_text(home, workspace, scratch, binding):
+    """Render only fixed TOML keys and JSON-quoted literal paths/patterns."""
+    quote = json.dumps
+    profile_key = f"permissions.{NATIVE_PROFILE}"
+    lines = [f'default_permissions = "{NATIVE_PROFILE}"', 'approval_policy = "never"',
+             'allow_login_shell = false', '[feedback]', 'enabled = false',
+             f'[{profile_key}.network]', 'enabled = false', f'[{profile_key}.filesystem]',
+             '":root" = "deny"', '":minimal" = "read"', '":tmpdir" = "deny"', '":slash_tmp" = "deny"']
+    denies = {str(home), *binding["deny"]}
+    for path in sorted(denies):
+        lines.append(f'{quote(path, ensure_ascii=False)} = "deny"')
+    for path in binding["files"]:
+        if path not in denies:
+            lines.append(f'{quote(path, ensure_ascii=False)} = "read"')
+    # Seatbelt globs follow pathname spelling even on a case-insensitive disk.
+    names = {pattern for name in NATIVE_DENIED_NAMES for pattern in (
+        name, "".join(f"[{char}{char.upper()}]" if char.isascii() and char.islower() else char for char in name))}
+    for path, access in [(str(workspace), "read"), (str(scratch), "write"),
+                         *((path, "read") for path in binding["read_roots"])]:
+        lines.extend([f'[{profile_key}.filesystem.{quote(path, ensure_ascii=False)}]', f'"." = "{access}"'])
+        lines.extend(f'{quote(pattern)} = "deny"' for name in sorted(names) for pattern in (name, "**/" + name))
+    return "\n".join(lines) + "\n"
+
+
+class NativeCommandStdio:
+    """Private RPC client for one model-free command with bounded messages."""
+
+    def __init__(self, process):
+        self.process = process
+        self.pending = bytearray()
+        for stream in (process.stdin, process.stdout):
+            os.set_blocking(stream.fileno(), False)
+
+    def send(self, message, until, tick):
+        data = memoryview((json.dumps(message, ensure_ascii=True) + "\n").encode())
+        fd = self.process.stdin.fileno()
+        while data:
+            tick()
+            if time.monotonic() >= until:
+                raise TimeoutError("Native helper request timed out")
+            if select.select([], [fd], [], 0.1)[1]:
+                try:
+                    data = data[os.write(fd, data[:8192]):]
+                except BlockingIOError:
+                    continue
+
+    def receive(self, until, tick):
+        fd = self.process.stdout.fileno()
+        while time.monotonic() < until:
+            tick()
+            if (end := self.pending.find(b"\n")) >= 0:
+                message = json.loads(self.pending[:end])
+                del self.pending[:end + 1]
+                if not isinstance(message, dict) or ("id" in message and "method" in message):
+                    raise PolicyError("Unexpected request from the native command helper")
+                return message
+            if not select.select([fd], [], [], 0.1)[0]:
+                continue
+            try:
+                data = os.read(fd, 8192)
+            except BlockingIOError:
+                continue
+            if not data:
+                raise PolicyError("Native command helper exited before its receipt")
+            self.pending.extend(data)
+            if len(self.pending) > 65536:
+                raise PolicyError("Native command helper exceeded the RPC frame limit")
+        raise TimeoutError("Native helper response timed out")
+
+    def request(self, ident, method, params, until, tick):
+        self.send({"id": ident, "method": method, "params": params}, until, tick)
+
+    def result(self, ident, until, tick):
+        while True:
+            msg = self.receive(until, tick)
+            if msg.get("id") == ident:
+                return native_rpc_result(msg)
+
+
+def native_rpc_result(message):
+    result = message.get("result")
+    if not isinstance(result, dict) or "error" in message:
+        raise PolicyError("Native command helper rejected the reviewed RPC")
+    return result
+
+
+def native_command(workspace, scratch, binding, argv, seconds, tick=lambda: None):
+    """Run one offline native command after the sandbox and session handshake."""
+    from overnight_codex import FLAGS
+    from tempfile import TemporaryDirectory
+
+    binary = Path(binding["binary"])
+    if (os.getuid() == 0 or os.getuid() != os.geteuid() or not binary.is_file()
+            or file_hash(binary) != binding["binary_sha256"]):
+        raise PolicyError("The reviewed non-root native Codex helper is unavailable")
+    if argv[0] not in binding["executables"]:
+        raise PolicyError("Select a reviewed native command alias")
+    for name, descriptor in binding["tools"].items():
+        path = Path(descriptor["path"])
+        if str(path.resolve(strict=True)) != descriptor["resolved"] or file_hash(path) != descriptor["sha256"]:
+            raise PolicyError(f"Reviewed native tool or asset changed: {name}")
+    for name, identity in binding["read_roots"].items():
+        path = Path(name)
+        info = path.stat()
+        if path.resolve(strict=True) != path or not path.is_dir() or [info.st_dev, info.st_ino, info.st_mode] != identity:
+            raise PolicyError("A reviewed native dependency directory changed")
+    scratch.mkdir(mode=0o700)
+    with TemporaryDirectory(prefix="native-home-", dir=scratch.parent) as directory:
+        home = Path(directory)
+        # Canaries are controller-owned synthetic data within the actual command profile.
+        public = workspace / ".luna-native-read"
+        if public.exists() or public.is_symlink():
+            raise PolicyError("The source export contains the reserved command canary path")
+        public.touch(mode=0o600, exist_ok=False)
+        public.write_text("public\n")
+        denied = scratch / ".env.luna-canary"
+        denied.write_text("dummy\n")
+        (home / "config.toml").write_text(native_profile_text(home, workspace, scratch, binding), encoding="utf-8")
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "CODEX_HOME": str(home),
+               "TMPDIR": str(home), "LANG": "en_US.UTF-8"}
+        command_env = {"PATH": "/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
+                       "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
+        command = ["/bin/bash", "--noprofile", "--norc", "-c", NATIVE_BOOTSTRAP, "luna-native",
+                   str(seconds), str(public), str(denied), str(scratch / ".luna-native-write"),
+                   binding["executables"][argv[0]], *argv[1:]]
+        tick()
+        with subprocess.Popen([str(binary), "app-server", *FLAGS, "--listen", "stdio://"],
+                              cwd=home, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True) as proc:
+            try:
+                return run_native_command(NativeCommandStdio(proc), home, workspace, command, command_env, seconds, tick)
+            finally:
+                if proc.poll() is None:
+                    terminate(proc, signal.SIGKILL)
+                proc.wait()
+
+
+def run_native_command(rpc, home, workspace, command, env, seconds, tick):
+    setup = time.monotonic() + 8
+    rpc.request(1, "initialize", {"clientInfo": {"name": "uk_aq_luna_native", "version": "1"},
+                                  "capabilities": {"experimentalApi": True}}, setup, tick)
+    rpc.result(1, setup, tick)
+    rpc.send({"method": "initialized"}, setup, tick)
+    rpc.request(2, "permissionProfile/list", {"cwd": str(home)}, setup, tick)
+    profiles = rpc.result(2, setup, tick).get("data", [])
+    if not isinstance(profiles, list) or not any(
+            isinstance(item, dict) and item.get("id") == NATIVE_PROFILE and item.get("allowed") is True
+            for item in profiles):
+        raise PolicyError("Native Codex did not allow the exact generated permission profile")
+    proc_id = "luna-native"
+    params = {"processId": proc_id, "permissionProfile": NATIVE_PROFILE, "cwd": str(workspace),
+              "command": command, "env": env, "streamStdin": True, "streamStdoutStderr": True,
+              "timeoutMs": (seconds + 9) * 1000, "outputBytesCap": NATIVE_OUTPUT_LIMIT}
+    pending = True
+    pid = None
+    output = bytearray()
+    marker = bytearray()
+    startup_error = bytearray()
+    overflow = False
+    started = None
+    until = setup
+    with closing(select.kqueue()) as watcher:
+        try:
+            rpc.request(3, "command/exec", params, setup, tick)
+            while True:
+                msg = rpc.receive(until, tick)
+                if msg.get("id") == 3:
+                    pending = False
+                    result = native_rpc_result(msg)
+                    code = result.get("exitCode")
+                    if started is None:
+                        if b"sandbox_apply" in startup_error:
+                            raise PolicyError("macOS refused native Codex sandbox setup in this session")
+                        if code == 90:
+                            raise PolicyError("Native command resource limits could not be applied")
+                        if code == 91:
+                            raise PolicyError("Native command received a prohibited environment variable")
+                        raise PolicyError("Native command permission or lifecycle gate failed")
+                    if type(code) is not int:
+                        raise PolicyError("Native helper did not return a command exit status")
+                    return {"status": "failed" if code else "confirmed", "exit_code": code,
+                            "elapsed_ms": round((time.monotonic() - started) * 1000),
+                            "output": bytes(output), "output_limited": overflow}
+                if msg.get("id") == 4:
+                    native_rpc_result(msg)
+                    continue
+                if msg.get("method") != "command/exec/outputDelta":
+                    continue
+                item = msg.get("params", {})
+                if not isinstance(item, dict) or item.get("processId") != proc_id:
+                    raise PolicyError("Unexpected native command output identity")
+                encoded = item.get("deltaBase64")
+                if not isinstance(encoded, str):
+                    raise PolicyError("Invalid native command output frame")
+                try:
+                    data = base64.b64decode(encoded, validate=True)
+                except ValueError:
+                    raise PolicyError("Invalid native command output encoding") from None
+                overflow |= item.get("capReached", False) or len(output) + len(data) > NATIVE_OUTPUT_LIMIT
+                if started is not None:
+                    output.extend(data[:NATIVE_OUTPUT_LIMIT - len(output)])
+                    continue
+                if item.get("stream") != "stdout":
+                    startup_error.extend(data[:512 - len(startup_error)])
+                    continue
+                marker.extend(data)
+                if len(marker) > 40:
+                    raise PolicyError("Unexpected native command startup marker")
+                if not marker.endswith(b"\n"):
+                    continue
+                prefix, _, value = bytes(marker).strip().partition(b" ")
+                if prefix != b"luna-ready" or not value.isdigit():
+                    raise PolicyError("Invalid native command startup marker")
+                child = int(value)
+                if child <= 1 or os.getsid(child) != child or os.getpgid(child) != child:
+                    raise PolicyError("Native command is outside its supervised process session")
+                watcher.control([select.kevent(child, filter=select.KQ_FILTER_PROC,
+                                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                              fflags=select.KQ_NOTE_EXIT)], 0)
+                pid = child
+                started = time.monotonic()
+                until = started + seconds
+                rpc.request(4, "command/exec/write", {"processId": proc_id, "deltaBase64": "Z28K",
+                                                       "closeStdin": True}, until, tick)
+        except TimeoutError:
+            if started is None:
+                raise PolicyError("Native sandbox startup timed out") from None
+            return {"status": "timeout", "exit_code": None, "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    "output": b"", "output_limited": False}
+        finally:
+            if pending:
+                cancel_native_command(rpc, proc_id, watcher, pid)
+
+
+def cancel_native_command(rpc, proc_id, watcher, pid):
+    """Ask for RPC termination, then kill only the still-watched exact session."""
+    try:
+        rpc.request(5, "command/exec/terminate", {"processId": proc_id}, time.monotonic() + 0.5, lambda: None)
+    except (OSError, TimeoutError, PolicyError):
+        pass
+    if pid is None or watcher.control([], 1, 0.5):
+        return
+    try:
+        if os.getsid(pid) == pid and os.getpgid(pid) == pid:
+            os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    if not watcher.control([], 1, 3):
+        raise PolicyError("Native command termination could not be verified")
+
+
+def verify_native_command(root, binding):
+    """Activation confirms the exact helper and its integrated launch gate."""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix="daytime-native-probe-", dir=root) as directory:
+        base = Path(directory)
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(base), "CODEX_HOME": str(base)}
+        code, version = capture([binding["binary"], "--version"], base, env, 5)
+        if code or NATIVE_CODEX_VERSION not in version.decode("ascii", errors="replace").splitlines():
+            raise PolicyError("Native commands require the reviewed Codex 0.166.0 lifecycle protocol")
+        export = base / "source"
+        export.mkdir()
+        result = native_command(export, base / "scratch", binding, ["sh", "-c", "exit 0"], 5)
+        if result["status"] != "confirmed":
+            raise PolicyError("The integrated native command containment check failed")

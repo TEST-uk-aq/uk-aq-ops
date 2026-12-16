@@ -47,7 +47,9 @@
   "read_only_evidence": {},
   "local_execution": {
     "uk-aq-ops": {
-      "image": null,
+      "backend": "native",
+      "tool_profile": null,
+      "read_roots": [],
       "max_calls": 12,
       "timeout": 60
     }

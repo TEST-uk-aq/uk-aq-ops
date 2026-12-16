@@ -714,19 +714,28 @@ def validate_manifest(manifest, config, root, *, provisional=False):
     evidence_queries = manifest.get("daytime_evidence_queries")
     standing = "daytime_capabilities" in manifest
     if standing:
-        from overnight_daytime_policy import SECURITY_BOUNDARY_VERSION, validate_local_execution
+        from overnight_daytime_policy import SECURITY_BOUNDARY_VERSION, native_binding, validate_local_execution
         from overnight_isolation import daytime_container_binding
 
         capabilities = manifest["daytime_capabilities"]
-        keys(capabilities, ("version", "local_execution", "container"))
+        native_version = isinstance(capabilities, dict) and capabilities.get("version") == SECURITY_BOUNDARY_VERSION
+        keys(capabilities, ("version", "local_execution", "container", *(("native",) if native_version else ())))
         if (profile != "daytime" or not boundary_pins <= manifest.keys()
-                or capabilities["version"] != SECURITY_BOUNDARY_VERSION or "daytime_evidence_queries" in manifest
+                or capabilities["version"] not in (2, SECURITY_BOUNDARY_VERSION) or "daytime_evidence_queries" in manifest
                 or any(spec.get("class") != "evidence" for spec in ops.values())):
             raise PolicyError("Standing capabilities require persistent, read-only daytime authority")
         local = capabilities["local_execution"]
         if local is not None:
             validate_local_execution(local)
-        if capabilities["container"] != (daytime_container_binding() if local and local["image"] else None):
+        wants_native = bool(local and local.get("backend") == "native")
+        if wants_native and not native_version:
+            raise PolicyError("Native execution needs the reviewed daytime native capability format")
+        binding = capabilities.get("native")
+        private_paths = binding.get("private_paths", []) if isinstance(binding, dict) else []
+        if (not isinstance(private_paths, list) or len(private_paths) > 20
+                or binding != (native_binding(root, config, local, private_paths) if wants_native else None)):
+            raise PolicyError("Exact native command binding differs from the reviewed local executor")
+        if capabilities["container"] != (daytime_container_binding() if local and local.get("image") else None):
             raise PolicyError("Exact sandbox binding differs from the reviewed local executor")
     if "daytime_evidence_queries" in manifest or (profile == "daytime" and ops and not standing):
         if (profile != "daytime" or not isinstance(evidence_queries, dict)
