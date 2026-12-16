@@ -199,10 +199,20 @@ export class LatestSnapshotOwner extends DurableObject {
 export default {
   async fetch(request, env) {
     if (request.method !== "POST" || new URL(request.url).pathname !== "/internal/rebuild" ||
-      request.body !== null ||
       ![null, "0"].includes(request.headers.get("content-length")) ||
       env.UK_AQ_LATEST_SNAPSHOT_OWNER !== "do") {
       return new Response(null, { status: 404 });
+    }
+    // A remote Service binding can deliver a zero-length body as a stream.
+    // Require an actually empty payload, rather than a null body object.
+    if (request.body !== null) {
+      try {
+        for await (const chunk of request.body) {
+          if (chunk.byteLength !== 0) return new Response(null, { status: 404 });
+        }
+      } catch {
+        return new Response(null, { status: 404 });
+      }
     }
     try {
       const outcome = await env.LATEST_SNAPSHOT_OWNER.getByName(INSTANCE).run(Date.now(), "manual");
