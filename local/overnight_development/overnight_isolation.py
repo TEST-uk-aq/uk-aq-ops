@@ -281,3 +281,116 @@ def verify_isolation(root, tick=lambda: None):
     return {"file_read": "scope enforced", "file_write": "scratch only", "network": "loopback denied",
             "unapproved_process": "denied", "symlink_to_private_file": "denied",
             "app_server_bypass": "denied", "proxy_unapproved_destination": "denied"}
+
+
+# Desktop's local Linux VM supplies process and memory containment that the
+# no-fork macOS structural-check sandbox does not provide for general scripts.
+DAYTIME_DOCKER = Path("/Applications/Docker.app/Contents/Resources/bin/docker")
+DAYTIME_CONTAINER_VERSION = 1
+DAYTIME_CONTAINER_LIMITS = (
+    "--pull=never", "--runtime=runc", "--network=none", "--ipc=none", "--cgroupns=private", "--read-only",
+    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534",
+    "--cpus=1", "--memory=512m", "--memory-swap=512m", "--pids-limit=64",
+    "--ulimit", "nofile=128:128", "--ulimit", "core=0:0", "--ulimit", "fsize=16777216:16777216",
+    "--tmpfs", "/scratch:rw,nosuid,nodev,noexec,size=64m,nr_inodes=4096,mode=1777",
+    "--no-healthcheck", "--restart=no", "--log-driver=none",
+)
+
+
+def daytime_container_binding():
+    if not DAYTIME_DOCKER.is_file() or DAYTIME_DOCKER.resolve() != DAYTIME_DOCKER or DAYTIME_DOCKER.stat().st_mode & 0o022:
+        raise PolicyError("Local script execution requires the reviewed Docker Desktop application")
+    return {"version": DAYTIME_CONTAINER_VERSION, "cli": str(DAYTIME_DOCKER),
+            "cli_sha256": file_hash(DAYTIME_DOCKER),
+            "socket": str(Path.home() / ".docker/run/docker.sock"),
+            "limits": list(DAYTIME_CONTAINER_LIMITS)}
+
+
+def daytime_container(workspace, scratch, binding, image, argv, seconds, tick=lambda: None):
+    """Launch only the pinned local image in Desktop's disposable Linux VM container."""
+    from uuid import uuid4
+
+    if binding != daytime_container_binding():
+        raise PolicyError("The reviewed local container executor changed")
+    socket_path = Path(binding["socket"])
+    if (not socket_path.is_socket() or socket_path.resolve() != socket_path
+            or socket_path.stat().st_uid != os.getuid()):
+        raise PolicyError("Local script execution requires the Pro's running Docker Desktop VM")
+    if "," in str(workspace):
+        raise PolicyError("The isolated input export path cannot be represented as a safe mount")
+    scratch.mkdir(mode=0o700)
+    socket_url = "unix://" + str(socket_path)
+    command = [binding["cli"], "--config", str(scratch), "--host", socket_url]
+    env = minimal_env(scratch)
+    name = "uk-aq-luna-" + uuid4().hex
+
+    def docker(args, time_limit=8, *, supervise=True, limit=8192):
+        if supervise:
+            tick()
+        return capture([*command, *args], scratch, env, time_limit,
+                       tick=tick if supervise else lambda: None, limit=limit)
+
+    result, engine = docker(["info", "--format", "{{.OSType}}|{{.OperatingSystem}}|{{join .SecurityOptions \",\"}}"])
+    if result or not engine.startswith(b"linux|Docker Desktop|") or b"name=seccomp,profile=builtin" not in engine:
+        raise PolicyError("The local Linux Docker Desktop engine with default seccomp is unavailable")
+    result, image_info = docker(["image", "inspect", "--format", "{{.Id}}|{{.Os}}|{{json .Config.Volumes}}", image])
+    if result or image_info.strip() not in {f"{image}|linux|null".encode(), f"{image}|linux|{{}}".encode()}:
+        raise PolicyError("The reviewed Linux image is missing locally or declares an unmanaged volume")
+    mount = f"type=bind,src={workspace},dst=/work,readonly"
+    started = time.monotonic()
+    try:
+        status, ident = docker(["create", "--name", name, *DAYTIME_CONTAINER_LIMITS,
+                                "--mount", mount, "--workdir", "/work",
+                                "--env", "HOME=/scratch", "--env", "TMPDIR=/scratch",
+                                "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "PYTHONNOUSERSITE=1",
+                                "--entrypoint", "/usr/bin/timeout", image, "--kill-after=2s",
+                                f"{seconds + 3}s", *argv])
+        container_id = ident.decode("ascii", errors="replace").strip()
+        if status or len(container_id) != 64 or any(ch not in "0123456789abcdef" for ch in container_id):
+            raise PolicyError("Could not create isolated local execution from the reviewed image")
+        started = time.monotonic()
+        _, output = docker(["start", "--attach", container_id], seconds)
+        elapsed = round((time.monotonic() - started) * 1000)
+        status, state = docker(["container", "inspect", "--format",
+                                "{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}", container_id])
+        parts = state.decode("ascii", errors="replace").strip().split("|")
+        if status or len(parts) != 3 or parts[0] != "exited" or not parts[1].isdecimal():
+            raise PolicyError("Isolated local process exit could not be verified")
+        code = int(parts[1])
+        return {"status": "resource_limit" if parts[2] == "true" else "failed" if code else "confirmed",
+                "exit_code": code, "elapsed_ms": elapsed, "output": output}
+    except TimeoutError:
+        return {"status": "timeout", "exit_code": None, "elapsed_ms": round((time.monotonic() - started) * 1000),
+                "output": b""}
+    finally:
+        status, output = docker(["container", "rm", "--force", "--volumes", name], supervise=False)
+        if status and b"No such container" not in output:
+            raise PolicyError("The isolated container could not be verified as removed")
+
+
+def verify_daytime_container(root, binding, image):
+    """Harmless containment canary for one separately operator-selected local image."""
+    from tempfile import TemporaryDirectory
+
+    probe = (
+        'set -eu; read v < /work/probe; test "$v" = expected; '
+        'printf ok >/scratch/writable; test ! -e "$1"; '
+        'if (printf no >/work/forbidden) 2>/dev/null; then exit 21; fi; '
+        'test ! -S /var/run/docker.sock; test ! -e /host_mnt; test -z "${SSH_AUTH_SOCK:-}"; '
+        'for net in /sys/class/net/*; do test "$net" = /sys/class/net/lo; done; '
+        'read memory < /sys/fs/cgroup/memory.max; test "$memory" = 536870912; '
+        'read pids < /sys/fs/cgroup/pids.max; test "$pids" = 64; '
+        'exec /bin/true'
+    )
+    with TemporaryDirectory(prefix="daytime-container-probe-", dir=root) as directory:
+        temp = Path(directory)
+        source = temp / "export"
+        source.mkdir(mode=0o755)
+        (source / "probe").write_text("expected\n")
+        (source / "probe").chmod(0o444)
+        outside = temp / "outside"
+        outside.write_text("host-only canary")
+        result = daytime_container(source, temp / "client", binding, image,
+                                    ["/bin/sh", "-c", probe, "probe", str(outside)], 8)
+        if result["status"] != "confirmed" or (source / "forbidden").exists():
+            raise PolicyError("The reviewed image did not pass the local execution containment probe")

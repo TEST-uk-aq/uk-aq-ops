@@ -116,6 +116,11 @@ SINGLE_OUTPUT_SCHEMA["properties"]["batch"]["items"]["properties"]["action"]["en
     name for name in LOCAL_ACTIONS if name != "shared_findings"]
 
 
+DAYTIME_OUTPUT_SCHEMA = deepcopy(SINGLE_OUTPUT_SCHEMA)
+DAYTIME_OUTPUT_SCHEMA["properties"]["action"]["enum"].append("local_exec")
+DAYTIME_OUTPUT_SCHEMA["properties"]["batch"]["items"]["properties"]["action"]["enum"].append("local_exec")
+
+
 def structured_schema_issue(value, schema, path="$", *, depth=0):
     """Return a schema requirement without copying model supplied values or field names."""
     if depth > 5:
@@ -563,11 +568,13 @@ class Codex:
         self.send({"id": request_id, "result": {"success": success,
                    "contentItems": [{"type": "inputText", "text": json.dumps(result, ensure_ascii=True)}]}})
 
-    def turn_args(self, thread, content, *, shared_findings=False, effort=None):
+    def turn_args(self, thread, content, *, shared_findings=False, local_execution=False, effort=None):
+        schema = (DAYTIME_OUTPUT_SCHEMA if local_execution else
+                  SHARED_OUTPUT_SCHEMA if shared_findings else SINGLE_OUTPUT_SCHEMA)
         args = {"threadId": thread, "cwd": str(self.cwd), "input": wire_text(content),
                 "approvalPolicy": "never", "environments": [],
                 "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
-                "outputSchema": SHARED_OUTPUT_SCHEMA if shared_findings else SINGLE_OUTPUT_SCHEMA}
+                "outputSchema": schema}
         if effort is not None:
             args["effort"] = effort
         if speed := self.config.get("codex_speed"):

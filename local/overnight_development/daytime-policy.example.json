@@ -43,5 +43,13 @@
       "transport": "ssh",
       "instance": "REPLACE_WITH_REVIEWED_PRO_INSTANCE"
     }
+  },
+  "read_only_evidence": {},
+  "local_execution": {
+    "uk-aq-ops": {
+      "image": null,
+      "max_calls": 12,
+      "timeout": 60
+    }
   }
 }

@@ -6,14 +6,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 import stat
 import subprocess
 import time
 from uuid import uuid4
 
-from overnight_policy import (LONDON, REVISION, PolicyError, canonical, contains_secret, content_digest,
-                              fingerprint, keys, private_dir, relative, slug)
+from overnight_policy import (LONDON, REVISION, PolicyError, canonical, clean, contains_secret, content_digest,
+                              fingerprint, integer, keys, private_dir, relative, slug)
+from overnight_isolation import daytime_container
 from overnight_remote import AUTHORITY_MARKER
 from overnight_state import lock
 from overnight_workspace import MAX_FILE, Workspace, archive_eligible, permitted, safe_name
@@ -783,6 +785,106 @@ class DirectWorkspace(Workspace):
                     raise PolicyError("Scoped input exceeds the bounded byte limit")
                 yield name, body, mode
 
+    def execute_local(self, raw, scratch_root, authority):
+        """Use only admitted source bytes and disposable outputs for a daytime command."""
+        if not isinstance(raw, str) or len(raw) > 12_000 or contains_secret(raw):
+            raise PolicyError("Local execution requires bounded, credential-free JSON")
+        try:
+            request = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise PolicyError("Local execution requires a JSON command object") from None
+        keys(request, ("argv",), ("inputs", "seconds"))
+        argv = request["argv"]
+        if (not isinstance(argv, list) or not 1 <= len(argv) <= 40 or
+                any(not isinstance(arg, str) or not 1 <= len(arg) <= 4096 or "\x00" in arg for arg in argv)
+                or argv[0].startswith("-")):
+            raise PolicyError("Use one bounded argument vector")
+        rule = authority["local_execution"]
+        started = time.monotonic()
+        self.reconcile()
+        if argv[0] == "git":
+            if set(request) != {"argv"}:
+                raise PolicyError("Git inspection uses the verified checkout journal")
+            if argv == ["git", "status"]:
+                rows = self.rows()
+                dirty = sorted({name for name, item in self.direct["files"].items() if item["dirty"]}
+                               | {row["path"] for row in rows})
+                result = {"head": self.direct["head"], "changes": dirty[:80], "total_changes": len(dirty),
+                          "staged_entries": len(self.direct["staged"]), "scope": "admitted files and source journal"}
+            elif len(argv) in (3, 4) and argv[1] == "diff":
+                source_path(argv[2])
+                page = argv[3] if len(argv) == 4 else "1"
+                if len(page) > 4 or not page.isascii() or not page.isdecimal():
+                    raise PolicyError("Use a bounded diff page")
+                result = direct_diff(self.store, self.run["id"], argv[2], int(page))
+            else:
+                raise PolicyError("Git inspection supports status and diff with a scoped file and optional page")
+            return {"status": "confirmed", "exit_code": 0, "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    "input_sha256": fingerprint([self.direct["head"], self.direct["index"], self.candidate_hash()]),
+                    "coverage": "reviewed source journal", "untrusted_data": result}
+        if rule["image"] is None:
+            raise PolicyError("Only verified Git inspection is enabled for this repository")
+        selectors = request.get("inputs")
+        if not isinstance(selectors, list) or not 1 <= len(selectors) <= 60:
+            raise PolicyError("Select exact paths or directory prefixes from the approved source inventory")
+        inventory = set(self.direct["files"]) | {row["path"] for row in self.rows()}
+        selected = set()
+        for name in selectors:
+            if not isinstance(name, str):
+                raise PolicyError("Use a repository-relative source path")
+            if name == ".":
+                selected.update(inventory)
+                continue
+            source_path(name)
+            matches = {path for path in inventory if path == name or path.startswith(name + "/")}
+            if not matches:
+                raise PolicyError("A requested local execution input is outside the approved source inventory")
+            selected.update(matches)
+        if not 1 <= len(selected) <= 2000:
+            raise PolicyError("Select at most 2000 screened local execution inputs")
+        seconds = integer(request.get("seconds", rule["timeout"]), 1, rule["timeout"], "local command seconds")
+        with TemporaryDirectory(prefix="daytime-exec-", dir=scratch_root) as directory:
+            root = Path(directory)
+            export = root / "source"
+            export.mkdir(mode=0o755)
+            inputs = list(self.inputs(selected))
+            if {name for name, _, _ in inputs} != selected:
+                raise PolicyError("A selected local execution input is missing; narrow the exact source scope")
+            identity = self.input_digest(inputs)
+            for name, body, mode in inputs:
+                self.tick()
+                out = export / name
+                out.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                # The broker runs with umask 077; the isolated mapped UID needs
+                # to read only this private export, never its host parent.
+                for parent in out.parents:
+                    parent.chmod(0o755)
+                    if parent == export:
+                        break
+                out.write_bytes(body)
+                out.chmod(0o555 if mode & 0o100 else 0o444)
+            seconds = min(seconds, int(self.run["deadline"] - time.time()))
+            if seconds <= 0:
+                raise PolicyError("Insufficient time before the run deadline for local execution")
+            result = daytime_container(export, root / "client", authority["container"], rule["image"],
+                                        argv, seconds, tick=self.tick)
+            self.reconcile()
+            if identity != self.input_digest(self.inputs(selected)):
+                raise PolicyError("Local execution inputs changed during the command")
+        output = result.pop("output")
+        if result["exit_code"] in (126, 127):
+            result["status"] = "missing_or_inaccessible_executable"
+        screen = output.decode("utf-8", errors="replace")
+        if len(output) > 8192:
+            screen = "[withheld: command exceeded the output capture limit]"
+        elif contains_secret(screen):
+            screen = "[withheld: probable credential]"
+        return {**result, "input_sha256": identity,
+                "coverage": {"input_files": len(inputs), "input_bytes": sum(len(body) for _, body, _ in inputs),
+                             "scope": "screened source export", "image": rule["image"]},
+                "output_truncated": len(output) > 4000,
+                "untrusted_output": clean(screen, 4000)}
+
     def search(self, query):
         if self.direct.get("source_mode") != "repository":
             return super().search(query)
@@ -957,7 +1059,10 @@ def direct_report(store, run_id, page=1):
         if first >= max(total_changes, total_archives) and (total_changes or total_archives or page != 1):
             raise PolicyError("Changed-file page exceeds the report")
         changes, archives = changes[first:first + 10], archives[first:first + 10]
+    local_execution = [json.loads(row["message"]) for row in store.rows(
+        "SELECT message FROM events WHERE run=? AND kind='daytime_local_execution' ORDER BY id DESC LIMIT 10", run_id)]
     return {"head": direct["head"],
+            **({"local_execution": local_execution} if local_execution else {}),
             "approved_paths": sorted(direct["files"]) if direct.get("source_mode") != "repository" else None,
             "source_mode": direct.get("source_mode", "exact_files"), "changes": changes,
             **({"page": page, "next_page": page + 1 if page * 10 < max(total_changes, total_archives) else None,

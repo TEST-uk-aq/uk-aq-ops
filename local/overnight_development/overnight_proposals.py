@@ -218,9 +218,11 @@ def summary(store, ident):
                                      if key in spec} for name, spec in manifest["repos"].items()},
             "operations": {name: {key: spec[key] for key in
                                   (("class", "repo", "target", "resource", "max_calls", "timeout")
-                                   if "daytime_evidence_queries" in manifest else
+                                   if "daytime_evidence_queries" in manifest or "daytime_capabilities" in manifest else
                                    ("class", "repo", "target", "resource", "adapter", "sha256", "scope", "max_calls", "timeout", "rollback"))}
                            for name, spec in manifest["operations"].items()},
+            **({"standing_capabilities": {"local_execution": manifest["daytime_capabilities"]["local_execution"]}}
+               if "daytime_capabilities" in manifest else {}),
             **({"daytime_evidence_queries": manifest["daytime_evidence_queries"]}
                if "daytime_evidence_queries" in manifest else {})}
 
@@ -241,9 +243,12 @@ def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=Fa
         validate_manifest(manifest, config, store.root)
         has_evidence = any(op["class"] == "evidence" for op in manifest["operations"].values())
         if daytime_boundary is not None:
-            if (manifest.get("development_profile") != "daytime" or manifest["operations"]
+            if (manifest.get("development_profile") != "daytime"
+                    or (manifest["operations"] and "daytime_capabilities" not in manifest)
                     or manifest.get("daytime_boundary_sha256") != daytime_boundary or evidence_path is not None):
-                raise PolicyError("Persistent source authority is outside the exact daytime proposal")
+                raise PolicyError("Persistent authority is outside the exact daytime proposal")
+        elif "daytime_capabilities" in manifest:
+            raise PolicyError("Standing capabilities require exact standing admission")
         elif manifest["mode"] == "overnight" or has_evidence or "direct_checkout" in manifest:
             if "daytime_evidence_queries" in manifest:
                 # Only launch-run reaches this branch after the local Terminal dialog.

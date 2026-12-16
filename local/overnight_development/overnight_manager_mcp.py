@@ -112,7 +112,7 @@ class JobReport(Job):
 TOOLS = {
     "prepare_daytime": Tool(Prepare, "Turn the current task into one exact, inert TEST objective for Luna. Sol manages preparation and admission under active standing authority.", write=True),
     "automatic_admit": Tool(Admit, "Admit one exact eligible daytime proposal. On successful launch immediately call job_wait with that job and up to 1800 seconds. A busy executor can be tried later explicitly.", write=True),
-    "daytime_policy_status": Tool(CapabilitySelection, "Read standing admission availability and, for a named TEST repository, discover registered exact-query evidence capabilities.", idempotent=True),
+    "daytime_policy_status": Tool(CapabilitySelection, "Read standing admission availability and, for a named TEST repository, discover standing provider reads and reviewed local execution.", idempotent=True),
     "prepare_receipt": Tool(Receipt, "Look up one exact Air preparation identity after an uncertain response.", idempotent=True),
     "job_handover": Tool(Handover, "Review the exact completed TEST checkout baseline and handover.", idempotent=True),
     "registration_status": Tool(RegistrationSelection, "Inspect targeted durable TEST registration and current committed authority.", idempotent=True),
@@ -171,8 +171,10 @@ class Binding:
         broad = direct.get("source_mode") == "repository"
         return {
             **project("proposal", draft, None, draft["proposal"]),
-            "admission_path": ("operator_task_confirmation" if draft["operations"] else "standing_if_eligible"),
+            "admission_path": ("operator_task_confirmation" if "daytime_evidence_queries" in draft else "standing_if_eligible"),
             "job": draft["proposal"], "profile": "daytime", "head": direct["head"],
+            **({"standing_capabilities": draft["standing_capabilities"]}
+               if "standing_capabilities" in draft else {}),
             "reviewed_dirty_paths": None if broad else [name for name, pin in direct["files"].items() if pin["dirty"]],
             "pre_existing_edit_count": direct["pre_existing_edits"] if broad else None,
             "approved_source_paths": None if broad else sorted(direct["files"]),
@@ -182,8 +184,9 @@ class Binding:
             "operator_commands": {name: shlex.join([sys.executable, "-E", "-s", "-B",
                 str(Path(__file__).with_name("overnight.py")), "--root", str(self.state), "--operator", str(self.operator),
                 name, draft["proposal"], *(("--sha256", draft["sha256"]) if name == "launch-run" else ())])
-                for name in (("proposal", "launch-run") if draft["operations"]
-                             else ("proposal", "capability-review", "launch-run"))},
+                for name in (("proposal",) if "standing_capabilities" in draft else
+                             ("proposal", "launch-run") if "daytime_evidence_queries" in draft else
+                             ("proposal", "capability-review", "launch-run"))},
         }
 
     def job(self, store, ident):
@@ -253,16 +256,18 @@ class Binding:
             if name == "daytime_policy_status":
                 from overnight_daytime_policy import status
                 operator = Operator(self.operator)
-                result = status(store, operator, client=self.client, transport=self.transport)
+                result = status(store, operator, client=self.client, transport=self.transport,
+                                repository=params.get("repository"))
                 if params.get("repository"):
                     catalogue = operator.catalogue()
                     repo = params["repository"]
                     if repo not in catalogue["repositories"]:
                         raise PolicyError("Select an operator-registered TEST executor repository")
+                    standing = result.get("standing_evidence", {})
                     result["registered_evidence"] = {
                         name: {"provider": spec["scope"]["provider"], "kinds": spec["scope"]["kinds"],
                                "resource": spec["resource"], "max_calls": spec["max_calls"],
-                               "authority": "exact_operator_task_confirmation"}
+                               "authority": "persistent_standing" if name in standing else "exact_operator_task_confirmation"}
                         for name, spec in catalogue["operations"].items()
                         if spec["class"] == "evidence" and spec["repo"] == repo
                         and spec["scope"].get("environment") == "test"
@@ -478,6 +483,8 @@ async def serve(binding):
                                  "diagnosis and corrective work to Luna when reliable and efficient. Supply an objective "
                                  "and acceptance criteria, without duplicating the implementation. If working directly, "
                                  "record the concise reason. Manage ordinary standing admission yourself. "
+                                 "Discover standing TEST reads and isolated local execution by repository. Delegate investigation "
+                                 "with acceptance criteria and let Luna select authorised queries and checks. "
                                  "Only use the exact operator-approved path for exceptional authority. "
                                  "Immediately after successful launch call job_wait once for up to 1800 seconds, "
                                  "or less at the user's request. While waiting do no other task work. If still active, "

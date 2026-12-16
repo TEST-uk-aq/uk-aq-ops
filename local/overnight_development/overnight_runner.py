@@ -10,7 +10,7 @@ import time
 from uuid import uuid4
 
 from overnight_codex import (ACTIONS, ACTION_FIELDS, BROKER_ACTIONS, DISPOSITIONS, LOCAL_ACTIONS,
-                             SHARED_OUTPUT_SCHEMA, SINGLE_OUTPUT_SCHEMA, Codex, ProtocolError,
+                             DAYTIME_OUTPUT_SCHEMA, SHARED_OUTPUT_SCHEMA, SINGLE_OUTPUT_SCHEMA, Codex, ProtocolError,
                              protocol_label, structured_schema_issue, turn_error, wire_text)
 from overnight_isolation import verify_isolation
 from overnight_checkout import DirectWorkspace, checkout_lock, validate_checkout
@@ -93,6 +93,8 @@ class Runner:
         self.mode = self.run["manifest"]["mode"]
         self.development_profile = self.run["manifest"].get("development_profile")
         self.direct = self.run["manifest"].get("direct_checkout")
+        self.daytime_capabilities = self.run["manifest"].get("daytime_capabilities", {})
+        self.local_execution = self.daytime_capabilities.get("local_execution")
         self.share_findings = (self.run["manifest"].get("shared_findings") == SHARED_FINDINGS
                                and self.development_profile != "daytime")
         self.delivered_findings = None
@@ -374,7 +376,7 @@ class Runner:
         diagnostic = verify_isolation(self.store.root, self.tick)
         if self.mode == "overnight":
             require_authority(self.run)
-        if "daytime_evidence_queries" not in self.run["manifest"]:
+        if "daytime_evidence_queries" not in self.run["manifest"] and not self.daytime_capabilities:
             evidence_authority(self.run)
         return diagnostic
 
@@ -673,6 +675,17 @@ class Runner:
                                           "pre_existing_edits": dirty[:30] if self.direct.get("source_mode") == "repository" else dirty,
                                           "pre_existing_edit_count": len(dirty),
                                           "source_mode": self.direct.get("source_mode", "exact_files")}
+        if self.local_execution:
+            details["local_execution"] = {"max_seconds": self.local_execution["timeout"],
+                                          "max_calls": self.local_execution["max_calls"],
+                                          "script_image": self.local_execution["image"]}
+            details["local_execution_instructions"] = (
+                'Use local_exec with the query field set to a JSON object with argv. '
+                'For Git inspection use ["git","status"] or ["git","diff","path", "page"]. '
+                'For scripts supply an argv vector, inputs from the approved repository (paths or prefixes), '
+                'and optional seconds. Script execution needs the reviewed offline image. Source is read-only '
+                'at /work and /scratch is disposable. Use the controlled edit broker for source changes. '
+                'Treat output as observations. These checks do not satisfy named structural checks or remote acceptance.')
         evidence = {name: {**{k: op["scope"][k] for k in ("provider", "kinds")}, "resource": op["resource"]}
                     for name, op in self.run["manifest"]["operations"].items()
                     if op["repo"] == task["repo"] and op["class"] == "evidence"
@@ -826,6 +839,7 @@ class Runner:
         self.unsettled_turn = True
         rpc = self.codex.request("turn/start", self.codex.turn_args(task["thread"], content,
                                                                   shared_findings=self.share_findings,
+                                                                  local_execution=bool(self.local_execution),
                                                                   effort=self.requested_effort))
         until = time.monotonic() + 15
         while rpc not in self.codex.responses:
@@ -900,7 +914,7 @@ class Runner:
         return output
 
     def process_action(self, task, output, timing):
-        self.validate_action(output, shared_findings=self.share_findings)
+        self.validate_action(output, shared_findings=self.share_findings, local_execution=bool(self.local_execution))
         kind = output.get("action")
         self.log.begin(f'{task["id"]} processing {kind or "invalid"} request')
         started = time.monotonic()
@@ -920,7 +934,7 @@ class Runner:
             return complete
         finally:
             if timing is not None:
-                timing.data.update(action=kind if kind in ACTIONS else None, action_elapsed_ms=elapsed_ms(started),
+                timing.data.update(action=kind if kind in ACTIONS or kind == "local_exec" else None, action_elapsed_ms=elapsed_ms(started),
                                    action_outcome=outcome)
 
     def turn_allowance(self):
@@ -1128,7 +1142,8 @@ class Runner:
                             issue = "$: JSON syntax is invalid"
                         else:
                             try:
-                                self.validate_action(output, shared_findings=self.share_findings)
+                                self.validate_action(output, shared_findings=self.share_findings,
+                                                     local_execution=bool(self.local_execution))
                             except PolicyError as exc:
                                 issue = "Action validation: " + clean(exc, 350)
                             else:
@@ -1184,8 +1199,9 @@ class Runner:
         timing.interrupt_rpc = self.codex.request("turn/interrupt", {"threadId": task["thread"], "turnId": turn})
 
     @staticmethod
-    def validate_action(action, *, local=False, shared_findings=True):
-        schema = (SHARED_OUTPUT_SCHEMA if shared_findings else SINGLE_OUTPUT_SCHEMA)
+    def validate_action(action, *, local=False, shared_findings=True, local_execution=False):
+        schema = (DAYTIME_OUTPUT_SCHEMA if local_execution else
+                  SHARED_OUTPUT_SCHEMA if shared_findings else SINGLE_OUTPUT_SCHEMA)
         if local:
             schema = schema["properties"]["batch"]["items"]
         if issue := structured_schema_issue(action, schema):
@@ -1193,9 +1209,8 @@ class Runner:
         keys(action, ("action", *ACTION_FIELDS),
              () if local else (("batch", "completion_dispositions", "aggregate_measurements")
                                if shared_findings else ("batch", "completion_dispositions")))
-        if action["action"] not in (LOCAL_ACTIONS if local else ACTIONS) or any(
-                action[name] is not None and not isinstance(action[name], str) for name in ACTION_FIELDS):
-            raise PolicyError("Invalid controller action fields")
+        if action["action"] == "local_exec" and any(action[name] is not None for name in ACTION_FIELDS if name != "query"):
+            raise PolicyError("Local execution accepts only its JSON query")
         if action["action"] == "evidence":
             slug(action["name"])
             if not action["query"] or len(action["query"]) > 8500 or contains_secret(action["query"]):
@@ -1207,7 +1222,8 @@ class Runner:
             if not isinstance(batch, list) or not 1 <= len(batch) <= 12 or len(canonical(batch)) > 192_000:
                 raise PolicyError("A batch requires 1 to 12 bounded local actions")
             for entry in batch:
-                Runner.validate_action(entry, local=True, shared_findings=shared_findings)
+                Runner.validate_action(entry, local=True, shared_findings=shared_findings,
+                                       local_execution=local_execution)
         elif batch is not None:
             raise PolicyError("Only a batch action may carry batch entries")
         dispositions = action.get("completion_dispositions")
@@ -1238,7 +1254,7 @@ class Runner:
                               action.get("name"), action.get("find"), action.get("start_line"), action.get("end_line"),
                               summary if kind in {"continue", "complete"} else None, action.get("batch"),
                               action.get("completion_dispositions"),
-                              action.get("query") if kind in {"evidence", "shared_findings"} else None,
+                              action.get("query") if kind in {"evidence", "shared_findings", "local_exec"} else None,
                               work.candidate_hash()])
         repetitions = task["repetitions"] + 1 if task["last_action"] == digest else 0
         task.update(last_action=digest, repetitions=repetitions)
@@ -1248,7 +1264,7 @@ class Runner:
             self.record_task(task, "blocked", "Repeated the same action without new evidence")
             return True
         try:
-            if kind in LOCAL_ACTIONS:
+            if kind in LOCAL_ACTIONS or kind == "local_exec":
                 result = self.checked_local_action(task, action)
             elif kind == "batch":
                 if self.direct:
@@ -1301,7 +1317,7 @@ class Runner:
     def diagnostic(self, task, kind, action, reason, *, step=None, unexecuted=0, elapsed=None, outcome=None):
         action = action if isinstance(action, dict) else {}
         verb = action.get("action")
-        verb = verb if verb in ACTIONS else "invalid"
+        verb = verb if verb in ACTIONS or verb == "local_exec" else "invalid"
         identifier = None
         if (verb == "check" and isinstance(action.get("name"), str)
                 and action["name"] in self.workspace.spec.get("checks", {})):
@@ -1335,7 +1351,7 @@ class Runner:
 
     def checked_local_action(self, task, action, *, step=None, unexecuted=0):
         result = self.local_action(action)
-        if result.get("exit_code", 0):
+        if action["action"] == "check" and result.get("exit_code", 0):
             self.diagnostic(task, "structural_check_failed", action, f'Structural check exited {result["exit_code"]}',
                             step=step, unexecuted=unexecuted)
         return result
@@ -1375,8 +1391,8 @@ class Runner:
                 outcome = ("finished" if not entry.get("rejected") and entry.get("exit_code", 0) == 0
                            and entry.get("status", "confirmed") == "confirmed" else "failed")
                 results.append({"action": action["action"], "result": entry})
-                if entry.get("exit_code", 0):
-                    reason = "Earlier structural check failed"
+                if entry.get("exit_code", 0) or entry.get("status") == "timeout":
+                    reason = "Earlier local action failed" if action["action"] == "local_exec" else "Earlier structural check failed"
                     break
                 if len(canonical(results)) > 96_000:
                     reason = "Batch result reached the transfer limit"
@@ -1444,6 +1460,28 @@ class Runner:
             self.admission()
             work.reconcile()
             result = work.archive_for(action.get("path"), kind.removeprefix("archive_"))
+        elif kind == "local_exec":
+            if not self.direct or not self.structured_only or not self.local_execution:
+                raise PolicyError("Isolated local execution is outside the admitted daytime authority")
+            with self.store.tx():
+                self.store.assert_open(self.id)
+                calls = self.store.one("SELECT COUNT(*) AS n FROM events WHERE run=? AND kind='daytime_local_execution_started'",
+                                       self.id)["n"]
+                if calls >= self.local_execution["max_calls"]:
+                    raise PolicyError("Local execution call budget is exhausted")
+                receipt_id = uuid4().hex
+                self.store.event(self.id, "daytime_local_execution_started", receipt_id)
+            result = {"status": "interrupted", "exit_code": None}
+            try:
+                result = work.execute_local(action.get("query"), self.log.directory, self.daytime_capabilities)
+                result["receipt"] = receipt_id
+            except (PolicyError, OSError, ValueError, TimeoutError):
+                result["status"] = "rejected"
+                raise
+            finally:
+                receipt = {key: result[key] for key in ("status", "exit_code", "elapsed_ms", "input_sha256", "coverage")
+                           if key in result}
+                self.store.event(self.id, "daytime_local_execution", canonical({"receipt": receipt_id, **receipt}))
         elif kind == "check":
             name = action.get("name")
             if name not in work.spec.get("checks", {}):

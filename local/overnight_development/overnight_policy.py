@@ -571,7 +571,7 @@ def validate_manifest(manifest, config, root, *, provisional=False):
           "exhaustion_policy", "management_minutes", "historical_findings", "development_profile",
           "manager_client", "manager_account", "usage_phase", "direct_checkout", "codex_sha256",
           "air_baseline", "delegation_request_id", "permission_ceiling", "daytime_boundary_sha256",
-          "daytime_runtime_sha256", "daytime_evidence_queries"))
+          "daytime_runtime_sha256", "daytime_evidence_queries", "daytime_capabilities"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
     if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:
@@ -617,7 +617,8 @@ def validate_manifest(manifest, config, root, *, provisional=False):
         raise PolicyError("Select a development profile")
     boundary_pins = {"daytime_boundary_sha256", "daytime_runtime_sha256"}
     if boundary_pins.intersection(manifest) and (
-            profile != "daytime" or "manager_client" not in manifest or manifest["operations"]
+            profile != "daytime" or "manager_client" not in manifest
+            or (manifest["operations"] and "daytime_capabilities" not in manifest)
             or any(not re.fullmatch(r"[a-f0-9]{64}", manifest.get(key, "")) for key in boundary_pins)):
         raise PolicyError("Persistent daytime authority is for bound source-only proposals")
     usage = manifest["usage"]
@@ -711,7 +712,23 @@ def validate_manifest(manifest, config, root, *, provisional=False):
     if not isinstance(ops, dict) or len(ops) > 20:
         raise PolicyError("Authorise at most 20 named operations")
     evidence_queries = manifest.get("daytime_evidence_queries")
-    if "daytime_evidence_queries" in manifest or (profile == "daytime" and ops):
+    standing = "daytime_capabilities" in manifest
+    if standing:
+        from overnight_daytime_policy import SECURITY_BOUNDARY_VERSION, validate_local_execution
+        from overnight_isolation import daytime_container_binding
+
+        capabilities = manifest["daytime_capabilities"]
+        keys(capabilities, ("version", "local_execution", "container"))
+        if (profile != "daytime" or not boundary_pins <= manifest.keys()
+                or capabilities["version"] != SECURITY_BOUNDARY_VERSION or "daytime_evidence_queries" in manifest
+                or any(spec.get("class") != "evidence" for spec in ops.values())):
+            raise PolicyError("Standing capabilities require persistent, read-only daytime authority")
+        local = capabilities["local_execution"]
+        if local is not None:
+            validate_local_execution(local)
+        if capabilities["container"] != (daytime_container_binding() if local and local["image"] else None):
+            raise PolicyError("Exact sandbox binding differs from the reviewed local executor")
+    if "daytime_evidence_queries" in manifest or (profile == "daytime" and ops and not standing):
         if (profile != "daytime" or not isinstance(evidence_queries, dict)
                 or not 1 <= len(evidence_queries) <= 8 or set(evidence_queries) != set(ops)):
             raise PolicyError("Direct daytime operations require exact named TEST evidence queries")

@@ -13,13 +13,15 @@ from pathlib import Path
 import re
 import time
 
-from overnight_policy import (PolicyError, canonical, fingerprint, overnight_auth_home, private_dir,
-                              private_file, relative, slug, validate_check_rules, validate_config)
+from overnight_policy import (PolicyError, canonical, contains_secret, evidence_profile, file_hash, fingerprint,
+                              integer, keys, overnight_auth_home, private_dir, private_file, relative, slug,
+                              text, validate_check_rules, validate_config)
 from overnight_state import lock, unique_fields, write_atomic
 
 
 # Bump when daytime isolation, protected-path or source/broker semantics materially change.
-SECURITY_BOUNDARY_VERSION = 1
+SECURITY_BOUNDARY_VERSION = 2
+EXTENSIONS = {"read_only_evidence", "local_execution"}
 
 
 def _private_json(path):
@@ -50,7 +52,9 @@ def validate(policy):
         3: {"bindings"},
     }
     version = policy.get("version") if isinstance(policy, dict) else None
-    if type(version) is not int or version not in fields or set(policy) != shared | fields[version]:
+    extended = type(version) is int and version == 3 and bool(EXTENSIONS.intersection(policy))
+    if (type(version) is not int or version not in fields
+            or set(policy) != shared | fields[version] | (EXTENSIONS if extended else set())):
         raise PolicyError("Use the exact standing daytime policy schema")
     slug(policy["id"])
     if policy["mode"] not in ("manual", "automatic_bounded"):
@@ -102,7 +106,73 @@ def validate(policy):
                     or binding["transport"] != "ssh" or not isinstance(binding["instance"], str)
                     or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", binding["instance"])):
                 raise PolicyError("Pin the reviewed restricted SSH Pro instance")
+    if extended:
+        reads, local = policy["read_only_evidence"], policy["local_execution"]
+        if not isinstance(reads, dict) or len(reads) > 20 or not isinstance(local, dict) or set(local) - set(policy["repositories"]):
+            raise PolicyError("Select named TEST evidence and local execution for standing repositories")
+        for name, review in reads.items():
+            slug(name)
+            keys(review, ("verified_test_identity", "verified_read_only_grants", "reference"))
+            if (review["verified_test_identity"] is not True or review["verified_read_only_grants"] is not True
+                    or contains_secret(text(review["reference"], "verified TEST read-only grant reference", 300))):
+                raise PolicyError("Confirm the TEST identity and effective read-only grant with a screened review reference")
+        for rule in local.values():
+            validate_local_execution(rule)
     return policy
+
+
+def validate_local_execution(rule):
+    keys(rule, ("image", "max_calls", "timeout"))
+    image = rule["image"]
+    if image is not None and (not isinstance(image, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", image)):
+        raise PolicyError("Pin the complete local Linux image ID, or select inspection only with null")
+    integer(rule["max_calls"], 1, 20, "local execution calls per job")
+    integer(rule["timeout"], 1, 120, "local execution seconds")
+
+
+def reviewed_evidence(store, config, catalogue, policy):
+    from overnight_proposals import catalogue_review
+
+    registered = catalogue["operations"]
+    selected = {}
+    for name in policy["read_only_evidence"]:
+        op = registered.get(name)
+        if (not op or op.get("class") != "evidence" or op.get("repo") not in policy["repositories"]
+                or op.get("scope", {}).get("environment") != "test"):
+            raise PolicyError(f"Standing evidence {name} is outside registered read-only TEST authority")
+        keys(op, ("class", "repo", "target", "resource", "adapter", "timeout", "max_calls", "scope", "rollback"),
+             ("sha256",))
+        slug(op["resource"])
+        if contains_secret(text(op["target"], "TEST evidence target", 200)):
+            raise PolicyError("Use a screened TEST target identity")
+        integer(op["timeout"], 8, 90, "evidence seconds")
+        integer(op["max_calls"], 1, 20, "evidence calls")
+        selected[name] = dict(op)
+    effective = catalogue_review(config, {"defaults": {}, "repositories": {}, "operations": selected},
+                                 store.root, cache=True)["operations"]
+    reviewed_adapter = file_hash(Path(__file__).with_name("overnight_evidence.py"))
+    for op in effective.values():
+        if op["sha256"] != reviewed_adapter or not os.access(op["adapter"], os.X_OK):
+            raise PolicyError("Standing reads require the reviewed built-in read-only evidence adapter")
+        evidence_profile(op)
+    return effective
+
+
+def public_evidence(operations):
+    return {name: {"repository": op["repo"], "resource": op["resource"], "target": op["target"],
+                   "provider": op["scope"]["provider"], "kinds": op["scope"]["kinds"],
+                   "max_calls": op["max_calls"], "timeout": op["timeout"],
+                   "max_rows": op["scope"].get("max_rows", 100),
+                   "max_window_days": op["scope"].get("max_window_days", 14)}
+            for name, op in operations.items()}
+
+
+def capabilities_for(boundary, repo):
+    if boundary["version"] < SECURITY_BOUNDARY_VERSION:
+        return None, {}
+    return {"version": boundary["version"], "local_execution": boundary["local_execution"].get(repo),
+            "container": boundary["container"] if boundary["local_execution"].get(repo, {}).get("image") else None}, {
+        name: op for name, op in boundary["read_only_evidence"].items() if op["repo"] == repo}
 
 
 def marker(store):
@@ -161,8 +231,9 @@ def security_boundary(store, operator, policy):
             "archive_required": source_paths(local.get("archive_required", []), empty=True),
         }
     state_info = store.root.stat()
-    return {
-        "version": SECURITY_BOUNDARY_VERSION, "environment": "TEST", "test_owner": config["test_owner"],
+    extended = EXTENSIONS <= policy.keys()
+    boundary = {
+        "version": SECURITY_BOUNDARY_VERSION if extended else 1, "environment": "TEST", "test_owner": config["test_owner"],
         "repositories": repositories,
         "system_docs": [config["docs_repo"], str(docs), docs_identity],
         "executor": {"profile": "full-controller", "uid": os.getuid(), "state": str(store.root),
@@ -180,6 +251,15 @@ def security_boundary(store, operator, policy):
         "broker": {"source": True, "archives": True, "named_checks": True, "operations": [],
                    "git": [], "live": False, "shell": False},
     }
+    if extended:
+        from overnight_isolation import daytime_container_binding
+
+        local = policy["local_execution"]
+        container = daytime_container_binding() if any(rule["image"] for rule in local.values()) else None
+        reads = reviewed_evidence(store, config, catalogue, policy)
+        boundary.update(read_only_evidence=reads, local_execution=local, container=container)
+        boundary["broker"].update(operations=sorted(reads), shell=container is not None)
+    return boundary
 
 
 def policy_review(store, operator):
@@ -196,7 +276,9 @@ def policy_review(store, operator):
             "review_sha256": fingerprint([digest, boundary]),
             "policy": policy, "boundary_version": boundary["version"],
             "test_owner": boundary["test_owner"], "repositories": boundary["repositories"],
-            "broker": boundary["broker"]}
+            "broker": boundary["broker"],
+            "read_only_evidence": public_evidence(boundary.get("read_only_evidence", {})),
+            "local_execution": boundary.get("local_execution", {})}
 
 
 def current(store, operator):
@@ -214,7 +296,7 @@ def current(store, operator):
         boundary = None
         if policy["version"] == 3:
             boundary = security_boundary(store, operator, policy)
-            if (activation.get("version") != 2 or activation.get("boundary_version") != SECURITY_BOUNDARY_VERSION
+            if (activation.get("version") != 2 or activation.get("boundary_version") != boundary["version"]
                     or activation.get("boundary_sha256") != fingerprint(boundary)):
                 return {"mode": "manual", "status": "boundary_review_required"}, None, None
         elif "version" in activation:
@@ -227,11 +309,16 @@ def current(store, operator):
             "max_reserved_turns": policy["max_reserved_turns"]}, policy, boundary
 
 
-def status(store, operator, *, client=None, transport=None):
-    state, policy, _ = current(store, operator)
+def status(store, operator, *, client=None, transport=None, repository=None):
+    state, policy, boundary = current(store, operator)
     if policy is not None and client is not None:
         state["client_eligible"] = (client in policy["clients"] and
                                     (policy["version"] < 3 or policy["bindings"][client] == transport))
+    if boundary is not None and state.get("client_eligible", True) and repository in boundary["repositories"]:
+        capabilities, operations = capabilities_for(boundary, repository)
+        if capabilities is not None:
+            state["standing_evidence"] = public_evidence(operations)
+            state["local_execution"] = capabilities["local_execution"]
     return state
 
 
@@ -259,6 +346,11 @@ def activate(store, operator, digest):
         if boundary is not None:
             installed_runtime_pin()
             verify_isolation(store.root)
+            if boundary.get("container"):
+                from overnight_isolation import verify_daytime_container
+
+                for image in sorted({rule["image"] for rule in boundary["local_execution"].values() if rule["image"]}):
+                    verify_daytime_container(store.root, boundary["container"], image)
         confirm_local_operation("Activate bounded daytime TEST policy", policy["id"], digest)
         if _private_json(operator.daytime_policy)[1] != actual or (
                 boundary is not None and security_boundary(store, operator, policy) != boundary):
@@ -266,7 +358,7 @@ def activate(store, operator, digest):
         record = {"mode": "automatic_bounded", "policy_id": policy["id"],
                   "policy_sha256": actual, "activated_at": time.time()}
         if boundary is not None:
-            record.update(version=2, boundary_version=SECURITY_BOUNDARY_VERSION,
+            record.update(version=2, boundary_version=boundary["version"],
                           boundary_sha256=fingerprint(boundary))
         write_atomic(marker(store), canonical(record).encode())
     return {"status": "active", "policy_id": policy["id"], "expires_at_epoch": policy["expires_at_epoch"],
@@ -294,12 +386,15 @@ def eligible(store, operator, policy, boundary, row, manifest, client, transport
     elif (policy["bindings"][client] != transport
           or manifest.get("daytime_boundary_sha256") != fingerprint(boundary)):
         raise PolicyError("Client transport or exact proposal differs from persistent daytime authority")
-    if (manifest["mode"] != "local" or manifest["operations"] or
+    if (manifest["mode"] != "local" or "daytime_evidence_queries" in manifest or
             any(rule["git"] for rule in manifest["repos"].values())):
-        raise PolicyError("Standing daytime policy cannot grant Git or provider operations")
+        raise PolicyError("Standing daytime policy cannot grant Git publication, manual evidence or remote mutation")
     repo = manifest["tasks"][0]["repo"]
     if repo not in policy["repositories"] or set(manifest["repos"]) != {repo}:
         raise PolicyError("Repository is outside standing daytime authority")
+    capabilities, operations = capabilities_for(boundary, repo) if boundary is not None else (None, {})
+    if manifest.get("daytime_capabilities") != capabilities or manifest["operations"] != operations:
+        raise PolicyError("Exact proposal capabilities differ from the reviewed standing TEST scope")
     direct = manifest["direct_checkout"]
     if boundary is not None:
         approved = boundary["repositories"][repo]

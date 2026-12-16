@@ -1060,6 +1060,10 @@ class Operations:
         provenance = {"category": evidence_category(kind), "provider": provider, "kind": kind, "environment": "test",
                       "resource": spec["resource"], "query_sha256": query_hash,
                       **{key: query[key] for key in ("start", "end", "revision", "metric", "source") if key in query}}
+        if "daytime_capabilities" in self.run["manifest"]:
+            provenance.update(approval="persistent_daytime",
+                              boundary_sha256=self.run["manifest"]["daytime_boundary_sha256"],
+                              operation_scope_sha256=fingerprint(spec))
         try:
             body = {"operation_id": ident, "target": spec["target"], "scope": spec["scope"],
                     "query": query, "budget_seconds": budget - 1}

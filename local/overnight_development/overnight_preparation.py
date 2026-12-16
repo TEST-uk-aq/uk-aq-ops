@@ -596,12 +596,18 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                 raise PolicyError("A local manager may prepare only daytime work")
             options["manager_client"] = slug(manager_client)
             if not compiled["operations"]:
-                from overnight_daytime_policy import current, installed_runtime_pin
+                from overnight_daytime_policy import capabilities_for, current, installed_runtime_pin
                 _, standing, boundary = current(store, operator)
                 if (boundary is not None and repo in standing["repositories"]
                         and standing["bindings"].get(manager_client) == manager_transport):
                     options["daytime_boundary_sha256"] = fingerprint(boundary)
                     options["daytime_runtime_sha256"] = installed_runtime_pin()
+                    capabilities, operations = capabilities_for(boundary, repo)
+                    if capabilities is not None:
+                        options["daytime_capabilities"] = capabilities
+                        catalogue["operations"] = operations
+                        compiled["operations"] = sorted(operations)
+                        compiled["tasks"][0]["evidence_operations"] = sorted(operations)
         if profile:
             speed = request.get("speed", "standard")
             if speed not in ("standard", "fast"):
@@ -923,7 +929,13 @@ def require_daytime_launch(store, run):
                               run["id"])
         boundary = claim["daytime_boundary_sha256"]
         accepted = json.loads(admission["message"]) if admission else {}
-        if (run["manifest"].get("daytime_boundary_sha256") != boundary or run["manifest"]["operations"]
+        manifest = run["manifest"]
+        capabilities = manifest.get("daytime_capabilities")
+        capability_pin = fingerprint([capabilities, manifest["operations"]]) if capabilities is not None else None
+        if (manifest.get("daytime_boundary_sha256") != boundary
+                or (capabilities is None and manifest["operations"])
+                or accepted.get("daytime_capabilities_sha256") != capability_pin
+                or claim.get("daytime_capabilities_sha256") != capability_pin
                 or accepted.get("daytime_boundary_sha256") != boundary
                 or accepted.get("sha256") != receipt["sha256"] or accepted.get("proposal") != receipt["id"]
                 or accepted.get("client") != run["manifest"].get("manager_client")
@@ -991,6 +1003,8 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 if compare(remote_baseline, observed)["status"] != "matched":
                     raise PolicyError("Air and Pro scoped TEST checkout baselines differ at admission")
         elif daytime:
+            if "daytime_capabilities" in manifest:
+                raise PolicyError("Use automatic admission for the exact reviewed standing capabilities")
             with daytime_executor_slot(store, row["run"]):
                 pass
             operation = ("Confirm task-scoped TEST evidence reads and launch" if manifest["operations"]
@@ -1070,7 +1084,8 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
             approved = store.run(run_id)
             if manifest["mode"] == "overnight":
                 require_authority(approved)
-            evidence_authority(approved, proposal_sha256=digest)
+            if "daytime_capabilities" not in manifest:
+                evidence_authority(approved, proposal_sha256=digest)
             log.update(proposal=ident, run=run_id)
             minutes = operator.oscar.get("management_minutes", 0) if operator.oscar and not daytime else 0
             with store.tx():
@@ -1081,6 +1096,11 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                     "manage_until": min(until, time.time() + minutes * 60)}
                 if boundary_pin is not None:
                     grant["daytime_boundary_sha256"] = boundary_pin
+                capability_receipt = {}
+                if "daytime_capabilities" in manifest:
+                    capability_receipt["daytime_capabilities_sha256"] = fingerprint(
+                        [manifest["daytime_capabilities"], manifest["operations"]])
+                    grant.update(capability_receipt)
                 if task_evidence:
                     grant["daytime_evidence_sha256"] = fingerprint(manifest["daytime_evidence_queries"])
                 store.event(run_id, "proposal_initial_launch", canonical({"proposal": ident, **({"sha256": digest} if daytime else {}), **grant}))
@@ -1088,6 +1108,7 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                     store.event(run_id, "automatic_daytime_admission", canonical({"policy_id": standing["id"],
                                                                                   "client": automatic_client,
                                                                                   "proposal": ident, "sha256": digest,
+                                                                                  **capability_receipt,
                                                                                   **({"daytime_boundary_sha256": boundary_pin}
                                                                                      if boundary_pin is not None else {})}))
         # The runner acquires controller.lock itself and repeats its normal admission checks.
