@@ -570,7 +570,8 @@ def validate_manifest(manifest, config, root, *, provisional=False):
          ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256", "start_at", "baseline_policy",
           "exhaustion_policy", "management_minutes", "historical_findings", "development_profile",
           "manager_client", "manager_account", "usage_phase", "direct_checkout", "codex_sha256",
-          "air_baseline", "delegation_request_id", "permission_ceiling"))
+          "air_baseline", "delegation_request_id", "permission_ceiling", "daytime_boundary_sha256",
+          "daytime_runtime_sha256", "daytime_evidence_queries"))
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["mode"] not in {"local", "overnight"}:
         raise PolicyError("Unsupported run manifest version or mode")
     if "shared_findings" in manifest and manifest["shared_findings"] != SHARED_FINDINGS:
@@ -603,7 +604,7 @@ def validate_manifest(manifest, config, root, *, provisional=False):
             raise PolicyError("A development profile requires pinned TEST, executor and account settings")
         if profile == "daytime":
             if ("start_at" in manifest or "exhaustion_policy" in manifest or manifest.get("templates")
-                    or len(manifest["tasks"]) != 1 or len(manifest["repos"]) != 1 or manifest["operations"]
+                    or len(manifest["tasks"]) != 1 or len(manifest["repos"]) != 1
                     or manifest["max_tasks"] != 1 or manifest["experiments_per_task"] != 1
                     or "direct_checkout" not in manifest or "git_credentials" in config
                     or any(spec["git"] for spec in manifest["repos"].values())):
@@ -614,6 +615,11 @@ def validate_manifest(manifest, config, root, *, provisional=False):
             raise PolicyError("The local manager binding is restricted to daytime")
     elif any(key in manifest for key in ("manager_client", "manager_account", "usage_phase", "direct_checkout", "codex_sha256")):
         raise PolicyError("Select a development profile")
+    boundary_pins = {"daytime_boundary_sha256", "daytime_runtime_sha256"}
+    if boundary_pins.intersection(manifest) and (
+            profile != "daytime" or "manager_client" not in manifest or manifest["operations"]
+            or any(not re.fullmatch(r"[a-f0-9]{64}", manifest.get(key, "")) for key in boundary_pins)):
+        raise PolicyError("Persistent daytime authority is for bound source-only proposals")
     usage = manifest["usage"]
     if isinstance(usage, dict) and usage.get("mode") == "disabled":
         keys(usage, ("mode", "operator_reason"))
@@ -704,10 +710,32 @@ def validate_manifest(manifest, config, root, *, provisional=False):
     ops = manifest["operations"]
     if not isinstance(ops, dict) or len(ops) > 20:
         raise PolicyError("Authorise at most 20 named operations")
+    evidence_queries = manifest.get("daytime_evidence_queries")
+    if "daytime_evidence_queries" in manifest or (profile == "daytime" and ops):
+        if (profile != "daytime" or not isinstance(evidence_queries, dict)
+                or not 1 <= len(evidence_queries) <= 8 or set(evidence_queries) != set(ops)):
+            raise PolicyError("Direct daytime operations require exact named TEST evidence queries")
+        bounded_json(evidence_queries, 12_000)
+        if contains_secret(canonical(evidence_queries)):
+            raise PolicyError("Evidence queries must not contain credential-like material")
     for op, spec in ops.items():
         slug(op)
         keys(spec, ("class", "repo", "target", "resource", "adapter", "sha256", "timeout", "max_calls",
                     "scope", "rollback"))
+        if evidence_queries is not None:
+            from overnight_evidence import EvidenceError, validate_query
+            queries = evidence_queries[op]
+            if (spec.get("class") != "evidence" or not isinstance(queries, list) or not 1 <= len(queries) <= 8
+                    or any(not isinstance(query, dict) or "cursor" in query for query in queries)
+                    or len({fingerprint(query) for query in queries}) != len(queries)):
+                raise PolicyError("Daytime evidence permits distinct, bounded read queries with broker-managed pagination")
+            try:
+                for query in queries:
+                    validate_query(query, spec["scope"])
+            except EvidenceError as exc:
+                raise PolicyError(str(exc)) from None
+            if contains_secret(spec["target"]):
+                raise PolicyError("TEST evidence target must be a screened resource identity")
         if spec["class"] not in REMOTE_CLASSES or spec["repo"] not in repos:
             raise PolicyError("Unsupported remote operation class or repository")
         slug(spec["resource"])

@@ -374,7 +374,8 @@ class Runner:
         diagnostic = verify_isolation(self.store.root, self.tick)
         if self.mode == "overnight":
             require_authority(self.run)
-        evidence_authority(self.run)
+        if "daytime_evidence_queries" not in self.run["manifest"]:
+            evidence_authority(self.run)
         return diagnostic
 
     def cycle(self, *, admitted=None):
@@ -679,6 +680,8 @@ class Runner:
         if evidence:
             from overnight_evidence import query_guidance
             details["evidence_capabilities"] = evidence
+            if "daytime_evidence_queries" in self.run["manifest"]:
+                details["exact_evidence_queries"] = self.run["manifest"]["daytime_evidence_queries"]
             details["evidence_parameters"] = query_guidance({
                 kind for cap in evidence.values() for kind in cap["kinds"]})
         historical = {

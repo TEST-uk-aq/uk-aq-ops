@@ -17,15 +17,14 @@ from typing import Annotated, Literal
 import anyio
 from mcp.server.lowlevel import Server
 from mcp import types
-from pydantic import AfterValidator, Field, StringConstraints, ValidationError
+from pydantic import AfterValidator, Field, JsonValue, StringConstraints, ValidationError
 
 from overnight import spawn_background, view
 from overnight_installation import profile_for
 from overnight_checkout import MAX_PATHS, direct_diff, direct_report
-from overnight_policy import PolicyError, clean, fingerprint, keys, private_dir, slug, utc
+from overnight_policy import PolicyError, clean, contains_secret, fingerprint, keys, private_dir, slug, utc
 from overnight_preparation import Operator, PrivatePathError, launch_run, prepare_run, private_path, read_object
-from overnight_state import Store
-from overnight_state import write_atomic
+from overnight_state import LockBusy, Store, write_atomic
 from overnight_usage import aggregate_usage, usage_report
 from overnight_toolbox import OPERATIONS, Toolbox
 from overnight_toolbox_args import SCHEMAS
@@ -59,6 +58,8 @@ class DaytimeRequest(Arguments):
     usage_phase: Literal["implementation", "rework"] = "implementation"
     reserves: Reserves = Field(default_factory=Reserves)
     buffers: Reserves = Field(default_factory=Reserves)
+    evidence_queries: Annotated[dict[Name, Annotated[list[dict[str, JsonValue]], Field(min_length=1, max_length=8)]],
+                                Field(max_length=8)] | None = None
 
 
 class Prepare(Arguments):
@@ -77,8 +78,8 @@ class Admit(Job):
     sha256: Digest
 
 
-class Empty(Arguments):
-    pass
+class CapabilitySelection(Arguments):
+    repository: Name | None = None
 
 
 class Receipt(Arguments):
@@ -109,9 +110,9 @@ class JobReport(Job):
 
 
 TOOLS = {
-    "prepare_daytime": Tool(Prepare, "Prepare a bounded, inert direct TEST proposal. The operator approves and launches locally.", write=True),
-    "automatic_admit": Tool(Admit, "Admit one exact eligible daytime proposal under active operator standing policy.", write=True),
-    "daytime_policy_status": Tool(Empty, "Read the Pro's bounded daytime admission mode.", idempotent=True),
+    "prepare_daytime": Tool(Prepare, "Turn the current task into one exact, inert TEST objective for Luna. Sol manages preparation and admission under active standing authority.", write=True),
+    "automatic_admit": Tool(Admit, "Admit one exact eligible daytime proposal. On successful launch immediately call job_wait with that job and up to 1800 seconds. A busy executor can be tried later explicitly.", write=True),
+    "daytime_policy_status": Tool(CapabilitySelection, "Read standing admission availability and, for a named TEST repository, discover registered exact-query evidence capabilities.", idempotent=True),
     "prepare_receipt": Tool(Receipt, "Look up one exact Air preparation identity after an uncertain response.", idempotent=True),
     "job_handover": Tool(Handover, "Review the exact completed TEST checkout baseline and handover.", idempotent=True),
     "registration_status": Tool(RegistrationSelection, "Inspect targeted durable TEST registration and current committed authority.", idempotent=True),
@@ -119,7 +120,7 @@ TOOLS = {
     "registration_refresh": Tool(RegistrationSelection, "Refresh an inert exact TEST registration proposal when needed.", write=True),
     "job_status": Tool(Job, "Read status for the exact locally bound job.", idempotent=True),
     "job_wait": Tool(JobWait, "Wait deterministically for the exact job invocation to exit, default 1800 seconds, maximum 3600 seconds. "
-                     "Prefer this to repeated status polling; a timeout does not stop or resubmit work. "
+                     "Call immediately after admission for up to 1800 seconds. While blocked do no other task work. If still running, wait again without polling or resubmitting. "
                      "Exit is not successful completion or verified handover.", idempotent=True),
     "job_report": Tool(JobReport, "Read screened implementation evidence, archives and changed-file inventory.", idempotent=True),
     "job_diff": Tool(Diff, "Review one page of exact delegated source changes against its pre-change working-tree bytes.",
@@ -138,6 +139,11 @@ class Binding:
     client: str
     delegation: Path | None = None
     registration: Path | None = None
+    instance: str | None = None
+
+    @property
+    def transport(self):
+        return {"transport": "ssh", "instance": self.instance} if self.instance else {"transport": "local"}
 
     @property
     def toolbox_only(self):
@@ -165,6 +171,7 @@ class Binding:
         broad = direct.get("source_mode") == "repository"
         return {
             **project("proposal", draft, None, draft["proposal"]),
+            "admission_path": ("operator_task_confirmation" if draft["operations"] else "standing_if_eligible"),
             "job": draft["proposal"], "profile": "daytime", "head": direct["head"],
             "reviewed_dirty_paths": None if broad else [name for name, pin in direct["files"].items() if pin["dirty"]],
             "pre_existing_edit_count": direct["pre_existing_edits"] if broad else None,
@@ -175,7 +182,8 @@ class Binding:
             "operator_commands": {name: shlex.join([sys.executable, "-E", "-s", "-B",
                 str(Path(__file__).with_name("overnight.py")), "--root", str(self.state), "--operator", str(self.operator),
                 name, draft["proposal"], *(("--sha256", draft["sha256"]) if name == "launch-run" else ())])
-                for name in ("proposal", "capability-review", "launch-run")},
+                for name in (("proposal", "launch-run") if draft["operations"]
+                             else ("proposal", "capability-review", "launch-run"))},
         }
 
     def job(self, store, ident):
@@ -244,15 +252,32 @@ class Binding:
                 return client.call(name, params)
             if name == "daytime_policy_status":
                 from overnight_daytime_policy import status
-                return status(store, Operator(self.operator))
+                operator = Operator(self.operator)
+                result = status(store, operator, client=self.client, transport=self.transport)
+                if params.get("repository"):
+                    catalogue = operator.catalogue()
+                    repo = params["repository"]
+                    if repo not in catalogue["repositories"]:
+                        raise PolicyError("Select an operator-registered TEST executor repository")
+                    result["registered_evidence"] = {
+                        name: {"provider": spec["scope"]["provider"], "kinds": spec["scope"]["kinds"],
+                               "resource": spec["resource"], "max_calls": spec["max_calls"],
+                               "authority": "exact_operator_task_confirmation"}
+                        for name, spec in catalogue["operations"].items()
+                        if spec["class"] == "evidence" and spec["repo"] == repo
+                        and spec["scope"].get("environment") == "test"
+                        and not contains_secret(name + " " + spec["resource"])
+                    }
+                return result
             if name == "prepare_daytime":
                 request = {**params["request"], "profile": "daytime"}
-                draft = prepare_run(store, Operator(self.operator), request, manager_client=self.client)
+                draft = prepare_run(store, Operator(self.operator), request, manager_client=self.client,
+                                    manager_transport=self.transport)
                 return self.approval(draft)
             if name == "automatic_admit":
                 self.job(store, params["job"])
                 result = launch_run(store, Operator(self.operator), params["job"], params["sha256"],
-                                    spawn_background, caffeinate=False, automatic_client=self.client)
+                                    spawn_background, caffeinate=False, automatic_client=self.client, manager_transport=self.transport)
                 return {"job": params["job"], "approval_mode": "automatic_bounded", **result}
             if name == "job_handover":
                 from overnight_delegation_baseline import observe, recorded_result, verify_recorded_observation
@@ -439,19 +464,29 @@ async def serve(binding):
                                         structuredContent=payload)
         except ValidationError:
             message = "Supply the documented bounded parameters."
+        except LockBusy:
+            message = "Luna controller is busy; try again explicitly when it is available."
         except PolicyError as exc:
             message = clean(str(exc), 600)
         except (ValueError, TypeError, KeyError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
             message = "Local controller request failed. Inspect the private controller report."
         return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=message)])
 
-    server = Server(SERVER_NAME, version="1.1.0", on_list_tools=list_tools, on_call_tool=call_tool,
-                    instructions="Local deterministic development evidence and TEST job access. The operator reviews and launches exact proposals in Terminal. "
-                                 "Use local archive_ensure before eligible TEST source edits; leave a delegated repository to Luna until its invocation exits and Dropbox synchronises. "
-                                 "Prefer job_wait over repeated job_status polling. On timeout, wait again only if needed; never resubmit a job because waiting timed out. "
-                                 "After invocation exit, verify handover once, use its available report or job_report for missing evidence, "
-                                 "review the actual changed files and required structural results independently, and report unresolved work. "
-                                 "Do not repeatedly retrieve unchanged evidence or automatically start an open-ended rework loop.")
+    server = Server(SERVER_NAME, version="1.2.0", on_list_tools=list_tools, on_call_tool=call_tool,
+                    instructions="Sol owns the original TEST task. Discover the available tools; use deterministic "
+                                 "tools first. Delegate suitable implementation, investigation, authorised validation, "
+                                 "diagnosis and corrective work to Luna when reliable and efficient. Supply an objective "
+                                 "and acceptance criteria, without duplicating the implementation. If working directly, "
+                                 "record the concise reason. Manage ordinary standing admission yourself. "
+                                 "Only use the exact operator-approved path for exceptional authority. "
+                                 "Immediately after successful launch call job_wait once for up to 1800 seconds, "
+                                 "or less at the user's request. While waiting do no other task work. If still active, "
+                                 "wait again without intermediate status or report calls. Report busy before launch "
+                                 "and never retry admission automatically. Verify handover after invocation exit and "
+                                 "Dropbox sync. Independently review changed source and applicable operational evidence, "
+                                 "fetch only missing report evidence, and complete the original task. "
+                                 "Report the delegation choice, elapsed time, available usage evidence, "
+                                 "review and rework disposition without assuming savings.")
     await serve_tunnel_stdio(server)
 
 

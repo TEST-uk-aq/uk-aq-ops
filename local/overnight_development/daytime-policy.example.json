@@ -1,6 +1,6 @@
 {
-  "version": 2,
-  "id": "reviewed-test-daytime-period",
+  "version": 3,
+  "id": "reviewed-test-daytime",
   "mode": "manual",
   "clients": [
     "pro-interactive",
@@ -35,5 +35,13 @@
   "max_jobs": null,
   "max_reserved_turns": null,
   "expires_at_epoch": null,
-  "capabilities_sha256": "REPLACE_WITH_REVIEWED_CAPABILITY_FINGERPRINT"
+  "bindings": {
+    "pro-interactive": {
+      "transport": "local"
+    },
+    "air-interactive": {
+      "transport": "ssh",
+      "instance": "REPLACE_WITH_REVIEWED_PRO_INSTANCE"
+    }
+  }
 }

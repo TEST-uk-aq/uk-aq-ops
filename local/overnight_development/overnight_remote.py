@@ -79,13 +79,22 @@ def scoped_git_token(config):
     return token
 
 
-def evidence_authority(run):
+def evidence_authority(run, *, proposal_sha256=None):
     names = {name for name, op in run["manifest"]["operations"].items() if op["class"] == "evidence"}
     if not names:
         return
     config = run["config"]
     try:
         review = load_json(private_file(Path(config["authority"])), 32_000)
+        if "daytime_evidence_queries" in run["manifest"]:
+            if (run["manifest"].get("development_profile") != "daytime" or review.get("daytime_task_authority") != 1
+                    or review.get("scope_sha256") != run["scope_hash"]
+                    or review.get("proposal_sha256") != proposal_sha256
+                    or review.get("controller_sha256") != controller_fingerprint()
+                    or review.get("codex_sha256") != file_hash(Path(config["codex_binary"]))
+                    or time.time() >= run["deadline"]):
+                raise PolicyError("Missing exact, current operator task authority for daytime evidence")
+            return
         checks = review["evidence"]
         records = checks["hosted_evidence"]
         expiry = review["expires_at_epoch"]
@@ -1012,12 +1021,15 @@ class Operations:
         except (ValueError, RecursionError, TypeError):
             raise PolicyError("Evidence query must be a supported typed JSON object") from None
 
+        cursor = query.pop("cursor", None)
+        query_hash = fingerprint(query)
+        exact_queries = self.run["manifest"].get("daytime_evidence_queries")
+        if exact_queries is not None and query_hash not in {fingerprint(item) for item in exact_queries.get(name, [])}:
+            raise PolicyError("Evidence query differs from the exact operator-confirmed TEST task")
         evidence_profile(spec)
         adapter = Path(spec["adapter"])
         if adapter.is_symlink() or file_hash(adapter) != spec["sha256"]:
             raise PolicyError("Evidence adapter differs from the operator-authorised executable")
-        cursor = query.pop("cursor", None)
-        query_hash = fingerprint(query)
         if cursor:
             old = self.store.one("SELECT evidence FROM operations WHERE id=? AND run=? AND task=? "
                                  "AND name=? AND class='evidence' AND status='confirmed'",

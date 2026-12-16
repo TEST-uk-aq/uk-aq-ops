@@ -16,7 +16,7 @@ from overnight_manager_mcp import Binding, DaytimeRequest
 from overnight_policy import PolicyError, clean, fingerprint, private_dir
 from overnight_preparation import Operator, launch_run, prepare_run, read_object
 from overnight_proposals import summary
-from overnight_state import Store
+from overnight_state import LockBusy, Store
 
 
 def emit(value):
@@ -55,7 +55,7 @@ def dispatch(store, binding, method, arguments):
             return binding.approval(summary(store, prior["id"]))
         draft = prepare_run(store, operator, {**request, "profile": "daytime"},
                             manager_client=binding.client, remote_baseline=baseline,
-                            remote_request_id=request_id)
+                            remote_request_id=request_id, manager_transport=binding.transport)
         return binding.approval(draft)
     if method == "prepare_receipt":
         request_id = arguments.get("request_id")
@@ -70,7 +70,7 @@ def dispatch(store, binding, method, arguments):
             raise PolicyError("Supply the exact proposal and full fingerprint")
         binding.job(store, job)
         result = launch_run(store, operator, job, sha256, spawn_background, caffeinate=False,
-                            automatic_client=binding.client, remote_baseline=arguments.get("baseline"))
+                            automatic_client=binding.client, remote_baseline=arguments.get("baseline"), manager_transport=binding.transport)
         return {"job": job, "approval_mode": "automatic_bounded", **result}
     if method == "handover":
         job = arguments.get("job")
@@ -134,7 +134,8 @@ def main():
     args = parser.parse_args()
     try:
         value = settings(args.settings)
-        binding = Binding(private_dir(Path(value["state"])), Path(value["operator"]), value["client"])
+        binding = Binding(private_dir(Path(value["state"])), Path(value["operator"]), value["client"],
+                          instance=value["instance"])
         Operator(binding.operator)
         if binding.toolbox_only:
             raise PolicyError("Only the Pro full-controller profile may serve restricted delegation")
@@ -156,6 +157,9 @@ def main():
             store.db.close()
         emit({"ok": True, "result": result})
         return 0
+    except LockBusy:
+        emit({"ok": False, "error": "Luna controller is busy; try again explicitly when it is available"})
+        return 2
     except (PolicyError, ValueError, KeyError, TypeError, OSError) as error:
         emit({"ok": False, "error": clean(str(error), 300) if isinstance(error, PolicyError)
               else "Restricted Pro request failed"})

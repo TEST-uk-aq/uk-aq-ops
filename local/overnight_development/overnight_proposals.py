@@ -216,11 +216,16 @@ def summary(store, ident):
             "budgets": {key: manifest[key] for key in ("turns_per_task", "experiments_per_task", "max_tasks")},
             "repositories": {name: {key: spec[key] for key in ("branch", "git", "read", "write", "checks", "agents_sha256", "agents_files", "baseline_revision")
                                      if key in spec} for name, spec in manifest["repos"].items()},
-            "operations": {name: {key: spec[key] for key in ("class", "repo", "target", "resource", "adapter", "sha256", "scope", "max_calls", "timeout", "rollback")}
-                           for name, spec in manifest["operations"].items()}}
+            "operations": {name: {key: spec[key] for key in
+                                  (("class", "repo", "target", "resource", "max_calls", "timeout")
+                                   if "daytime_evidence_queries" in manifest else
+                                   ("class", "repo", "target", "resource", "adapter", "sha256", "scope", "max_calls", "timeout", "rollback"))}
+                           for name, spec in manifest["operations"].items()},
+            **({"daytime_evidence_queries": manifest["daytime_evidence_queries"]}
+               if "daytime_evidence_queries" in manifest else {})}
 
 
-def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=False):
+def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=False, daytime_boundary=None):
     from overnight_remote import evidence_authority, require_authority
     with lock(store.root / "proposals.lock"):
         row = store.one("SELECT * FROM proposals WHERE id=?", ident)
@@ -235,17 +240,26 @@ def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=Fa
         validate_config(config, store.root)
         validate_manifest(manifest, config, store.root)
         has_evidence = any(op["class"] == "evidence" for op in manifest["operations"].values())
-        if manifest["mode"] == "overnight" or has_evidence or "direct_checkout" in manifest:
-            if not evidence_path:
-                raise PolicyError("Supply the operator-verified catalogue capability record")
-            verified = load_json(private_file(evidence_path.expanduser()))
-            if verified.get("capabilities_sha256") != row["capabilities"]:
-                raise PolicyError("Capability evidence is for a different catalogue")
-            pin = manifest.get("controller_sha256")
-            if pin:
-                from overnight_policy import controller_fingerprint
-                if verified.get("controller_sha256") != pin or pin != controller_fingerprint():
-                    raise PolicyError("Capability evidence is for a different installed controller")
+        if daytime_boundary is not None:
+            if (manifest.get("development_profile") != "daytime" or manifest["operations"]
+                    or manifest.get("daytime_boundary_sha256") != daytime_boundary or evidence_path is not None):
+                raise PolicyError("Persistent source authority is outside the exact daytime proposal")
+        elif manifest["mode"] == "overnight" or has_evidence or "direct_checkout" in manifest:
+            if "daytime_evidence_queries" in manifest:
+                # Only launch-run reaches this branch after the local Terminal dialog.
+                verified = {"daytime_task_authority": 1, "proposal_sha256": digest,
+                            "controller_sha256": manifest["controller_sha256"], "codex_sha256": manifest["codex_sha256"]}
+            else:
+                if not evidence_path:
+                    raise PolicyError("Supply the operator-verified catalogue capability record")
+                verified = load_json(private_file(evidence_path.expanduser()))
+                if verified.get("capabilities_sha256") != row["capabilities"]:
+                    raise PolicyError("Capability evidence is for a different catalogue")
+                pin = manifest.get("controller_sha256")
+                if pin:
+                    from overnight_policy import controller_fingerprint
+                    if verified.get("controller_sha256") != pin or pin != controller_fingerprint():
+                        raise PolicyError("Capability evidence is for a different installed controller")
             directory = store.root / "proposal-authorities"
             directory.mkdir(mode=0o700, exist_ok=True)
             authority = directory / (ident + ".json")
@@ -257,6 +271,6 @@ def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=Fa
             if manifest["mode"] == "overnight":
                 require_authority(run_authority)
             if has_evidence:
-                evidence_authority(run_authority)
+                evidence_authority(run_authority, proposal_sha256=digest)
         run = store.prepare(config, manifest, proposal=ident)
         return {"run": run, "scope_sha256": store.run(run)["scope_hash"], "proposal": ident}

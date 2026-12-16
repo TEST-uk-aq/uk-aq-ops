@@ -334,6 +334,7 @@ def parser():
     window.add_argument("date")
     window.add_argument("--run")
     commands.add_parser("runs")
+    commands.add_parser("daytime-policy-review", help="review persistent daytime capability and standing policy")
     commands.add_parser("daytime-policy-status", help="inspect private standing daytime admission mode")
     policy_activate = commands.add_parser("daytime-policy-activate", help="operator-confirm exact bounded policy")
     policy_activate.add_argument("--sha256", required=True)
@@ -520,10 +521,12 @@ def main():
             return 0
         store = Store(root)
         if args.command.startswith("daytime-policy-"):
-            from overnight_daytime_policy import activate, disable, status
+            from overnight_daytime_policy import activate, disable, policy_review, status
             operator = Operator(args.operator)
             if args.command == "daytime-policy-status":
                 json_output(status(store, operator))
+            elif args.command == "daytime-policy-review":
+                json_output(policy_review(store, operator))
             elif args.command == "daytime-policy-activate":
                 json_output(activate(store, operator, args.sha256))
             else:

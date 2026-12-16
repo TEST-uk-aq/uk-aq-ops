@@ -119,7 +119,7 @@ First review and commit the complete TEST Ops source set through the ordinary op
 
 On the Air, use the identical reviewed TEST Ops commit, with `--profile toolbox-client` for `inspect` and `prepare`, then separately activate its prepared version. Keep the Air's existing local registration, no executor repositories and no LIVE evidence registrations. On each Mac, separately enable local TEST archive eligibility for the reviewed registered repositories under the existing operator registration policy; this one-time registration change does not expand executor write permissions. `luna mcp` serves all four local archive functions even when Pro is unavailable. Add `"registration"` to each private manager binding only if its registration file is not at the standard private location. The `registration_status`, `registration_review` and `registration_refresh` MCP calls remain local on both machines; registration apply and rollback remain operator CLI operations. Ordinary committed TEST source, System Docs and AGENTS changes now select current authority for new work without a registration refresh. Existing approved jobs retain their original pins.
 
-On the Pro, add a private `daytime_policy` absolute path to its daytime `operator.json`. Copy `daytime-policy.example.json` to that private path with mode `0600` and a mode-`0700` parent; fill a unique period ID, actual client bindings, registered TEST repository/path/check ceilings, existing reserve/buffer minima, finite job and aggregate limits, expiry and the reviewed capability fingerprint. The safe default is `manual`. Only after reviewing the installed source and current capability record, set `automatic_bounded` and run `luna --operator ABSOLUTE_DAYTIME_OPERATOR daytime-policy-activate --sha256 FULL_POLICY_FILE_SHA256` in the Pro's interactive Terminal. The macOS dialog confirms the exact activation. `daytime-policy-status` reports its mode; `daytime-policy-disable` immediately withdraws new automatic admission after local operator confirmation. An absent, changed, stale or expired policy falls back to manual mode. No MCP method writes or re-enables policy.
+For the Pro standing admission setup, use [persistent daytime approval](#upgrade-for-persistent-daytime-approval). Existing version-1 and version-2 policy files and recorded runs retain their earlier semantics.
 
 For Air delegation, copy `delegation-server.example.json` to the Pro's private configuration and `delegation-client.example.json` to the Air's private configuration. Use the same unique Pro instance and Air client identity in both files. The Air's `manager.json` adds only `"delegation": "/absolute/private/path/to/delegation-client.json"`; its local `operator.json` and repository roots remain Air-local. Configure a **separate restricted SSH identity** using the operator's existing local and Tailscale routes. Its Pro `authorized_keys` entry must force the exact installed `overnight_delegation_server.py --settings ABSOLUTE_PRIVATE_SERVER_SETTINGS` command with `restrict`, no pty, no forwarding and no general shell. Keep ordinary operator SSH separate. Both route aliases use the same restricted identity, pinned known host keys and Pro instance. The client sends only the fixed `uk-aq-luna-delegation-v1` marker; the server refuses other original commands. Validate the Pro server with its `--check-config` option and the Air manager with `luna mcp` before accepting a real job. Do not weaken strict host-key checks or make the Pro endpoint public.
 
@@ -140,3 +140,43 @@ For isolated overnight development, the operator can review the private executor
 For automatic daytime admission, copy `daytime-policy.example.json` version 2 into the Pro's private `daytime_policy` path. Review the seven repository names, client bindings, model/speed/effort, required archive authority, capability digest, five-hour and weekly reserves/buffers, turn/time/job/aggregate ceilings and expiry. The empty `checks` list means the exact currently reviewed per-repository check set; it is not a check bypass. Leave `mode` as `manual` until a separate operator decision. To enable, set `automatic_bounded`, review the full private file digest and use `daytime-policy-activate --sha256 FULL_POLICY_FILE_SHA256` in the Pro Terminal. This does not reset or extend an existing period. `daytime-policy-disable` withdraws new automatic admissions. Sol can then submit a repository and objective; `files` and `read_files` are optional hints in repository mode. No Git, push, PR, deployment or provider operation follows from this policy.
 
 For a real acceptance run after installation, independently observe the same repository baseline on Air and Pro, make a representative daytime edit discovered after admission, inspect first-copy receipts, applicable structural evidence, exact uncommitted/unstaged handover and paginated `job_report` and diff. Delegated handover pages are assembled and checked against full Pro digests before Air compares its own checkout. Separately exercise an isolated overnight candidate with a newly discovered ordinary source path, its archive and retained-candidate review under explicit Git permissions. Functional TEST validation requires its own operational authorisation. To roll back, first disable standing admission, resolve active work and verify Dropbox handover; then reactivate the previous installed version on each Mac. Use the exact registration backup and `registration-rollback` digest procedure above to restore private catalogue source permissions. Leave working trees, first copies, historical jobs and reports intact.
+
+## Upgrade for persistent daytime approval
+
+After source review and an operator commit, use the same clean TEST Ops revision on both Macs. Preserve the existing runtime versions, state, bindings and restricted SSH settings. Wait for outstanding jobs and Dropbox handover before switching.
+
+On the Pro, run from the TEST Ops checkout:
+
+```sh
+python3.14 local/overnight_development/install_luna.py inspect --source "$PWD" --profile full-controller
+python3.14 local/overnight_development/install_luna.py prepare --source "$PWD" --profile full-controller --source-sha256 PRO_REVIEWED_SHA256
+luna activate PRO_PREPARED_VERSION
+luna version
+```
+
+On the Air, run from the same committed TEST Ops revision:
+
+```sh
+python3.14 local/overnight_development/install_luna.py inspect --source "$PWD" --profile toolbox-client
+python3.14 local/overnight_development/install_luna.py prepare --source "$PWD" --profile toolbox-client --source-sha256 AIR_REVIEWED_SHA256
+luna activate AIR_PREPARED_VERSION
+luna version
+```
+
+Use the exact digest from each inspection report and version from each preparation report. If the current Pro SSH forced command references a specific prior version directory, repoint its existing restricted entry to the reviewed new version's interpreter and `overnight_delegation_server.py`. Keep the same settings path, instance, key restrictions and host-key pins. Verify both applications use the existing `luna mcp` entry with `tool_timeout_sec = 3900` on each Mac. Restart Codex desktop and the VS Code Codex extension to reload the server. The ordinary blocking wait requests 1800 seconds. The controller still accepts up to 3600 seconds and leaves 300 seconds of headroom at the maximum on the restricted SSH route and Codex client.
+
+On the Pro, preserve a copy of the existing private daytime policy. Use [the version-3 template](daytime-policy.example.json) at the existing operator setting's absolute `daytime_policy` path, with mode `0600` in its private `0700` directory. Copy only the intended existing repositories, effective reserve/buffer settings, finite per-job limits and client IDs. A local client uses `{"transport":"local"}`. For Air use `{"transport":"ssh","instance":"REVIEWED_PRO_INSTANCE"}` with the instance from the existing Pro restricted delegation binding. Set `mode` to `automatic_bounded` for review. Leave the three aggregate and expiry fields at JSON null for the approved unlimited standing capacity. Policy creation alone leaves automatic admission inactive.
+
+In the Pro's interactive Terminal, using the exact state and operator paths from the existing manager binding:
+
+```sh
+luna --root "$luna_state" --operator "$luna_operator" daytime-policy-review
+luna --root "$luna_state" --operator "$luna_operator" daytime-policy-activate --sha256 REVIEW_SHA256
+luna --root "$luna_state" --operator "$luna_operator" daytime-policy-status
+```
+
+Use the combined `review_sha256` returned by the review command and accept the macOS dialog when the displayed TEST boundary is correct. The persistent status should report `automatic_bounded` and `capability_approval: persistent`. There is no proposal or executor invocation during setup. Use `daytime-policy-disable` with the same parameters and local confirmation to revoke new automatic admission. Existing jobs keep their exact scope; use the existing pause/stop controls when needed. After a reviewed runtime upgrade or ordinary committed source/contract advance, verify status and prepare new jobs against the current pins. A changed boundary or incompatible format requires a fresh review. Changes to code-level isolation, path or broker semantics require incrementing the daytime security boundary version when the canonical inputs do not already reflect them.
+
+For rollback, disable new standing admission, resolve and hand over active work, then run `luna rollback` on each Mac. Restore the previous SSH command if it was version-pinned. If restoring a legacy private policy, use its retained explicit activation process. Keep archived source, job evidence and prior runtime directories.
+
+For real acceptance, delegate a meaningful registered TEST change from the Pro, then a separate representative Air-originated job with Dropbox handover. Independently review actual unstaged source, archives, named checks, timing and usage. Exercise exact task approval with a known TEST revision's Cloud Run logs and an independently verifiable scoped TEST database read, if those profiles are registered. Check refusal of a query or target outside the approved scope. Where an operator independently authorises and performs deployment or a write, use the returned revision or operation ID to verify real TEST readback and diagnose discrepancies. Record unavailable profiles and acceptance evidence still outstanding.

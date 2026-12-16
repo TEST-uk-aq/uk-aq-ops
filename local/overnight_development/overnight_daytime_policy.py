@@ -8,28 +8,34 @@ from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
-import stat
 import time
 
-from overnight_policy import PolicyError, canonical, private_dir, relative, slug
-from overnight_state import lock, write_atomic
+from overnight_policy import (PolicyError, canonical, fingerprint, overnight_auth_home, private_dir,
+                              private_file, relative, slug, validate_check_rules, validate_config)
+from overnight_state import lock, unique_fields, write_atomic
+
+
+# Bump when daytime isolation, protected-path or source/broker semantics materially change.
+SECURITY_BOUNDARY_VERSION = 1
 
 
 def _private_json(path):
     path = Path(path)
     if not path.is_absolute() or path.is_symlink() or not path.is_file():
         raise PolicyError("Standing daytime policy is not a private ordinary file")
-    mode = path.stat().st_mode
-    if not stat.S_ISREG(mode) or mode & 0o077:
-        raise PolicyError("Standing daytime policy must have private permissions")
-    if path.parent.stat().st_mode & 0o077:
+    private_file(path)
+    parent = path.parent.stat()
+    if parent.st_mode & 0o077 or parent.st_uid != os.getuid():
         raise PolicyError("Standing daytime policy directory must be private")
     raw = path.read_bytes()
     if len(raw) > 32768:
         raise PolicyError("Standing daytime policy exceeds its bounded size")
-    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+    value = json.loads(raw, object_pairs_hook=unique_fields)
+    digest = fingerprint(value) if isinstance(value, dict) and value.get("version") == 3 else hashlib.sha256(raw).hexdigest()
+    return value, digest
 
 
 def validate(policy):
@@ -37,9 +43,14 @@ def validate(policy):
                 "models", "speeds", "efforts", "five_hour_reserve", "five_hour_buffer",
                 "weekly_reserve", "weekly_buffer",
                 "max_turns", "max_seconds", "max_jobs", "max_reserved_turns",
-                "expires_at_epoch", "capabilities_sha256"}
-    if not isinstance(policy, dict) or policy.get("version") not in (1, 2) or set(policy) != (
-            shared | ({"paths", "max_files", "max_read_files"} if policy["version"] == 1 else set())):
+                "expires_at_epoch"}
+    fields = {
+        1: {"capabilities_sha256", "paths", "max_files", "max_read_files"},
+        2: {"capabilities_sha256"},
+        3: {"bindings"},
+    }
+    version = policy.get("version") if isinstance(policy, dict) else None
+    if type(version) is not int or version not in fields or set(policy) != shared | fields[version]:
         raise PolicyError("Use the exact standing daytime policy schema")
     slug(policy["id"])
     if policy["mode"] not in ("manual", "automatic_bounded"):
@@ -49,7 +60,7 @@ def validate(policy):
     for key in ("clients", "repositories", "checks", "models", "speeds", "efforts",
                 *(("paths",) if policy["version"] == 1 else ())):
         values = policy[key]
-        if not isinstance(values, list) or (not values and not (policy["version"] == 2 and key == "checks")) or len(values) > 40 or len(set(values)) != len(values):
+        if not isinstance(values, list) or (not values and not (version >= 2 and key == "checks")) or len(values) > 40:
             raise PolicyError("Standing policy lists must be finite and distinct")
         for value in values:
             if not isinstance(value, str) or len(value) > 160:
@@ -59,6 +70,8 @@ def validate(policy):
                     raise PolicyError("Standing policy source ceiling is not canonical")
             elif key in ("clients", "repositories", "checks", "models"):
                 slug(value)
+        if len(set(values)) != len(values):
+            raise PolicyError("Standing policy lists must be distinct")
     if not set(policy["speeds"]) <= {"standard", "fast"} or not set(policy["efforts"]) <= {"low", "medium", "high", "xhigh"}:
         raise PolicyError("Standing policy model settings are unsupported")
     for key, ceiling in (("five_hour_reserve", 100), ("five_hour_buffer", 100),
@@ -67,16 +80,28 @@ def validate(policy):
                          ("max_turns", 100),
                          ("max_seconds", 86400), ("max_jobs", 100), ("max_reserved_turns", 1000)):
         value = policy[key]
-        if policy["version"] == 2 and key in ("max_jobs", "max_reserved_turns") and value is None:
+        if policy["version"] >= 2 and key in ("max_jobs", "max_reserved_turns") and value is None:
             continue
         if type(value) is not int or not 0 < value <= ceiling:
             raise PolicyError("Standing policy bounds must be finite positive integers")
     expiry = policy["expires_at_epoch"]
-    if not (policy["version"] == 2 and expiry is None) and (
+    if not (policy["version"] >= 2 and expiry is None) and (
             type(expiry) not in (int, float) or not time.time() < expiry <= time.time() + 7 * 86400):
         raise PolicyError("Standing daytime authority must expire within seven days")
-    if not isinstance(policy["capabilities_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", policy["capabilities_sha256"]):
-        raise PolicyError("Pin the reviewed controller capability identity")
+    if version < 3:
+        if not isinstance(policy["capabilities_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", policy["capabilities_sha256"]):
+            raise PolicyError("Pin the reviewed controller capability identity")
+    else:
+        bindings = policy["bindings"]
+        if not isinstance(bindings, dict) or set(bindings) != set(policy["clients"]):
+            raise PolicyError("Bind each standing client to its reviewed local or restricted SSH transport")
+        for binding in bindings.values():
+            if binding == {"transport": "local"}:
+                continue
+            if (not isinstance(binding, dict) or set(binding) != {"transport", "instance"}
+                    or binding["transport"] != "ssh" or not isinstance(binding["instance"], str)
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", binding["instance"])):
+                raise PolicyError("Pin the reviewed restricted SSH Pro instance")
     return policy
 
 
@@ -84,33 +109,139 @@ def marker(store):
     return private_dir(store.root) / "daytime-policy-active.json"
 
 
-def status(store, operator):
+def installed_runtime_pin():
+    from install_luna import InstallError, validate_version
+
+    try:
+        installed = validate_version(Path(__file__).resolve().parent)
+    except (InstallError, OSError, ValueError, TypeError) as exc:
+        raise PolicyError("Persistent daytime work requires an intact reviewed Luna installation") from exc
+    if installed["profile"] != "full-controller":
+        raise PolicyError("Persistent daytime work requires the Pro full-controller profile")
+    return installed["source_sha256"]
+
+
+def security_boundary(store, operator, policy):
+    """Canonical authority inputs, independent of current source and installed runtime bytes."""
+    from overnight_checkout import actual_repository, checkout_identity, register, source_paths
+    from overnight_isolation import SYSTEM_FILES, SYSTEM_READS
+    from overnight_workspace import OPERATIONAL_SETTINGS, PROTECTED, SENSITIVE_FILES
+
+    config = operator.controller_config()
+    for key in ("git_credentials", "docs_checkout", "codex_model", "codex_speed"):
+        config.pop(key, None)
+    catalogue = operator.catalogue()
+    tools = {rule["profile"] for repo in policy["repositories"]
+             for rule in catalogue["repositories"][repo].get("daytime_checks", {}).values() if "profile" in rule}
+    config["tool_profiles"] = {name: config.get("tool_profiles", {})[name] for name in tools}
+    validate_config(config, store.root, fill_tool_hashes=True)
+    if config["action_delivery"] != "structured_only":
+        raise PolicyError("Persistent daytime execution requires structured broker delivery")
+    docs, docs_identity = checkout_identity(catalogue["local_system_docs"], config["test_owner"], config["docs_repo"])
+    repositories = {}
+    for repo in sorted(policy["repositories"]):
+        entry, local, root, identity = register(catalogue, config, repo)
+        ceiling = entry["policy"]
+        rules = entry.get("daytime_checks", {})
+        validate_check_rules(rules, config)
+        if (ceiling.get("source_mode") != "repository" or ceiling.get("read") != ["."]
+                or ceiling.get("write") != ["."] or not local["archive_writes"] or not policy["archives"]
+                or set(policy["checks"]) - set(rules)
+                or not any(rule.get("builtin") == "scoped-diff-check" for rule in rules.values())):
+            raise PolicyError(f"Review ordinary daytime source, archive and structural authority for {repo}")
+        checks = {name: rule for name, rule in rules.items() if not policy["checks"] or name in policy["checks"]}
+        if checks != rules:
+            raise PolicyError(f"Standing policy must include all required daytime checks for {repo}")
+        git_info = (root / ".git").stat()
+        repositories[repo] = {
+            "root": str(root), "identity": identity, "git_identity": [git_info.st_dev, git_info.st_ino],
+            "repository": actual_repository(repo), "checks": checks, "source_mode": "repository",
+            "read": ceiling["read"], "write": ceiling["write"],
+            "archive_exempt": source_paths(local.get("archive_exempt", []), empty=True),
+            "archive_required": source_paths(local.get("archive_required", []), empty=True),
+        }
+    state_info = store.root.stat()
+    return {
+        "version": SECURITY_BOUNDARY_VERSION, "environment": "TEST", "test_owner": config["test_owner"],
+        "repositories": repositories,
+        "system_docs": [config["docs_repo"], str(docs), docs_identity],
+        "executor": {"profile": "full-controller", "uid": os.getuid(), "state": str(store.root),
+                     "state_identity": [state_info.st_dev, state_info.st_ino],
+                     "operator": str(operator.path), "isolation": "structured_only",
+                     "auth_home": str(overnight_auth_home()),
+                     **{key: config[key] for key in ("codex_binary", "codex_home", "repositories_root", "codex_account_sha256")}},
+        "tool_profiles": {name: config["tool_profiles"][name] for name in sorted(tools)},
+        "allowance": {"mode": "included_only", "base": catalogue["defaults"]["usage"],
+                      "daytime": catalogue.get("usage_profiles", {}).get("daytime", {})},
+        "isolation": {"system_files": SYSTEM_FILES, "system_reads": SYSTEM_READS},
+        "source_protections": {"directories": sorted(PROTECTED), "sensitive_files": sorted(SENSITIVE_FILES),
+                               "operational_settings": sorted(OPERATIONAL_SETTINGS)},
+        "bindings": policy["bindings"], "execution_policy": {key: policy[key] for key in ("models", "speeds", "efforts")},
+        "broker": {"source": True, "archives": True, "named_checks": True, "operations": [],
+                   "git": [], "live": False, "shell": False},
+    }
+
+
+def policy_review(store, operator):
+    if getattr(operator, "daytime_policy", None) is None:
+        raise PolicyError("Configure a private operator daytime policy first")
+    policy, digest = _private_json(operator.daytime_policy)
+    validate(policy)
+    if policy["version"] != 3 or policy["mode"] != "automatic_bounded":
+        raise PolicyError("Use an automatic_bounded version-3 persistent daytime policy")
+    installed_runtime_pin()
+    boundary = security_boundary(store, operator, policy)
+    # Account pin and private executor/tool paths remain in the private binding.
+    return {"status": "ready_for_operator_review",
+            "review_sha256": fingerprint([digest, boundary]),
+            "policy": policy, "boundary_version": boundary["version"],
+            "test_owner": boundary["test_owner"], "repositories": boundary["repositories"],
+            "broker": boundary["broker"]}
+
+
+def current(store, operator):
     path = getattr(operator, "daytime_policy", None)
-    active = marker(store)
-    if path is None or not active.exists():
-        return {"mode": "manual", "status": "inactive"}
+    if path is None or not marker(store).exists():
+        return {"mode": "manual", "status": "inactive"}, None, None
     try:
         policy, digest = _private_json(path)
-        activation, _ = _private_json(active)
+        activation, _ = _private_json(marker(store))
         validate(policy)
-        if (activation.get("policy_sha256") != digest or activation.get("policy_id") != policy["id"]
+        if (not isinstance(activation, dict) or activation.get("policy_sha256") != digest
+                or activation.get("policy_id") != policy["id"]
                 or activation.get("mode") != "automatic_bounded" or policy["mode"] != "automatic_bounded"):
             raise PolicyError("Standing daytime activation no longer matches the reviewed policy")
+        boundary = None
+        if policy["version"] == 3:
+            boundary = security_boundary(store, operator, policy)
+            if (activation.get("version") != 2 or activation.get("boundary_version") != SECURITY_BOUNDARY_VERSION
+                    or activation.get("boundary_sha256") != fingerprint(boundary)):
+                return {"mode": "manual", "status": "boundary_review_required"}, None, None
+        elif "version" in activation:
+            raise PolicyError("Incompatible standing daytime activation")
     except (OSError, ValueError, TypeError, KeyError, PolicyError):
-        return {"mode": "manual", "status": "stale_or_invalid"}
+        return {"mode": "manual", "status": "stale_or_invalid"}, None, None
     return {"mode": "automatic_bounded", "status": "active", "policy_id": policy["id"],
+            "capability_approval": "persistent" if boundary is not None else "legacy_expiring",
             "expires_at_epoch": policy["expires_at_epoch"], "max_jobs": policy["max_jobs"],
-            "max_reserved_turns": policy["max_reserved_turns"]}
+            "max_reserved_turns": policy["max_reserved_turns"]}, policy, boundary
+
+
+def status(store, operator, *, client=None, transport=None):
+    state, policy, _ = current(store, operator)
+    if policy is not None and client is not None:
+        state["client_eligible"] = (client in policy["clients"] and
+                                    (policy["version"] < 3 or policy["bindings"][client] == transport))
+    return state
 
 
 @contextmanager
 def active(store, operator):
     with lock(store.root / "daytime-policy.lock"):
-        state = status(store, operator)
+        state, policy, boundary = current(store, operator)
         if state["status"] != "active":
-            raise PolicyError("No current operator-activated bounded daytime policy")
-        policy, _ = _private_json(operator.daytime_policy)
-        yield policy
+            raise PolicyError(f"No current operator-activated bounded daytime policy ({state['status']})")
+        yield policy, boundary
 
 
 def activate(store, operator, digest):
@@ -119,13 +250,27 @@ def activate(store, operator, digest):
     with lock(store.root / "daytime-policy.lock"):
         policy, actual = _private_json(operator.daytime_policy)
         validate(policy)
-        if actual != digest or policy["mode"] != "automatic_bounded":
-            raise PolicyError("Review the exact bounded automatic policy digest")
+        boundary = security_boundary(store, operator, policy) if policy["version"] == 3 else None
+        reviewed = fingerprint([actual, boundary]) if boundary is not None else actual
+        if reviewed != digest or policy["mode"] != "automatic_bounded":
+            raise PolicyError("Review the exact standing policy and capability boundary digest")
+        from overnight_isolation import verify_isolation
         from overnight_preparation import confirm_local_operation
+        if boundary is not None:
+            installed_runtime_pin()
+            verify_isolation(store.root)
         confirm_local_operation("Activate bounded daytime TEST policy", policy["id"], digest)
-        write_atomic(marker(store), canonical({"mode": "automatic_bounded", "policy_id": policy["id"],
-                                              "policy_sha256": digest, "activated_at": time.time()}).encode())
-    return {"status": "active", "policy_id": policy["id"], "expires_at_epoch": policy["expires_at_epoch"]}
+        if _private_json(operator.daytime_policy)[1] != actual or (
+                boundary is not None and security_boundary(store, operator, policy) != boundary):
+            raise PolicyError("The standing policy or security boundary changed during operator confirmation")
+        record = {"mode": "automatic_bounded", "policy_id": policy["id"],
+                  "policy_sha256": actual, "activated_at": time.time()}
+        if boundary is not None:
+            record.update(version=2, boundary_version=SECURITY_BOUNDARY_VERSION,
+                          boundary_sha256=fingerprint(boundary))
+        write_atomic(marker(store), canonical(record).encode())
+    return {"status": "active", "policy_id": policy["id"], "expires_at_epoch": policy["expires_at_epoch"],
+            "capability_approval": "persistent" if boundary is not None else "legacy_expiring"}
 
 
 def disable(store):
@@ -138,13 +283,17 @@ def disable(store):
     return {"mode": "manual", "status": "disabled"}
 
 
-def eligible(store, operator, policy, row, manifest, client):
+def eligible(store, operator, policy, boundary, row, manifest, client, transport):
     if client not in policy["clients"] or manifest.get("manager_client") != client:
         raise PolicyError("Interactive client is outside standing daytime authority")
     if manifest.get("development_profile") != "daytime" or manifest.get("start_at"):
         raise PolicyError("Only immediate direct daytime proposals are eligible")
-    if row["capabilities"] != policy["capabilities_sha256"]:
-        raise PolicyError("Standing authority is for a different reviewed controller capability")
+    if boundary is None:
+        if row["capabilities"] != policy["capabilities_sha256"]:
+            raise PolicyError("Standing authority is for a different reviewed controller capability")
+    elif (policy["bindings"][client] != transport
+          or manifest.get("daytime_boundary_sha256") != fingerprint(boundary)):
+        raise PolicyError("Client transport or exact proposal differs from persistent daytime authority")
     if (manifest["mode"] != "local" or manifest["operations"] or
             any(rule["git"] for rule in manifest["repos"].values())):
         raise PolicyError("Standing daytime policy cannot grant Git or provider operations")
@@ -152,22 +301,27 @@ def eligible(store, operator, policy, row, manifest, client):
     if repo not in policy["repositories"] or set(manifest["repos"]) != {repo}:
         raise PolicyError("Repository is outside standing daytime authority")
     direct = manifest["direct_checkout"]
+    if boundary is not None:
+        approved = boundary["repositories"][repo]
+        if any(direct.get(key) != approved[key] for key in
+               ("root", "identity", "source_mode", "archive_exempt", "archive_required")):
+            raise PolicyError("Proposal checkout or archive policy differs from persistent daytime authority")
     files = direct["files"]
     writes = manifest["repos"][repo]["write"]
     reads = manifest["repos"][repo]["read"]
     catalogue_repo = operator.catalogue().get("repositories", {}).get(repo)
     if catalogue_repo is None:
         raise PolicyError("Repository is no longer in the reviewed controller catalogue")
-    reviewed_checks = catalogue_repo.get("daytime_checks", {}) if policy["version"] == 2 else {}
+    reviewed_checks = catalogue_repo.get("daytime_checks", {}) if policy["version"] >= 2 else {}
     admitted_checks = manifest["repos"][repo]["checks"]
     if (policy["version"] == 1 and
             (len(writes) > policy["max_files"] or len(files) - len(writes) > policy["max_read_files"]
              or not all(any(name == p or name.startswith(p.rstrip("/") + "/") for p in policy["paths"])
                         for name in files)) or
-            policy["version"] == 2 and (direct.get("source_mode") != "repository" or
+            policy["version"] >= 2 and (direct.get("source_mode") != "repository" or
                                          manifest["repos"][repo].get("source_mode") != "repository") or
             policy["version"] == 1 and not set(admitted_checks) <= set(policy["checks"]) or
-            policy["version"] == 2 and (
+            policy["version"] >= 2 and (
                 not reviewed_checks or
                 admitted_checks != {name: rule for name, rule in reviewed_checks.items()
                                     if not policy["checks"] or name in policy["checks"]} or
@@ -187,6 +341,18 @@ def eligible(store, operator, policy, row, manifest, client):
             or manifest["reasoning_effort"] not in policy["efforts"]):
         raise PolicyError("Budget or included allowance differs from standing authority")
     selected = json.loads(row["config"])
+    if boundary is not None:
+        executor = boundary["executor"]
+        if (any(selected.get(key) != executor[key] for key in
+                ("codex_binary", "codex_home", "repositories_root", "codex_account_sha256"))
+                or selected.get("action_delivery") != executor["isolation"]
+                or selected["test_owner"] != boundary["test_owner"]
+                or [selected["docs_repo"], direct["docs_root"], direct["docs_identity"]] != boundary["system_docs"]
+                or any(selected.get("tool_profiles", {}).get(name) != profile
+                       for name, profile in boundary["tool_profiles"].items())
+                or admitted_checks != boundary["repositories"][repo]["checks"]
+                or manifest["tasks"][0].get("reasoning_effort", manifest["reasoning_effort"]) not in policy["efforts"]):
+            raise PolicyError("Exact proposal exceeds the reviewed daytime security boundary")
     if selected.get("codex_model") not in policy["models"] or selected.get("codex_speed") not in policy["speeds"]:
         raise PolicyError("Model or speed is outside standing authority")
     count = store.one("""SELECT COUNT(*) AS n FROM events WHERE kind='automatic_daytime_admission'
