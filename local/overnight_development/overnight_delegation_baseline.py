@@ -18,6 +18,35 @@ from overnight_workspace import archive_eligible
 from overnight_workspace import permitted
 
 
+MODE_COMPARISON = "git-executable-v1"
+
+
+def logical_mode(mode):
+    """Compare ordinary cross-host modes by Git's owner-executable bit.
+
+    Special permission bits are not a benign synchronisation difference.
+    None still denotes absence. Never use this for local drift checks.
+    """
+    if mode is None:
+        return None
+    if type(mode) is not int or not 0 <= mode <= 0o7777:
+        raise PolicyError("Invalid observed source permission mode")
+    return mode & 0o7100
+
+
+def logical_modes(files):
+    if not isinstance(files, dict) or any(
+            not isinstance(entry, dict) or "mode" not in entry for entry in files.values()):
+        raise PolicyError("Incomplete cross-host source mode evidence")
+    return {name: {**entry, "mode": logical_mode(entry["mode"])}
+            for name, entry in files.items()}
+
+
+def valid_digest(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(char in "0123456789abcdef" for char in value))
+
+
 def _roots(operator, repo):
     catalogue = operator.catalogue()
     resolved = catalogue.get("toolbox", {}).get("resolved_catalogue", {})
@@ -92,10 +121,12 @@ def observe(operator, repo, writes, read_files, *, recorded_archives=None, docs_
     result = {"repository": repo, "head": before["head"], "head_ref": before["head_ref"],
               "files": files, "staged": {name: [mode.decode(), oid.decode()]
                                             for name, (mode, oid) in staged.items()},
-              "instructions": authority, "docs_revision": authority_revision, "archives": archives}
+              "instructions": authority, "docs_revision": authority_revision, "archives": archives,
+              "mode_comparison": MODE_COMPARISON}
     if broad:
         result["source_mode"] = "repository"
         result["inventory_sha256"] = fingerprint(inventory)
+        result["logical_inventory_sha256"] = fingerprint(logical_modes(inventory))
         result["staged"] = fingerprint(result["staged"])
     result["digest"] = fingerprint(result)
     result["docs_current_head"] = docs_head
@@ -105,9 +136,26 @@ def observe(operator, repo, writes, read_files, *, recorded_archives=None, docs_
 def compare(left, right):
     if not isinstance(left, dict) or not isinstance(right, dict):
         raise PolicyError("Both Macs must independently observe the exact shared scope")
-    fields = ("repository", "head", "head_ref", "files", "staged", "instructions",
-              "docs_revision", "archives", "source_mode", "inventory_sha256")
+    fields = ("repository", "head", "head_ref", "staged", "instructions",
+              "docs_revision", "source_mode", "mode_comparison")
     mismatches = [name for name in fields if left.get(name) != right.get(name)]
+    versions = (left.get("mode_comparison"), right.get("mode_comparison"))
+    if versions == (MODE_COMPARISON, MODE_COMPARISON):
+        for name in ("files", "archives"):
+            if logical_modes(left.get(name)) != logical_modes(right.get(name)):
+                mismatches.append(name)
+        if "repository" in (left.get("source_mode"), right.get("source_mode")):
+            if not all(valid_digest(item.get(key)) for item in (left, right)
+                       for key in ("inventory_sha256", "logical_inventory_sha256")):
+                raise PolicyError("Incomplete repository inventory comparison evidence")
+            if left["logical_inventory_sha256"] != right["logical_inventory_sha256"]:
+                mismatches.append("logical_inventory_sha256")
+    elif versions == (None, None):
+        # Historical comparisons retain their original exact-mode meaning.
+        mismatches.extend(name for name in ("files", "archives", "inventory_sha256")
+                          if left.get(name) != right.get(name))
+    elif "mode_comparison" not in mismatches:
+        mismatches.append("mode_comparison")
     return {"status": "matched" if not mismatches else "mismatch", "mismatched_fields": mismatches,
             "left_digest": left.get("digest"), "right_digest": right.get("digest")}
 
@@ -164,12 +212,17 @@ def recorded_result(store, run):
     return {"files": files, "archives": archives, "docs_authority": authority}
 
 
-def verify_recorded_observation(result, baseline):
+def verify_recorded_observation(result, baseline, *, cross_host=False):
+    if cross_host and baseline.get("mode_comparison") != MODE_COMPARISON:
+        raise PolicyError("Incompatible cross-host mode comparison evidence")
     if set(result["files"]) != set(baseline["files"]):
         raise PolicyError("Handover scope differs from the recorded job")
     for name, expected in result["files"].items():
         actual = baseline["files"][name]
-        if (actual["sha256"], actual["mode"]) != (expected["sha256"], expected["mode"]):
+        actual_mode, expected_mode = actual["mode"], expected["mode"]
+        if cross_host:
+            actual_mode, expected_mode = logical_mode(actual_mode), logical_mode(expected_mode)
+        if (actual["sha256"], actual_mode) != (expected["sha256"], expected_mode):
             raise PolicyError("Handover source differs from the recorded job result")
     for name, expected in result["archives"].items():
         if baseline["archives"].get(name, {}).get("sha256") != expected["sha256"]:
