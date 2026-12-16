@@ -707,8 +707,21 @@ class DirectWorkspace(Workspace):
                 raise PolicyError("Applicable repository instructions exceed pinned authority")
         return self.path / path
 
+    def verify_search_batch(self, names):
+        for name in names:
+            source_path(name)
+        if git(self.path, "check-ignore", "--", *names, missing=True):
+            raise PolicyError("Ignored local source is outside repository-wide eligibility")
+        current = instructions(self.path, self.direct["identity"],
+                               {"revision": self.direct["instruction_revision"], "paths": []},
+                               names, current=True)
+        if any(self.direct["instructions"].get(key) != value for key, value in current.items()):
+            raise PolicyError("Applicable repository instructions exceed pinned authority")
+
     def file_state(self, name, snapshot):
-        path = self.scoped(name)
+        return self._verified_file_state(name, snapshot, self.scoped(name))
+
+    def _verified_file_state(self, name, snapshot, path):
         body, mode = read_checkout_file(self.path, path.relative_to(self.path), self.direct["identity"])
         digest = content_digest(body)
         if name in self.direct["instructions"] and digest != self.direct["instructions"][name]:
@@ -777,26 +790,36 @@ class DirectWorkspace(Workspace):
             raise PolicyError("Search requires a bounded single-line literal")
         matches, withheld = [], []
         snapshots = {row["path"]: row for row in self.rows()}
-        for name in sorted(set(self.direct["files"]) | set(snapshots)):
+        for batch in metadata_batches(sorted(set(self.direct["files"]) | set(snapshots))):
             self.tick()
-            try:
-                data, _ = self.file_state(name, snapshots.get(name))
-                if data is None:
+            self.verify_search_batch(batch)
+            for name in batch:
+                self.tick()
+                try:
+                    data, _ = self._verified_file_state(name, snapshots.get(name), self.path / source_path(name))
+                    if data is None:
+                        continue
+                    content = data.decode("utf-8")
+                except PolicyError as exc:
+                    if "Probable credential" not in str(exc):
+                        raise
+                    withheld.append(name)
                     continue
-                content = data.decode("utf-8")
-            except PolicyError as exc:
-                if "Probable credential" not in str(exc):
-                    raise
-                withheld.append(name)
-                continue
-            except UnicodeError:
-                withheld.append(name)
-                continue
-            for line, value in enumerate(content.splitlines(), 1):
-                if query.casefold() in value.casefold():
-                    matches.append({"path": name, "line": line, "text": value[:300]})
-                    if len(matches) == 80:
-                        return {"matches": matches, "withheld": withheld[:50], "truncated": True}
+                except UnicodeError:
+                    withheld.append(name)
+                    continue
+                for line, value in enumerate(content.splitlines(), 1):
+                    if query.casefold() in value.casefold():
+                        matches.append({"path": name, "line": line, "text": value[:300]})
+                        if len(matches) == 80:
+                            break
+                if len(matches) == 80:
+                    break
+            # Recheck shared authority before disclosing this batch, including early results.
+            self.tick()
+            self.verify_search_batch(batch)
+            if len(matches) == 80:
+                return {"matches": matches, "withheld": withheld[:50], "truncated": True}
         return {"matches": matches, "withheld": withheld[:50], "truncated": False}
 
     def reconcile(self):

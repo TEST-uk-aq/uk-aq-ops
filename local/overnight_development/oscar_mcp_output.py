@@ -312,7 +312,10 @@ def operation(value):
 def diagnostics(value):
     entry = lambda item: record(item, {"id": integer, "occurred_at": timestamp, "kind": ident, "task": ident,
                                         "experiment": integer, "turn": integer, "action": ident,
-                                        "step": nullable(integer), "unexecuted": integer}, required=("id", "kind"))
+                                        "step": nullable(integer), "unexecuted": integer,
+                                        "elapsed_ms": integer,
+                                        "outcome": literal(r"finished|failed|rejected|interrupted|admission_interrupted|error")},
+                                       required=("id", "kind"))
     return record(value, {"entries": lambda items: rows(items, entry, 30), "next_before": nullable(integer)},
                   required=("entries",))
 

@@ -485,7 +485,10 @@ class Workspace:
             raise PolicyError("Built-in scoped checks require direct daytime or exact toolbox inputs")
         problems = []
         originals = {row["path"]: row["original"] for row in self.rows()} if kind == "scoped-diff-check" else {}
-        names = (self.changes() if direct and self.run["manifest"]["direct_checkout"].get("source_mode") == "repository"
+        # check() reconciles before exporting inputs and again after execution.
+        # Derive the same changed-file set from the already reconciled journal here.
+        names = ([row["path"] for row in self.rows() if row["expected"] != content_digest(row["original"])]
+                 if direct and self.run["manifest"]["direct_checkout"].get("source_mode") == "repository"
                  else self.spec["write"] if direct else self.spec["read"])
         for name in names:
             target = workspace / name

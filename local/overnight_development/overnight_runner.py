@@ -1285,7 +1285,7 @@ class Runner:
             return "Broker action could not decode UTF-8"
         return f"Broker filesystem or I/O failure (errno {exc.errno})"
 
-    def diagnostic(self, task, kind, action, reason, *, step=None, unexecuted=0):
+    def diagnostic(self, task, kind, action, reason, *, step=None, unexecuted=0, elapsed=None, outcome=None):
         action = action if isinstance(action, dict) else {}
         verb = action.get("action")
         verb = verb if verb in ACTIONS else "invalid"
@@ -1307,6 +1307,8 @@ class Runner:
         identifier = clean(identifier, 240) if identifier is not None else None
         data = {"kind": kind, "task": task["id"], "experiment": self.workspace.identity[2], "turn": task["turns"],
                 "action": verb, "identifier": identifier, "step": step, "reason": reason, "unexecuted": unexecuted}
+        if elapsed is not None:
+            data.update(elapsed_ms=elapsed, outcome=outcome)
         try:
             ident = self.store.diagnostic(self.id, data)
         except sqlite3.Error:
@@ -1328,34 +1330,48 @@ class Runner:
         reason = ""
         for index, action in enumerate(steps, 1):
             remaining = len(steps) - index
+            started = time.monotonic()
+            outcome = "admission_interrupted"
             try:
-                self.await_admission()
-            except (Stopped, Suspended):
-                self.diagnostic(task, "batch_unexecuted", action, "Admission interrupted before the step",
-                                step=index, unexecuted=remaining + 1)
-                raise
-            try:
-                entry = self.checked_local_action(task, action, step=index, unexecuted=remaining)
-            except (Stopped, Suspended):
-                self.diagnostic(task, "action_interrupted", action, "Execution interrupted during the step. Consult the journal.",
-                                step=index, unexecuted=remaining)
-                if remaining:
-                    self.diagnostic(task, "batch_unexecuted", steps[index], "Earlier step was interrupted",
-                                    step=index + 1, unexecuted=remaining)
-                raise
-            except (PolicyError, UnicodeError, TimeoutError, OSError) as exc:
-                rejection = self.broker_reason(exc)
-                self.diagnostic(task, "action_rejected", action, rejection, step=index, unexecuted=remaining)
-                results.append({"action": action["action"], "rejected": rejection})
-                reason = "Earlier step was rejected"
-                break
-            results.append({"action": action["action"], "result": entry})
-            if entry.get("exit_code", 0):
-                reason = "Earlier structural check failed"
-                break
-            if len(canonical(results)) > 96_000:
-                reason = "Batch result reached the transfer limit"
-                break
+                try:
+                    self.await_admission()
+                except (Stopped, Suspended):
+                    self.diagnostic(task, "batch_unexecuted", action, "Admission interrupted before the step",
+                                    step=index, unexecuted=remaining + 1)
+                    raise
+                outcome = "error"
+                try:
+                    entry = self.checked_local_action(task, action, step=index, unexecuted=remaining)
+                except (Stopped, Suspended):
+                    outcome = "interrupted"
+                    self.diagnostic(task, "action_interrupted", action, "Execution interrupted during the step. Consult the journal.",
+                                    step=index, unexecuted=remaining)
+                    if remaining:
+                        self.diagnostic(task, "batch_unexecuted", steps[index], "Earlier step was interrupted",
+                                        step=index + 1, unexecuted=remaining)
+                    raise
+                except (PolicyError, UnicodeError, TimeoutError, OSError) as exc:
+                    outcome = "rejected"
+                    rejection = self.broker_reason(exc)
+                    self.diagnostic(task, "action_rejected", action, rejection, step=index, unexecuted=remaining)
+                    results.append({"action": action["action"], "rejected": rejection})
+                    reason = "Earlier step was rejected"
+                    break
+                outcome = ("finished" if not entry.get("rejected") and entry.get("exit_code", 0) == 0
+                           and entry.get("status", "confirmed") == "confirmed" else "failed")
+                results.append({"action": action["action"], "result": entry})
+                if entry.get("exit_code", 0):
+                    reason = "Earlier structural check failed"
+                    break
+                if len(canonical(results)) > 96_000:
+                    reason = "Batch result reached the transfer limit"
+                    break
+            finally:
+                duration = elapsed_ms(started)
+                self.diagnostic(task, "batch_step_timing", action, f"Batch step {outcome} in {duration} ms",
+                                step=index, unexecuted=remaining + int(outcome == "admission_interrupted")
+                                if outcome in ("admission_interrupted", "interrupted", "rejected", "error") else 0,
+                                elapsed=duration, outcome=outcome)
         unexecuted = len(steps) - len(results)
         if unexecuted:
             self.diagnostic(task, "batch_unexecuted", steps[len(results)], reason,
