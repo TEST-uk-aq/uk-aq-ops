@@ -1248,7 +1248,17 @@ class Runner:
             if kind in LOCAL_ACTIONS:
                 result = self.checked_local_action(task, action)
             elif kind == "batch":
-                result = self.batch(task, action["batch"])
+                if self.direct:
+                    self.diagnostic(task, "batch_started", action, "Started daytime batch")
+                    started = time.monotonic()
+                    try:
+                        result = self.batch(task, action["batch"])
+                    finally:
+                        duration = elapsed_ms(started)
+                        self.diagnostic(task, "batch_total_timing", action, f"Daytime batch elapsed {duration} ms",
+                                        elapsed=duration)
+                else:
+                    result = self.batch(task, action["batch"])
             elif kind == "evidence":
                 result = self.evidence(action)
             elif kind == "operation":
@@ -1308,7 +1318,9 @@ class Runner:
         data = {"kind": kind, "task": task["id"], "experiment": self.workspace.identity[2], "turn": task["turns"],
                 "action": verb, "identifier": identifier, "step": step, "reason": reason, "unexecuted": unexecuted}
         if elapsed is not None:
-            data.update(elapsed_ms=elapsed, outcome=outcome)
+            data["elapsed_ms"] = elapsed
+        if outcome is not None:
+            data["outcome"] = outcome
         try:
             ident = self.store.diagnostic(self.id, data)
         except sqlite3.Error:

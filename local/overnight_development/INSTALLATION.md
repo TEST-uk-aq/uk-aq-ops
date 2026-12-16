@@ -62,14 +62,21 @@ Alternatively add it through VS Code's Agent Customizations → MCP Servers → 
 ## Register and refresh repositories
 
 1. Copy `repository-registration.example.json` into a private installation directory if the operator requires a separately controlled policy copy. Review the fixed TEST identities and the policy version's source eligibility. Version 1 uses directory/file ceilings; version 2 uses repository eligibility for the seven reviewed applications. System Docs is a separate read-only source. NAEI Data and Sensors Ingest are explicitly unavailable pending identity/role/instruction review. LIVE targets are only templates; both website targets remain distinct and map to the TEST Website.
-2. Copy `registration-local.example.json` to `~/.config/uk-aq-overnight/registration.json`. Set `policy` to the installed shared policy, `operator_catalogue` to the existing private controller catalogue, and enter canonical local checkout roots for this host. Keep all roots and local observations private. Keep `archive_enabled` false unless the operator separately enables standalone TEST archives for that registration.
+2. For a new machine registration, set `POLICY` and `CATALOGUE` in your local shell to the absolute paths of the reviewed shared policy and the existing private controller catalogue. Create the settings in the existing mode-`0700` operator configuration directory:
+
+```bash
+luna registration-init --local "$HOME/.config/uk-aq-overnight/registration.json" \
+  --policy "$POLICY" --operator-catalogue "$CATALOGUE"
+```
+
+   The command stores the resolved paths and refuses to replace an existing file. An installed policy selected through `current` is pinned to that version's actual policy file. Use the same resolved policy path in the commands below. Enter canonical local checkout roots for this host in the new private settings. Keep `archive_enabled` false until you separately enable standalone TEST archives for that registration.
 3. Review current identities and drift, then prepare an exact proposal:
 
 ```bash
 luna registration-status --local "$HOME/.config/uk-aq-overnight/registration.json" \
-  --policy "$HOME/.local/share/uk-aq-overnight/current/repository-registration.example.json"
+  --policy "$POLICY"
 luna registration-review --local "$HOME/.config/uk-aq-overnight/registration.json" \
-  --policy "$HOME/.local/share/uk-aq-overnight/current/repository-registration.example.json" \
+  --policy "$POLICY" \
   --review "$HOME/.local/state/uk-aq-overnight/registration-review.json"
 ```
 
@@ -79,10 +86,10 @@ The review reports repo identities, HEAD/index pins, dirty-source counts and exa
 
 ```bash
 luna registration-refresh --local "$HOME/.config/uk-aq-overnight/registration.json" \
-  --policy "$HOME/.local/share/uk-aq-overnight/current/repository-registration.example.json" \
+  --policy "$POLICY" \
   --review "$HOME/.local/state/uk-aq-overnight/registration-review.json"
 luna registration-apply --local "$HOME/.config/uk-aq-overnight/registration.json" \
-  --policy "$HOME/.local/share/uk-aq-overnight/current/repository-registration.example.json" \
+  --policy "$POLICY" \
   --review "$HOME/.local/state/uk-aq-overnight/registration-review.json" --sha256 REVIEWED_SHA256
 ```
 

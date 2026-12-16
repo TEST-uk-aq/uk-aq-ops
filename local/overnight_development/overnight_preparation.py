@@ -35,26 +35,64 @@ from overnight_state import lock, screen_shared_prose, unique_fields, validate_a
 from overnight_usage import public_sample
 
 
-def private_path(value):
-    path = Path(text(value, "private path")).expanduser()
-    resolved = outside_sync(path)
-    if not path.is_absolute() or path != resolved:
-        raise PolicyError("Use a canonical absolute private path")
-    return resolved
+class PrivatePathError(PolicyError):
+    """Fixed diagnostics safe to show without revealing the configured path."""
+
+
+def private_path(value, *, must_exist=False, field="private path"):
+    try:
+        path = Path(text(value, field)).expanduser()
+    except (PolicyError, RuntimeError):
+        raise PrivatePathError(f"Provide a valid {field} with a resolvable home directory") from None
+    if not path.is_absolute():
+        raise PrivatePathError(f"Use an absolute {field}")
+    if ".." in path.parts:
+        raise PrivatePathError(f"Remove parent-directory traversal from the {field}")
+    try:
+        for parent in reversed(path.parents):
+            if parent.is_symlink():
+                raise PrivatePathError(f"A parent directory of the {field} is a symbolic link. Store the resolved path")
+        if path.is_symlink():
+            raise PrivatePathError(f"The {field} is a symbolic link. Store the resolved path")
+        resolved = outside_sync(path)
+        if path != resolved:
+            raise PrivatePathError(f"Use the resolved canonical {field}")
+        if must_exist:
+            path.stat()
+    except PrivatePathError:
+        raise
+    except PolicyError as error:
+        raise PrivatePathError(str(error)) from None
+    except FileNotFoundError:
+        raise PrivatePathError(f"The {field} does not exist. Check the local configuration") from None
+    except NotADirectoryError:
+        raise PrivatePathError(f"A parent component of the {field} is not a directory") from None
+    except PermissionError:
+        raise PrivatePathError(f"Check that the operator can access the {field} and its parent directories") from None
+    except (OSError, RuntimeError, ValueError):
+        raise PrivatePathError(f"Cannot resolve the {field}. Check local filesystem access") from None
+    return path
 
 
 def private_parent(path):
     parent = path.parent
-    info = parent.stat()
+    try:
+        info = parent.stat()
+    except (OSError, ValueError):
+        raise PrivatePathError("Use an existing, accessible operator configuration directory") from None
     if info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise PolicyError("Use a private operator configuration directory")
+        raise PrivatePathError("Use an operator-owned configuration directory with mode 0700")
     if any((ancestor / ".git").exists() for ancestor in (parent, *parent.parents)):
-        raise PolicyError("Keep operator configuration outside Git working trees")
+        raise PrivatePathError("Keep operator configuration outside Git working trees")
 
 
 def read_object(path, *, private=True, limit=1_000_000, sha256=None):
     if private:
-        path = private_file(private_path(str(path)))
+        path = private_path(str(path), must_exist=True, field="configuration file path")
+        try:
+            private_file(path)
+        except PolicyError:
+            raise PrivatePathError("Use a private, operator-owned regular configuration file with one hard link and mode 0600") from None
         private_parent(path)
     with path.open("rb") as handle:
         raw = handle.read(limit + 1)

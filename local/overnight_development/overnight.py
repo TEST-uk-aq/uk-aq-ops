@@ -29,7 +29,7 @@ from overnight_usage import aggregate_usage, record_operator_usage, usage_report
 from overnight_toolbox import OPERATIONS as TOOLBOX_OPERATIONS, Toolbox
 from overnight_review import Approval, METHODS as REVIEW_METHODS, receipt as review_receipt, request_review
 from overnight_installation import profile_for
-from overnight_registration import (apply as apply_registration, refresh as refresh_registration,
+from overnight_registration import (apply as apply_registration, init as init_registration, refresh as refresh_registration,
                                     review as review_registration, rollback as rollback_registration,
                                     status as registration_status)
 
@@ -338,6 +338,10 @@ def parser():
     policy_activate = commands.add_parser("daytime-policy-activate", help="operator-confirm exact bounded policy")
     policy_activate.add_argument("--sha256", required=True)
     commands.add_parser("daytime-policy-disable", help="operator-disable automatic daytime admission")
+    init_reg = commands.add_parser("registration-init", help="create new private machine registration settings")
+    init_reg.add_argument("--local", required=True, type=Path)
+    init_reg.add_argument("--policy", required=True, type=Path)
+    init_reg.add_argument("--operator-catalogue", required=True, type=Path)
     for action in ("status", "review", "refresh", "apply"):
         registration = commands.add_parser(f"registration-{action}", help=f"{action} the local reviewed repository catalogue")
         registration.add_argument("--local", required=True, type=Path)
@@ -438,6 +442,9 @@ def main():
         installed_profile = profile_for(__file__)
         if installed_profile == "toolbox-client" and args.command != "codex-usage" and args.command.replace("-", "_") not in TOOLBOX_OPERATIONS and not args.command.startswith("registration-"):
             raise PolicyError("This toolbox/client installation has no executor or run-management authority")
+        if args.command == "registration-init":
+            json_output(init_registration(args.local, args.policy, args.operator_catalogue))
+            return 0
         if args.command.startswith("registration-"):
             action = args.command.removeprefix("registration-")
             registration_state = private_dir(args.root)

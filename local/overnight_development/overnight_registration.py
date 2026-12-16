@@ -10,7 +10,8 @@ import sys
 import tempfile
 
 from overnight_checkout import checkout_lock
-from overnight_policy import PolicyError, canonical, outside_sync
+from overnight_policy import PolicyError, canonical
+from overnight_preparation import private_parent, private_path
 from overnight_state import LockBusy, lock
 from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, is_safe, permitted_source, safe_source_name
 
@@ -53,18 +54,8 @@ def unique(pairs):
     return result
 
 
-def private_path(value, *, must_exist=False):
-    path = Path(value).expanduser()
-    if not path.is_absolute() or path.resolve(strict=must_exist) != path:
-        raise PolicyError("Use a canonical absolute local path")
-    resolved = outside_sync(path)
-    if resolved != path:
-        raise PolicyError("Keep registration state outside Dropbox and repository checkouts")
-    return path
-
-
 def private_file(path, *, create=False):
-    path = private_path(path, must_exist=not create)
+    path = private_path(str(path), must_exist=not create, field="registration file path")
     parent = path.parent
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = parent.stat()
@@ -77,7 +68,7 @@ def private_file(path, *, create=False):
     return path
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, replace=True):
     path = private_file(path, create=True)
     raw = (json.dumps(value, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode()
     fd, name = tempfile.mkstemp(prefix=".luna-registration-", dir=path.parent)
@@ -87,7 +78,14 @@ def atomic_json(path, value):
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, path)
+        if replace:
+            os.replace(name, path)
+        else:
+            try:
+                os.link(name, path)
+            except FileExistsError:
+                raise PolicyError("Registration settings already exist. Choose a new output file") from None
+            os.unlink(name)
         dfd = os.open(path.parent, os.O_RDONLY)
         try:
             os.fsync(dfd)
@@ -167,6 +165,30 @@ def load_policy(path):
         if target.get("test_repository") != LIVE_TEST_MAP[suffix] or target.get("target") != f"optional-live-{name}":
             raise PolicyError("LIVE committed-source targets must retain their exact TEST mapping")
     return data
+
+
+def init(local_path, policy_path, catalogue_path):
+    """Create a new unreviewed machine registration from the shipped template."""
+    local_path = private_path(str(local_path), field="registration settings path")
+    private_parent(local_path)
+    paths = {}
+    for field, supplied in (("policy", policy_path), ("operator_catalogue", catalogue_path)):
+        try:
+            path = supplied.expanduser()
+            if not path.is_absolute():
+                raise PolicyError("Supply absolute source paths for registration setup")
+            resolved = private_file(path.resolve(strict=True))
+            private_parent(resolved)
+            paths[field] = str(resolved)
+        except PolicyError:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            raise PolicyError("Check that the registration policy and operator catalogue exist and are accessible") from None
+    load_policy(paths["policy"])
+    template = Path(__file__).with_name("registration-local.example.json")
+    value = json.loads(template.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    atomic_json(local_path, {**value, **paths}, replace=False)
+    return {"status": "created"}
 
 
 def scope_files(root, scopes):

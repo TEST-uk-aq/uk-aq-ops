@@ -23,7 +23,7 @@ from overnight import spawn_background, view
 from overnight_installation import profile_for
 from overnight_checkout import MAX_PATHS, direct_diff, direct_report
 from overnight_policy import PolicyError, clean, fingerprint, keys, private_dir, slug, utc
-from overnight_preparation import Operator, launch_run, prepare_run, private_path, read_object
+from overnight_preparation import Operator, PrivatePathError, launch_run, prepare_run, private_path, read_object
 from overnight_state import Store
 from overnight_state import write_atomic
 from overnight_usage import aggregate_usage, usage_report
@@ -31,7 +31,7 @@ from overnight_toolbox import OPERATIONS, Toolbox
 from overnight_toolbox_args import SCHEMAS
 from oscar_mcp import (Arguments, Effort, FreeFormSelection, Name, Percentage, ProposalId, TemplateSelection,
                        TOOL_OUTPUT_BYTES, Tool, encode_json, london_deadline, serve_tunnel_stdio)
-from oscar_mcp_output import project
+from oscar_mcp_output import diagnostics, project
 
 SERVER_NAME = "UK AQ Luna Development Controller"
 FilePath = Annotated[str, StringConstraints(min_length=1, max_length=500)]
@@ -149,10 +149,13 @@ class Binding:
         keys(settings, ("version", "state", "operator", "client"), ("delegation", "registration"))
         if type(settings["version"]) is not int or settings["version"] != 1:
             raise PolicyError("Unsupported local manager binding")
-        binding = cls(private_path(settings["state"]), private_path(settings["operator"]),
+        binding = cls(private_path(settings["state"], field="controller state path"),
+                      private_path(settings["operator"], field="operator settings path"),
                       slug(settings["client"]),
-                      private_path(settings["delegation"]) if "delegation" in settings else None,
-                      private_path(settings["registration"]) if "registration" in settings else None)
+                      private_path(settings["delegation"], field="delegation settings path")
+                      if "delegation" in settings else None,
+                      private_path(settings["registration"], field="registration settings path")
+                      if "registration" in settings else None)
         Operator(binding.operator)
         return binding
 
@@ -191,13 +194,19 @@ class Binding:
             raise PolicyError("This toolbox/client installation has no executor or run-management authority")
         spec = TOOLS[name]
         params = spec.arguments.model_validate(arguments or {}).model_dump(exclude_none=True)
-        store = Store(private_dir(self.state))
+        try:
+            state = private_dir(self.state)
+        except PolicyError:
+            raise PrivatePathError("Use a dedicated local operator-owned controller state directory with mode 0700") from None
+        except OSError:
+            raise PrivatePathError("Check that the operator can create and access the controller state directory") from None
+        store = Store(state)
         try:
             if name in registration_methods:
                 from overnight_registration import status as registration_status, review as registration_review
                 local = self.registration or Path.home() / ".config/uk-aq-overnight/registration.json"
                 settings = read_object(local, limit=2_000_000)
-                policy = private_path(settings["policy"])
+                policy = private_path(settings.get("policy"), must_exist=True, field="registration policy path")
                 selected = params.get("repository")
                 current = registration_status(local, policy, store.root, selected,
                                               inventory=params.get("inventory", False) or
@@ -311,6 +320,12 @@ class Binding:
             output["profile"] = "daytime"
             if method == "report":
                 output["working_tree"] = direct_report(store, run_id, params.get("page", 1))
+                # Keep the batch counts and detail on one read snapshot during an active invocation.
+                store.db.execute("BEGIN")
+                try:
+                    output["batch_timing"] = daytime_batch_timing(store, run_id)
+                finally:
+                    store.db.rollback()
             else:
                 receipt = store.one("SELECT kind FROM events WHERE run=? AND kind IN "
                                     "('checkout_reserved','checkout_reservation_end') ORDER BY id DESC LIMIT 1", run_id)
@@ -318,6 +333,44 @@ class Binding:
             return output
         finally:
             store.db.close()
+
+
+def daytime_batch_timing(store, run_id):
+    """Read batch evidence independently of the general broker and turn report windows."""
+    counts = {row["kind"]: row["total"] for row in store.rows(
+        """SELECT json_extract(detail, '$.kind') AS kind, count(*) AS total
+           FROM broker_diagnostics WHERE run=? AND json_valid(detail)
+           AND kind IN ('batch_started', 'batch_step_timing', 'batch_total_timing') GROUP BY kind""", run_id)}
+    timings = store.rows(
+        """SELECT id, occurred, detail FROM broker_diagnostics WHERE run=? AND json_valid(detail)
+           AND json_extract(detail, '$.kind') IN ('batch_step_timing', 'batch_total_timing')
+           ORDER BY id DESC LIMIT 16""", run_id)
+    timing_entries = diagnostics({"entries": [{"id": row["id"], "occurred_at": utc(row["occurred"]),
+                                               **json.loads(row["detail"])} for row in timings]})["entries"]["items"]
+    turns = store.rows(
+        """SELECT json_extract(message, '$.turn_number') AS turn,
+                  json_extract(message, '$.action_elapsed_ms') AS elapsed_ms, count(*) OVER () AS total
+           FROM events WHERE run=? AND kind='codex_timing' AND json_valid(message)
+             AND json_extract(message, '$.action')='batch'
+           ORDER BY id DESC LIMIT 4""", run_id)
+    batch_turns = turns[0]["total"] if turns else 0
+    started = counts.get("batch_started", 0)
+    steps = counts.get("batch_step_timing", 0)
+    totals = counts.get("batch_total_timing", 0)
+    if not (started or steps or totals or batch_turns):
+        status = "no_batch_recorded"
+    elif not (steps or totals):
+        status = "timing_missing"
+    elif not (started and totals >= started and steps >= started and totals >= batch_turns):
+        status = "partial_timing"
+    else:
+        status = "timing_recorded"
+    return {"status": status, "batch_starts_recorded": started, "batch_actions_in_turn_journal": batch_turns,
+            "step_timings_recorded": steps, "batch_totals_recorded": totals,
+            "entries": timing_entries, "timing_entries_omitted": steps + totals - len(timing_entries),
+            "turn_action_timings": [{"turn": row["turn"], "elapsed_ms": row["elapsed_ms"]} for row in turns
+                                    if type(row["turn"]) is int and type(row["elapsed_ms"]) is int],
+            "older_batch_turns_omitted": batch_turns - len(turns)}
 
 
 def wait_for_invocation(store, job, run_id, seconds):
@@ -415,6 +468,9 @@ def main():
             print("UK AQ Luna Development Controller local configuration is valid.")
         else:
             asyncio.run(serve(binding))
+    except PrivatePathError as error:
+        print(f"UK AQ Luna Development Controller private binding: {error}", file=sys.stderr)
+        return 1
     except (ValueError, TypeError, OSError, RuntimeError):
         print("UK AQ Luna Development Controller could not load its private binding.", file=sys.stderr)
         return 1
