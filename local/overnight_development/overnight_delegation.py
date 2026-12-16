@@ -213,7 +213,7 @@ class DelegationClient:
                         read_scope=remote.get("read_scope"), write_scope=remote.get("write_scope"))
         match = compare(local, remote["baseline"])
         if match["status"] == "matched":
-            verify_recorded_observation(recorded, local)
+            verify_recorded_observation(recorded, local, cross_host=True)
         return {"job": job, "sync": match, "pro_report": remote["report"],
                 "changed_files": len(recorded["files"]) if broad else None,
                 "execution_host": "pro", "route": remote["route"]}
