@@ -67,10 +67,13 @@ def validate(policy):
                          ("max_turns", 100),
                          ("max_seconds", 86400), ("max_jobs", 100), ("max_reserved_turns", 1000)):
         value = policy[key]
+        if policy["version"] == 2 and key in ("max_jobs", "max_reserved_turns") and value is None:
+            continue
         if type(value) is not int or not 0 < value <= ceiling:
             raise PolicyError("Standing policy bounds must be finite positive integers")
     expiry = policy["expires_at_epoch"]
-    if type(expiry) not in (int, float) or not time.time() < expiry <= time.time() + 7 * 86400:
+    if not (policy["version"] == 2 and expiry is None) and (
+            type(expiry) not in (int, float) or not time.time() < expiry <= time.time() + 7 * 86400):
         raise PolicyError("Standing daytime authority must expire within seven days")
     if not isinstance(policy["capabilities_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", policy["capabilities_sha256"]):
         raise PolicyError("Pin the reviewed controller capability identity")
@@ -96,7 +99,8 @@ def status(store, operator):
     except (OSError, ValueError, TypeError, KeyError, PolicyError):
         return {"mode": "manual", "status": "stale_or_invalid"}
     return {"mode": "automatic_bounded", "status": "active", "policy_id": policy["id"],
-            "expires_at_epoch": policy["expires_at_epoch"]}
+            "expires_at_epoch": policy["expires_at_epoch"], "max_jobs": policy["max_jobs"],
+            "max_reserved_turns": policy["max_reserved_turns"]}
 
 
 @contextmanager
@@ -173,7 +177,8 @@ def eligible(store, operator, policy, row, manifest, client):
         raise PolicyError("First-copy TEST archives are outside standing authority")
     if (manifest["turns_per_task"] > policy["max_turns"]
             or datetime.fromisoformat(manifest["deadline"].replace("Z", "+00:00")).timestamp() - time.time() > policy["max_seconds"]
-            or datetime.fromisoformat(manifest["deadline"].replace("Z", "+00:00")).timestamp() > policy["expires_at_epoch"]
+            or (policy["expires_at_epoch"] is not None and
+                datetime.fromisoformat(manifest["deadline"].replace("Z", "+00:00")).timestamp() > policy["expires_at_epoch"])
             or manifest["usage"]["mode"] != "required"
             or manifest["usage"]["five_hour"]["reserve"] < policy["five_hour_reserve"]
             or manifest["usage"]["five_hour"]["buffer"] < policy["five_hour_buffer"]
@@ -186,12 +191,12 @@ def eligible(store, operator, policy, row, manifest, client):
         raise PolicyError("Model or speed is outside standing authority")
     count = store.one("""SELECT COUNT(*) AS n FROM events WHERE kind='automatic_daytime_admission'
                        AND json_extract(message,'$.policy_id')=?""", policy["id"])["n"]
-    if count >= policy["max_jobs"]:
+    if policy["max_jobs"] is not None and count >= policy["max_jobs"]:
         raise PolicyError("Standing daytime aggregate job ceiling is reached")
     reserved = store.one("""SELECT COALESCE(SUM(json_extract(r.manifest,'$.turns_per_task')),0) AS n
                           FROM events e JOIN runs r ON r.id=e.run
                           WHERE e.kind='automatic_daytime_admission'
                           AND json_extract(e.message,'$.policy_id')=?""", policy["id"])["n"]
-    if reserved + manifest["turns_per_task"] > policy["max_reserved_turns"]:
+    if policy["max_reserved_turns"] is not None and reserved + manifest["turns_per_task"] > policy["max_reserved_turns"]:
         raise PolicyError("Standing daytime aggregate turn ceiling is reached")
     return policy["id"]

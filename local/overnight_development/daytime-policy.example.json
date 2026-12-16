@@ -2,21 +2,38 @@
   "version": 2,
   "id": "reviewed-test-daytime-period",
   "mode": "manual",
-  "clients": ["pro-interactive", "air-interactive"],
-  "repositories": ["uk-aq-ops", "uk-aq-ingest", "uk-aq-integrity-factory", "uk-aq-media", "uk-aq-population-ingest", "uk-aq-schema", "uk-aq-website"],
+  "clients": [
+    "pro-interactive",
+    "air-interactive"
+  ],
+  "repositories": [
+    "uk-aq-ops",
+    "uk-aq-ingest",
+    "uk-aq-integrity-factory",
+    "uk-aq-media",
+    "uk-aq-population-ingest",
+    "uk-aq-schema",
+    "uk-aq-website"
+  ],
   "checks": [],
   "archives": true,
-  "models": ["gpt-6-luna"],
-  "speeds": ["standard"],
-  "efforts": ["high"],
+  "models": [
+    "gpt-6-luna"
+  ],
+  "speeds": [
+    "standard"
+  ],
+  "efforts": [
+    "high"
+  ],
   "five_hour_reserve": 5,
   "five_hour_buffer": 5,
   "weekly_reserve": 10,
   "weekly_buffer": 5,
   "max_turns": 24,
   "max_seconds": 28800,
-  "max_jobs": 2,
-  "max_reserved_turns": 48,
-  "expires_at_epoch": 0,
+  "max_jobs": null,
+  "max_reserved_turns": null,
+  "expires_at_epoch": null,
   "capabilities_sha256": "REPLACE_WITH_REVIEWED_CAPABILITY_FINGERPRINT"
 }
