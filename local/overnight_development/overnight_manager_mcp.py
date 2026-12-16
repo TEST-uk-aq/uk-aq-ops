@@ -11,6 +11,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import time
 from typing import Annotated, Literal
 
 import anyio
@@ -21,7 +22,7 @@ from pydantic import AfterValidator, Field, StringConstraints, ValidationError
 from overnight import spawn_background, view
 from overnight_installation import profile_for
 from overnight_checkout import MAX_PATHS, direct_diff, direct_report
-from overnight_policy import PolicyError, clean, fingerprint, keys, private_dir, slug
+from overnight_policy import PolicyError, clean, fingerprint, keys, private_dir, slug, utc
 from overnight_preparation import Operator, launch_run, prepare_run, private_path, read_object
 from overnight_state import Store
 from overnight_state import write_atomic
@@ -66,6 +67,10 @@ class Prepare(Arguments):
 
 class Job(Arguments):
     job: ProposalId
+
+
+class JobWait(Job):
+    seconds: Annotated[int, Field(ge=1, le=120)] = 120
 
 
 class Admit(Job):
@@ -113,6 +118,9 @@ TOOLS = {
     "registration_review": Tool(RegistrationSelection, "Prepare an inert reviewed registration change when permissions or identity changed.", write=True),
     "registration_refresh": Tool(RegistrationSelection, "Refresh an inert exact TEST registration proposal when needed.", write=True),
     "job_status": Tool(Job, "Read status for the exact locally bound job.", idempotent=True),
+    "job_wait": Tool(JobWait, "Wait deterministically for the exact job invocation to exit, up to 120 seconds. "
+                     "Prefer this to repeated status polling; a timeout does not stop or resubmit work. "
+                     "Exit is not successful completion or verified handover.", idempotent=True),
     "job_report": Tool(JobReport, "Read screened implementation evidence, archives and changed-file inventory.", idempotent=True),
     "job_diff": Tool(Diff, "Review one page of exact delegated source changes against its pre-change working-tree bytes.",
                      idempotent=True),
@@ -177,7 +185,7 @@ class Binding:
 
     def call(self, name, arguments):
         delegated = {"prepare_daytime", "automatic_admit", "prepare_receipt", "daytime_policy_status",
-                     "job_status", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"}
+                     "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"}
         registration_methods = {"registration_status", "registration_review", "registration_refresh"}
         if self.toolbox_only and name not in OPERATIONS and name not in registration_methods and not (self.delegation and name in delegated):
             raise PolicyError("This toolbox/client installation has no executor or run-management authority")
@@ -277,8 +285,10 @@ class Binding:
             run_id = job["run"]
             if run_id is None or not store.one(
                     "SELECT 1 FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id):
-                if name == "job_status":
-                    return {"job": job["id"], "status": "awaiting_local_launch"}
+                if name in ("job_status", "job_wait"):
+                    return {"job": job["id"], "status": "awaiting_local_launch",
+                            **({"wait_outcome": "awaiting_local_launch", "invocation_finished_at": None}
+                               if name == "job_wait" else {})}
                 raise PolicyError("The exact job is awaiting local launch")
             # Integrity is checked on every read. Expiry ends execution authority, not historical review.
             run = store.run(run_id)
@@ -287,6 +297,8 @@ class Binding:
             receipt = json.loads(claim["message"])
             if receipt.get("proposal") != job["id"] or receipt.get("sha256") != digest:
                 raise PolicyError("Job does not match the recorded local approval")
+            if name == "job_wait":
+                return wait_for_invocation(store, job["id"], run_id, params["seconds"])
             if name == "job_diff":
                 return direct_diff(store, run_id, params["path"], params["page"])
             if name == "job_usage":
@@ -308,6 +320,41 @@ class Binding:
             store.db.close()
 
 
+def wait_for_invocation(store, job, run_id, seconds):
+    """Bounded local metadata polling only; no model calls or job controls."""
+    started = time.monotonic()
+    until = started + seconds
+    while True:
+        # A single statement gives a consistent run/latest-invocation observation.
+        observed = store.one(
+            """SELECT r.status,r.phase,r.stop_reason,i.started,i.finished,i.duration,i.exit_code
+               FROM runs r LEFT JOIN invocations i ON i.directory=(
+                   SELECT directory FROM invocations WHERE run=r.id
+                   ORDER BY started DESC, directory DESC LIMIT 1)
+               WHERE r.id=?""", run_id)
+        if observed is None:
+            raise PolicyError("The exact job run is unavailable")
+        now = time.monotonic()
+        if observed["finished"] is not None:
+            outcome = "invocation_exited"
+        elif observed["started"] is None and observed["status"] in (
+                "stopped", "failed", "completed", "interrupted", "paused"):
+            outcome = "no_invocation"
+        elif now >= until:
+            outcome = "timeout"
+        else:
+            time.sleep(min(2, until - now))
+            continue
+        return {"job": job, "run": run_id, "status": observed["status"],
+                "phase": clean(observed["phase"], 200) if observed["phase"] else None,
+                "stop_reason": clean(observed["stop_reason"], 300) if observed["stop_reason"] else None,
+                "invocation_started_at": utc(observed["started"]) if observed["started"] is not None else None,
+                "invocation_finished_at": utc(observed["finished"]) if observed["finished"] is not None else None,
+                "invocation_duration_seconds": observed["duration"], "exit_code": observed["exit_code"],
+                "wait_outcome": outcome, "waited_seconds": round(now - started, 3),
+                "handover_verified": False}
+
+
 async def serve(binding):
     async def list_tools(_context, _params):
         selected = ((name, tool) for name, tool in TOOLS.items()
@@ -316,7 +363,7 @@ async def serve(binding):
                     or name in {"registration_status", "registration_review", "registration_refresh"}
                     or binding.delegation is not None and name in {
                         "prepare_daytime", "automatic_admit", "prepare_receipt", "daytime_policy_status",
-                        "job_status", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"})
+                        "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"})
         return types.ListToolsResult(tools=[tool.schema(name) for name, tool in selected])
 
     async def call_tool(_context, params):
@@ -327,7 +374,7 @@ async def serve(binding):
                         "registration_status", "registration_review", "registration_refresh"} and
                     not (binding.delegation and params.name in {
                         "prepare_daytime", "automatic_admit", "prepare_receipt", "daytime_policy_status",
-                        "job_status", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"})):
+                        "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"})):
                 raise PolicyError("This toolbox/client installation has no executor or run-management authority")
             result = await anyio.to_thread.run_sync(binding.call, params.name, params.arguments)
             payload = (result if params.name == "archive_ensure" else
@@ -347,7 +394,11 @@ async def serve(binding):
 
     server = Server(SERVER_NAME, version="1.1.0", on_list_tools=list_tools, on_call_tool=call_tool,
                     instructions="Local deterministic development evidence and TEST job access. The operator reviews and launches exact proposals in Terminal. "
-                                 "Use local archive_ensure before eligible TEST source edits; leave a delegated repository to Luna until its invocation exits and Dropbox synchronises.")
+                                 "Use local archive_ensure before eligible TEST source edits; leave a delegated repository to Luna until its invocation exits and Dropbox synchronises. "
+                                 "Prefer job_wait over repeated job_status polling. On timeout, wait again only if needed; never resubmit a job because waiting timed out. "
+                                 "After invocation exit, verify handover once, use its available report or job_report for missing evidence, "
+                                 "review the actual changed files and required structural results independently, and report unresolved work. "
+                                 "Do not repeatedly retrieve unchanged evidence or automatically start an open-ended rework loop.")
     await serve_tunnel_stdio(server)
 
 
