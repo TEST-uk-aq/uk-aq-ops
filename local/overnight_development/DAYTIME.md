@@ -83,7 +83,7 @@ Add this block to the interactive Codex `config.toml`, normally `~/.codex/config
 command = "/usr/bin/env"
 args = ["-i", "/Users/OPERATOR/.local/share/uk-aq-overnight/daytime-toolbox-2026-12-15/venv/bin/python", "-E", "-s", "-B", "/Users/OPERATOR/.local/share/uk-aq-overnight/daytime-toolbox-2026-12-15/controller/overnight_manager_mcp.py", "--settings", "/Users/OPERATOR/.config/uk-aq-overnight/daytime/manager.json"]
 startup_timeout_sec = 15
-tool_timeout_sec = 180
+tool_timeout_sec = 3900
 default_tools_approval_mode = "writes"
 ```
 
@@ -123,7 +123,7 @@ In the **VS Code Codex extension**, open its gear menu, select MCP servers and r
 
    Leave the checkout to Luna until invocation exit and Dropbox synchronisation. The local checkout lock coordinates controller operations on the Pro. An arbitrary editor can still write, so the broker checks the approved content, HEAD and relevant staged entries before edits and blocks drift. The controller preserves partial work for independent review.
 
-3. Use `job_status` on demand, then `job_report` and `job_diff` for the exact job. In repository mode, follow `working_tree.next_page` using `job_report.page` to review all changed files and archives. Review the working tree and named structural results independently. The task diff starts at the approved working-tree bytes, including pre-existing work. A later file change makes the previous exact diff unavailable for that file and the inventory reports the mismatch. The operator can `pause`, `stop` or locally confirm `resume` while the original authority allows it. For rollback, review the evidence and undo only the delegated changes in the ordinary checkout. Keep the first-copy archives.
+3. Prefer `job_wait` for the exact job (default 1800 seconds, maximum 3600); use `job_status` for immediate readback. The deterministic wait polls every five seconds and returns when invocation exit is recorded, or on timeout. Timeout is not completion or permission to resubmit. After exit, verify `job_handover`, then use `job_report` and `job_diff` only for evidence still needed. The MCP client timeout is server-wide; non-wait restricted SSH calls retain their 180-second response bound. In repository mode, follow `working_tree.next_page` using `job_report.page` to review all changed files and archives. Review the working tree and named structural results independently. The task diff starts at the approved working-tree bytes, including pre-existing work. A later file change makes the previous exact diff unavailable for that file and the inventory reports the mismatch. The operator can `pause`, `stop` or locally confirm `resume` while the original authority allows it. For rollback, review the evidence and undo only the delegated changes in the ordinary checkout. Keep the first-copy archives.
 
    Historical `job_status`, `job_report`, `prepare_receipt` and other exact receipt readback remain available after a job finishes or when live verification or fresh admission is blocked. Readback reports recorded evidence; it does not turn a blocked verification into acceptance. The permanent launcher intercepts bare `luna status` for installation status. Invoke the controller explicitly for run-specific status:
 
