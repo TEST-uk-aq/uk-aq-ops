@@ -369,15 +369,40 @@ class Workspace:
         total = 0
         broad = self.spec.get("source_mode") == "repository" and "." in paths
         direct = "direct_checkout" in self.run.get("manifest", {})
-        selected = ([name for name in self.changes() if not name.startswith("archive/")]
-                    if direct else ["."]) if broad else sorted(set(paths))
+        selected = sorted(set(paths))
+        if broad:
+            selected = [name for name in self.changes() if not name.startswith("archive/")]
+            if not direct:
+                checks, _ = applicable_checks(self.spec.get("checks", {}), selected)
+                for rule in checks.values():
+                    for argv in (rule.get("steps", []) if "profile" in rule else
+                                 [rule["argv"]] if "argv" in rule else []):
+                        previous = None
+                        for argument in argv[1:]:
+                            if previous in ("-c", "-e", "--eval"):
+                                previous = argument
+                                continue
+                            previous = argument
+                            if argument.startswith("-") or argument.startswith("/") or any(ch.isspace() for ch in argument):
+                                continue
+                            if argument in (".", "./"):
+                                raise PolicyError("Approved structural check requires an unsupported whole-repository input")
+                            name = argument.removeprefix("./")
+                            target = self.path / name
+                            if not (target.exists() or target.is_symlink() or "/" in name or Path(name).suffix):
+                                continue
+                            path = relative(name)
+                            safe_name(path)
+                            if not target.exists() and not target.is_symlink():
+                                raise PolicyError(f"Required structural-check input is missing: {name}")
+                            selected.append(name)
+                selected = sorted(set(selected))
         for prefix in selected:
-            path = self.path if prefix == "." else self.path / relative(prefix)
+            path = self.path / relative(prefix)
             # Validate prefixes before walking them, including symlink ancestors.
             if not path.exists() and not path.is_symlink():
                 continue
-            if prefix != ".":
-                self.scoped(prefix, write=not permitted(relative(prefix), self.spec["read"]))
+            self.scoped(prefix, write=not permitted(relative(prefix), self.spec["read"]))
             for entry in self.walk_files(path) if path.is_dir() else (path,):
                 if entry in seen:
                     continue
@@ -387,20 +412,27 @@ class Workspace:
                     safe_name(relative(name), write=not permitted(relative(name), self.spec["read"]))
                 except PolicyError:
                     continue
+                target = self.scoped(name, write=not permitted(relative(name), self.spec["read"]))
                 try:
-                    target = self.scoped(name, write=not permitted(relative(name), self.spec["read"]))
+                    data = self.file(target)
                 except PolicyError as error:
-                    if not broad or str(error) != "Ignored source is outside repository-wide eligibility":
-                        raise
-                    continue
-                data = self.file(target)
+                    if broad:
+                        raise PolicyError(f"Required structural input cannot be safely exported: {name}") from None
+                    raise
                 if data is None:
                     raise PolicyError(f"Scoped file disappeared while collecting inputs: {name}")
+                if broad:
+                    try:
+                        content = data.decode("utf-8")
+                    except UnicodeError:
+                        raise PolicyError(f"Required structural input is not UTF-8 text: {name}") from None
+                    if "\x00" in content or contains_secret(content):
+                        raise PolicyError(f"Required structural input is binary or credential-bearing: {name}")
                 seen.add(entry)
                 total += len(data)
-                if (self.spec.get("source_mode") != "repository" and len(seen) > 2000 or
-                        total > 32_000_000):
-                    raise PolicyError("Scoped input exceeds the bounded file or byte limit")
+                if (not broad and len(seen) > 2000 or total > 32_000_000):
+                    raise PolicyError("Required structural inputs exceed the bounded input limit" if broad else
+                                      "Scoped input exceeds the bounded file or byte limit")
                 yield name, data, stat.S_IMODE(target.stat().st_mode)
 
     @staticmethod
