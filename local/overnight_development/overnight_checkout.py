@@ -19,6 +19,9 @@ from overnight_state import lock
 from overnight_workspace import MAX_FILE, Workspace, archive_eligible, permitted, safe_name
 
 MAX_PATHS = 40
+# Internal local Git metadata batches, not an MCP source permission limit.
+GIT_METADATA_PATHS = 256
+GIT_METADATA_ARG_BYTES = 48_000
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -145,6 +148,22 @@ def git(root, *args, limit=4_000_000, missing=False):
     return result.stdout
 
 
+def metadata_batches(paths):
+    """Bound internal Git argv by both path count and encoded byte length."""
+    batch, size = [], 0
+    for name in paths:
+        length = len(os.fsencode(name)) + 1
+        if length > GIT_METADATA_ARG_BYTES:
+            raise PolicyError("Source path exceeds the local Git metadata argument bound")
+        if batch and (len(batch) >= GIT_METADATA_PATHS or size + length > GIT_METADATA_ARG_BYTES):
+            yield batch
+            batch, size = [], 0
+        batch.append(name)
+        size += length
+    if batch:
+        yield batch
+
+
 def checkout_identity(root, owner, repository):
     if not isinstance(root, str) or not Path(root).is_absolute():
         raise PolicyError("Register an absolute ordinary TEST checkout path")
@@ -210,8 +229,11 @@ def instructions(root, identity, review, scope, *, archive=False, current=False)
         for directory in relative(name).parents:
             applicable.update(str(directory / filename) for filename in ("AGENTS.md", "AGENTS.override.md"))
     if current:
-        records = git(root, "ls-tree", "-rz", revision, "--", *sorted(applicable))
-        selected = {record.split(b"\t", 1)[1].decode() for record in records.split(b"\0") if record}
+        selected = set()
+        for batch in metadata_batches(sorted(applicable)):
+            records = git(root, "ls-tree", "-rz", revision, "--", *batch)
+            selected.update(record.split(b"\t", 1)[1].decode()
+                            for record in records.split(b"\0") if record)
         if "AGENTS.md" not in selected:
             raise PolicyError("The current committed AGENTS authority is missing")
     result = {}
@@ -241,22 +263,29 @@ def blob_index(root, paths):
         if record:
             meta, name = record.split(b"\t", 1)
             head[name.decode()] = (meta.split()[0], meta.split()[2])
+    return head, staged_index(root, paths)
+
+
+def staged_index(root, paths):
+    """Read logical staged identities without an unnecessary HEAD tree query."""
     index = {}
-    for record in git(root, "ls-files", "--stage", "-z", "--", *paths).split(b"\0"):
-        if record:
-            meta, name = record.split(b"\t", 1)
-            mode, object_id, stage = meta.split()
-            if stage != b"0":
-                raise PolicyError("Conflicted index paths are outside delegated scope")
-            index[name.decode()] = (mode, object_id)
-    return head, index
+    for batch in metadata_batches(paths):
+        for record in git(root, "ls-files", "--stage", "-z", "--", *batch).split(b"\0"):
+            if record:
+                meta, name = record.split(b"\t", 1)
+                mode, object_id, stage = meta.split()
+                if stage != b"0":
+                    raise PolicyError("Conflicted index paths are outside delegated scope")
+                index[name.decode()] = (mode, object_id)
+    return index
 
 
-def baseline_files(root, identity, paths, *, skip_unreadable=False):
+def baseline_files(root, identity, paths, *, skip_unreadable=False, algorithm=None):
     heads, indexed = blob_index(root, paths)
     if paths and git(root, "check-ignore", "--", *paths, missing=True):
         raise PolicyError("An ignored local file is outside the approved source boundary")
-    algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
+    if algorithm is None:
+        algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
     if algorithm not in ("sha1", "sha256"):
         raise PolicyError("Unsupported Git object format")
     result = {}
@@ -302,8 +331,10 @@ def repository_baseline(root, identity):
         names.append(name)
     names = sorted(set(names))
     result = {}
-    for offset in range(0, len(names), MAX_PATHS):
-        result.update(baseline_files(root, identity, names[offset:offset + MAX_PATHS], skip_unreadable=True))
+    algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
+    for batch in metadata_batches(names):
+        result.update(baseline_files(root, identity, batch, skip_unreadable=True,
+                                     algorithm=algorithm))
     return result
 
 
@@ -361,13 +392,7 @@ def prepare_checkout(catalogue, config, repo, request):
         header = checkout_header(path, identity)
         baseline = repository_baseline(path, identity) if broad else baseline_files(path, identity, reads)
         applicable = instructions(path, identity, review, baseline if broad else reads, current=True)
-        if broad:
-            staged_entries = {}
-            for offset in range(0, len(baseline), MAX_PATHS):
-                _, entries = blob_index(path, list(baseline)[offset:offset + MAX_PATHS])
-                staged_entries.update(entries)
-        else:
-            _, staged_entries = blob_index(path, reads)
+        staged_entries = staged_index(path, baseline if broad else reads)
         if checkout_header(path, identity) != header:
             raise PolicyError("Checkout changed during baseline review")
         if not broad and {name for name, item in baseline.items() if item["dirty"]} != set(dirty):
@@ -459,11 +484,7 @@ def validate_checkout(run, *, snapshots=(), initial_admission=False):
     if identity != direct["identity"] or changed:
         raise PolicyError("Approved checkout HEAD or index drifted")
     if "staged" in direct:
-        current_staged = {}
-        selected = list(direct["files"])
-        for offset in range(0, len(selected), MAX_PATHS):
-            _, entries = blob_index(root, selected[offset:offset + MAX_PATHS])
-            current_staged.update(entries)
+        current_staged = staged_index(root, direct["files"])
         staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in current_staged.items()}
         if staged != direct["staged"]:
             raise PolicyError("Scoped staged entries changed")
@@ -477,6 +498,7 @@ def validate_checkout(run, *, snapshots=(), initial_admission=False):
                         direct["docs_revision"], direct["docs_files"], identity=direct["docs_identity"],
                         require_current=initial_admission)
     owned = {row["path"]: row for row in snapshots}
+    current = {}
     if broad:
         current = repository_baseline(root, identity)
         if set(current) - set(direct["files"]) - set(owned):
@@ -484,20 +506,30 @@ def validate_checkout(run, *, snapshots=(), initial_admission=False):
         applicable = instructions(root, identity, review, set(direct["files"]) | set(owned), current=True)
         if applicable != direct["instructions"]:
             raise PolicyError("Applicable repository instructions changed during delegated development")
-    for name, pin in direct["files"].items():
+    def observed(name):
+        # The current inventory was freshly and safely read in this call.
+        # Re-read excluded or absent names explicitly; never infer their state.
+        if name in current:
+            return current[name]["sha256"], current[name]["mode"]
         data, mode = read_checkout_file(root, source_path(name), identity)
+        return content_digest(data), mode
+
+    for name, pin in direct["files"].items():
+        digest, mode = observed(name)
         row = owned.get(name)
         expected = (row["expected"], row["pending"]) if row else (pin["sha256"],)
-        if content_digest(data) not in expected or (data is not None and mode != (
+        if digest not in expected or (digest != "missing" and mode != (
                 (row["mode"] or 0o600) if row else pin["mode"])):
             raise PolicyError(f"Unexpected outside change in scope: {name}")
     if broad:
         for name, row in owned.items():
             if name not in direct["files"]:
-                data, mode = read_checkout_file(root, source_path(name), identity)
-                if (content_digest(data) not in (row["expected"], row["pending"]) or
-                        data is not None and mode != (row["mode"] or 0o600)):
+                digest, mode = observed(name)
+                if (digest not in (row["expected"], row["pending"]) or
+                        digest != "missing" and mode != (row["mode"] or 0o600)):
                     raise PolicyError(f"Unexpected outside change in scope: {name}")
+        if checkout_header(root, identity) != header:
+            raise PolicyError("Checkout metadata changed during repository verification")
     return root
 
 
@@ -819,11 +851,7 @@ class DirectWorkspace(Workspace):
                 if changed:
                     raise PolicyError("Approved checkout HEAD or index changed before the broker write")
                 if "staged" in self.direct:
-                    staged_entries = {}
-                    selected = list(self.direct["files"])
-                    for offset in range(0, len(selected), MAX_PATHS):
-                        _, entries = blob_index(self.path, selected[offset:offset + MAX_PATHS])
-                        staged_entries.update(entries)
+                    staged_entries = staged_index(self.path, self.direct["files"])
                     staged = {entry: [entry_mode.decode(), oid.decode()]
                               for entry, (entry_mode, oid) in staged_entries.items()}
                     if staged != self.direct["staged"]:
