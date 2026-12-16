@@ -37,9 +37,11 @@ Codex CLI, Codex in VS Code, and the Codex desktop app use the local stdio serve
 command = "REPLACE_WITH_ABSOLUTE_PATH_TO_LUNA"
 args = ["mcp"]
 enabled = true
+startup_timeout_sec = 15
+tool_timeout_sec = 3900
 ```
 
-The Codex CLI and IDE extension share this MCP configuration. The desktop app uses the same local Codex configuration. Verify with `codex mcp list`, then refresh/restart the client to load the local tools. See the [Codex MCP setup](https://developers.openai.com/learn/docs-mcp) for its current configuration workflow.
+The 3900-second (65-minute) MCP tool timeout allows `job_wait` to wait up to one hour (default 30 minutes). This is a server-wide Codex client timeout, not a change to other controller operations' internal limits. Non-wait restricted SSH responses remain bounded to 180 seconds. On existing installations update only the timeout in the Luna server table on both Macs, preserving other settings. The Codex CLI and IDE extension share this MCP configuration. The desktop app uses the same local Codex configuration. Verify with `codex mcp list`, then refresh/restart the client to load the local tools. See the [Codex MCP setup](https://developers.openai.com/learn/docs-mcp) for its current configuration workflow.
 
 For VS Code's GitHub Copilot harness, use its user-level `~/.copilot/mcp-config.json` (or `COPILOT_HOME/mcp-config.json`) rather than the deprecated editor-managed `servers` format:
 
