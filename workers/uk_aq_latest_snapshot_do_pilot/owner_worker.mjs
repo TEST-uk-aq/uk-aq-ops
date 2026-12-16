@@ -70,12 +70,13 @@ export class LatestSnapshotOwner extends DurableObject {
     const mayRenew = triggerMode === "scheduler" && fresh && scheduledTime <= startedAt.getTime() && scheduledTime > this.#latestScheduledTime;
     if (mayRenew) this.#latestScheduledTime = scheduledTime;
     if (this.#running || !fresh) {
+      const outcome = this.#running ? "overlap_skipped" : "stale_schedule_skipped";
       console.log(JSON.stringify({
         ...context,
-        outcome: this.#running ? "overlap_skipped" : "stale_schedule_skipped",
+        outcome,
         retention: { mode: this.#retention.configuredMode() },
       }));
-      return;
+      return outcome;
     }
 
     // RPC handlers can interleave during network I/O. Acquire before the first
@@ -191,6 +192,7 @@ export class LatestSnapshotOwner extends DurableObject {
         console.log(JSON.stringify(summary));
       }
     }
+    return "completed";
   }
 }
 
@@ -203,13 +205,16 @@ export default {
       return new Response(null, { status: 404 });
     }
     try {
-      await env.LATEST_SNAPSHOT_OWNER.getByName(INSTANCE).run(Date.now(), "manual");
-      return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json" } });
+      const outcome = await env.LATEST_SNAPSHOT_OWNER.getByName(INSTANCE).run(Date.now(), "manual");
+      if (outcome === "completed") return Response.json({ ok: true });
+      if (outcome === "overlap_skipped") return Response.json({ ok: false, error: "busy" }, { status: 409 });
+      if (outcome === "stale_schedule_skipped") {
+        return Response.json({ ok: false, error: "stale_invocation" }, { status: 409 });
+      }
     } catch {
-      return new Response(JSON.stringify({ ok: false }), {
-        status: 503, headers: { "content-type": "application/json" },
-      });
+      // The DO already logs the controlled reason for failed work.
     }
+    return Response.json({ ok: false }, { status: 503 });
   },
   async scheduled(controller, env) {
     if (env.UK_AQ_LATEST_SNAPSHOT_OWNER !== "do") return;

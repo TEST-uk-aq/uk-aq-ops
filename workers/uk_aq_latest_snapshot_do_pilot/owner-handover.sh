@@ -80,18 +80,80 @@ fi
 echo "Preflight: Cloud Run revision=$cloud_revision, scheduler=$scheduler_state, workflow owner=$workflow_owner."
 echo 'Verify the recorded R2 baseline, DO deployment revision, subscription and Integrity hold before proceeding.'
 
+cloud_run_traffic() {
+  gcloud run services describe "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
+    --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
+    --format='json(metadata.generation,status.observedGeneration,status.latestReadyRevisionName,status.traffic)' 2>/dev/null |
+    python3 -c '
+import json, re, sys
+
+expected = sys.argv[1]
+try:
+    service = json.load(sys.stdin)
+    status = service["status"]
+    if int(service["metadata"]["generation"]) != int(status["observedGeneration"]):
+        raise ValueError
+    traffic = status["traffic"]
+    targets = set()
+    total = 0
+    for target in traffic:
+        percent = target.get("percent", 0)
+        if type(percent) is not int or not 0 <= percent <= 100:
+            raise ValueError
+        total += percent
+        if percent or target.get("tag") or target.get("url"):
+            revision = target["revisionName"]
+            if not re.fullmatch(r"[a-z][a-z0-9-]{0,62}", revision):
+                raise ValueError
+            targets.add(revision)
+    if total != 100 or (expected and
+        (targets != {expected} or status["latestReadyRevisionName"] != expected)):
+        raise ValueError
+except (KeyError, TypeError, ValueError):
+    sys.exit(1)
+if not expected:
+    print("\n".join(sorted(targets)))
+' "${1:-}"
+}
+
+verify_cloud_run_fence() {
+  if ! cloud_run_traffic "$1"; then
+    echo 'Cloud Run traffic is not fully fenced. Verify the revision allocation and any tagged routes before retrying.' >&2
+    exit 1
+  fi
+}
+
 pause_cloud_run() {
+  local outgoing_revisions revision timeout_seconds max_timeout=0 drain_seconds
   gcloud scheduler jobs pause "$GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME" \
     --project "$GCP_PROJECT_ID" --location "$GCP_REGION" > /dev/null 2>&1 || {
       echo 'Scheduler pause failed; both owners must remain off.' >&2; exit 1;
     }
-  gcloud run services update "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
+  if ! outgoing_revisions="$(cloud_run_traffic)" || [[ -z "$outgoing_revisions" ]]; then
+    echo 'Cannot determine outgoing Cloud Run traffic targets. Do not start the DO.' >&2; exit 1
+  fi
+  while IFS= read -r revision; do
+    if ! timeout_seconds="$(gcloud run revisions describe "$revision" \
+        --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
+        --format='value(spec.timeoutSeconds)' 2>/dev/null)" ||
+      [[ ! "$timeout_seconds" =~ ^[1-9][0-9]{0,3}$ ]] || (( timeout_seconds > 3600 )); then
+      echo 'Cannot determine the deployed Cloud Run request timeout. Do not start the DO.' >&2; exit 1
+    fi
+    if (( timeout_seconds > max_timeout )); then max_timeout="$timeout_seconds"; fi
+  done <<< "$outgoing_revisions"
+
+  if ! fenced_revision="$(gcloud run services update "$GCP_LATEST_SNAPSHOT_SERVICE_NAME" \
     --project "$GCP_PROJECT_ID" --region "$GCP_REGION" \
-    --update-env-vars=UK_AQ_LATEST_SNAPSHOT_OWNER=off > /dev/null 2>&1 || {
-      echo 'Cloud Run fence failed; do not start the DO.' >&2; exit 1;
-    }
-  # Cloud Run request timeout is 300 seconds. This also covers paused-job propagation.
-  sleep 330
+    --update-env-vars=UK_AQ_LATEST_SNAPSHOT_OWNER=off \
+    --format='value(status.latestCreatedRevisionName)' 2>/dev/null)" ||
+    [[ ! "$fenced_revision" =~ ^[a-z][a-z0-9-]{0,62}$ ]]; then
+    echo 'Cloud Run fence failed; do not start the DO.' >&2; exit 1
+  fi
+  verify_cloud_run_fence "$fenced_revision"
+  # Start the wait after traffic has moved. Keep the existing 30-second buffer.
+  drain_seconds=$((max_timeout + 30))
+  echo "Cloud Run traffic fenced. Waiting ${drain_seconds}s for outgoing requests to drain."
+  sleep "$drain_seconds"
 }
 
 confirm_drain() {
@@ -122,6 +184,7 @@ if [[ "$direction" == pause ]]; then
   wrangler deploy --config "$scratch/owner-paused.toml" > /dev/null 2>&1
   pause_cloud_run
   confirm_drain
+  verify_cloud_run_fence "$fenced_revision"
   echo 'Both owners are fenced. Reviewed maintenance recovery may now proceed.'
 elif [[ "$direction" == to-do ]]; then
   gh variable set UK_AQ_LATEST_SNAPSHOT_OWNER --body off --repo "$owner_repo" > /dev/null 2>&1
@@ -129,6 +192,7 @@ elif [[ "$direction" == to-do ]]; then
   pause_pilot
   pause_cloud_run
   confirm_drain
+  verify_cloud_run_fence "$fenced_revision"
   wrangler deploy --config "$scratch/owner-active.toml" > /dev/null 2>&1 || {
     echo 'DO owner deployment failed; Cloud Run remains fenced and paused.' >&2; exit 1;
   }

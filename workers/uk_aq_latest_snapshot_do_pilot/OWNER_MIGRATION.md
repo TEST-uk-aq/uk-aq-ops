@@ -42,7 +42,7 @@ Before cutover, hold every scheduled or manual Integrity **repair/apply** operat
 
 ## Handover commands
 
-The operator invokes one command in each direction, from the same directory. The script checks the guarded Cloud Run deployment and selected resources. It suppresses provider diagnostics that might include sensitive values. The forward path pauses the pilot and Cloud Scheduler, fences Cloud Run, waits beyond its 300-second request timeout, then deploys DO cron with `owner=do`. The reverse path deploys DO with cron and owner off, waits for work and the 75-second alarm lease to settle, then enables Cloud Run and resumes its scheduler. Each direction pauses after the drain wait for an operator to verify no writer remains active and the current R2 identities are recorded; type `DRAINED` only with that evidence. A missing or negative confirmation leaves both owners fenced.
+The operator invokes one command in each direction, from the same directory. The script checks the guarded Cloud Run deployment and selected resources. It suppresses provider diagnostics that might include sensitive values. The forward path pauses the pilot and Cloud Scheduler, fences Cloud Run and verifies that the fenced revision receives all service traffic and that no tag routes to an older revision. It then waits for the longest deployed request timeout among the outgoing revisions plus 30 seconds. After the operator confirms the drain, the script verifies Cloud Run traffic again before deploying DO cron with `owner=do`. The reverse path deploys DO with cron and owner off, waits for work and the 75-second alarm lease to settle, then enables Cloud Run and resumes its scheduler. Each direction pauses after the drain wait for an operator to verify no writer remains active and the current R2 identities are recorded; type `DRAINED` only with that evidence. A missing or negative confirmation leaves both owners fenced.
 
 ```sh
 bash owner-handover.sh to-do
@@ -57,7 +57,7 @@ For a bounded manual full rebuild while DO owns state, use the local Wrangler ac
 bash owner-manual-rebuild.sh
 ```
 
-The manual command returns `{"ok":true}` only after the job completes. A 503 requires inspection of the bounded owner summary and authoritative R2 before retrying. A normal rebuild repairs incomplete publication but does not reconstruct omitted raw history.
+The manual command returns `{"ok":true}` only after the job completes. A 409 means the rebuild was skipped because the owner was busy or the invocation was stale. A 503 requires inspection of the bounded owner summary and authoritative R2 before retrying. A normal rebuild repairs incomplete publication but does not reconstruct omitted raw history.
 
 For a reviewed direct state recovery write, first fence both owners with `bash owner-handover.sh pause` and confirm the drain. The existing `uk_aq_seed_latest_snapshot_state_from_existing_r2.mjs` and `uk_aq_seed_latest_snapshot_state_from_supabase.mjs` write modes now require `UK_AQ_LATEST_SNAPSHOT_OWNER=maintenance` in the local operator process. Preserve current R2 evidence and perform the existing dry report and source review under the authoritative recovery contract before using `--write-r2`. These seed sources are insufficient when the existing state or physical snapshots already omit valid history; use a separately reviewed raw-history repair for that case. After any approved maintenance write, inspect the durable state and run `to-do` or `to-cloud-run` to resume one owner. The dedicated subscription position remains unchanged.
 
