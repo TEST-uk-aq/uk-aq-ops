@@ -9,9 +9,9 @@ import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from overnight_checkout import (archive_relative, baseline_files, blob_index, checkout_header,
+from overnight_checkout import (archive_relative, baseline_files, checkout_header,
                                 checkout_identity, git, instructions, read_at,
-                                repository_baseline, source_paths, validate_checkout, verify_docs_pin,
+                                repository_baseline, source_paths, staged_index, validate_checkout, verify_docs_pin,
                                 website_archive_workflow)
 from overnight_policy import PolicyError, content_digest, fingerprint
 from overnight_workspace import archive_eligible
@@ -86,10 +86,7 @@ def observe(operator, repo, writes, read_files, *, recorded_archives=None, docs_
     before = checkout_header(root, identity)
     inventory = repository_baseline(root, identity) if broad else None
     relevant = inventory if broad else selected
-    staged = {}
-    for offset in range(0, len(relevant), 40):
-        _, entries = blob_index(root, list(relevant)[offset:offset + 40])
-        staged.update(entries)
+    staged = staged_index(root, relevant)
     files = {name: inventory.get(name, {"sha256": "missing", "mode": None, "dirty": False})
              for name in selected} if broad else baseline_files(root, identity, selected)
     authority = instructions(root, identity, {"revision": before["head"], "paths": []}, relevant, current=True)
