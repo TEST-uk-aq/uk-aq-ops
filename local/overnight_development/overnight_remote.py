@@ -545,6 +545,10 @@ class Git(GitTransport):
         return set(filter(None, output.split("\0")))
 
     def verify_tree(self, workspace, baseline, tree, changes):
+        if workspace.task["repo"] == "uk-aq-ops" and self.git(
+                workspace.path, "--literal-pathspecs", "ls-tree", "-z", tree, "--",
+                "local/overnight_development/overnight-allowance.toml"):
+            raise PolicyError("Operator allowance settings cannot enter a delegated candidate")
         actual = self.tree_changes(workspace, baseline, tree)
         if actual != set(changes):
             raise PolicyError(f"Candidate tree differs: missing {sorted(set(changes) - actual)}, "
@@ -562,9 +566,8 @@ class Git(GitTransport):
                 raise PolicyError(f"Candidate tree content or executable mode mismatch: {name}")
 
     def verify_input_tree(self, workspace, tree, *, changing=()):
-        paths = (sorted(name for name in workspace.changes() if not name.startswith("archive/"))
-                 if workspace.spec.get("source_mode") == "repository" else
-                 sorted(set(workspace.spec["read"] + workspace.spec["write"])))
+        inputs = list(workspace.inputs(workspace.spec["read"] + workspace.spec["write"]))
+        paths = sorted(name for name, _, _ in inputs)
         if not paths:
             return
         output = "".join(self.git(workspace.path, "--literal-pathspecs", "ls-tree", "-r", "-z", tree,
@@ -572,7 +575,7 @@ class Git(GitTransport):
                          for offset in range(0, len(paths), 40))
         entries = dict((path, metadata) for item in output.split("\0") if item
                        for metadata, path in [item.split("\t", 1)])
-        for name, data, mode in workspace.inputs(paths):
+        for name, data, mode in inputs:
             if name in changing:
                 continue
             if name not in entries:

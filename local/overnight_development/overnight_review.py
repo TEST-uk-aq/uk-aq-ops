@@ -16,6 +16,7 @@ from overnight_policy import (PolicyError, REVISION, candidate_digest, canonical
                               content_digest, integer, keys, outside_sync, private_file, relative, slug)
 from overnight_remote import GitTransport
 from overnight_state import INVOCATION_NAME, Store, unique_fields
+from overnight_checkout import archive_relative
 from overnight_workspace import MAX_FILE, applicable_checks, archive_eligible, permitted, safe_name
 
 
@@ -484,8 +485,14 @@ def file_changes(git, git_dir, row, spec, snapshots):
             if path.parts[0] == "archive":
                 if len(path.parts) < 3 or date.fromisoformat(path.parts[1]).isoformat() != path.parts[1]:
                     raise Unavailable("out_of_scope")
-                source_path = reviewed_path("/".join(path.parts[2:]))
-                if not archive_eligible(source_path):
+                archived_name = "/".join(path.parts[2:])
+                source_name = (".github/" + archived_name if row["repo"] == "uk-aq-website"
+                               and archived_name.startswith("workflows/") else archived_name)
+                source_path = reviewed_path(source_name)
+                legacy_archive = relative(f"archive/{path.parts[1]}/{source_name}")
+                if (not archive_eligible(source_path, row["repo"]) or
+                        path not in (archive_relative(source_name, row["repo"], path.parts[1]),
+                                     legacy_archive)):
                     raise Unavailable("out_of_scope")
                 archives[name] = str(source_path)
             safe_name(source_path, write=True)

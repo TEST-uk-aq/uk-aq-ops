@@ -151,17 +151,25 @@ def eligible(store, operator, policy, row, manifest, client):
     files = direct["files"]
     writes = manifest["repos"][repo]["write"]
     reads = manifest["repos"][repo]["read"]
+    catalogue_repo = operator.catalogue().get("repositories", {}).get(repo)
+    if catalogue_repo is None:
+        raise PolicyError("Repository is no longer in the reviewed controller catalogue")
+    reviewed_checks = catalogue_repo.get("daytime_checks", {}) if policy["version"] == 2 else {}
+    admitted_checks = manifest["repos"][repo]["checks"]
     if (policy["version"] == 1 and
             (len(writes) > policy["max_files"] or len(files) - len(writes) > policy["max_read_files"]
              or not all(any(name == p or name.startswith(p.rstrip("/") + "/") for p in policy["paths"])
                         for name in files)) or
             policy["version"] == 2 and (direct.get("source_mode") != "repository" or
                                          manifest["repos"][repo].get("source_mode") != "repository") or
-            not set(manifest["repos"][repo]["checks"]) <= set(
-                policy["checks"] if policy["version"] == 1 or policy["checks"] else
-                operator.catalogue()["repositories"][repo]["policy"].get("checks", {}))):
+            policy["version"] == 1 and not set(admitted_checks) <= set(policy["checks"]) or
+            policy["version"] == 2 and (
+                not reviewed_checks or
+                admitted_checks != {name: rule for name, rule in reviewed_checks.items()
+                                    if not policy["checks"] or name in policy["checks"]} or
+                bool(set(policy["checks"]) - set(reviewed_checks)))):
         raise PolicyError("Source scope or named checks exceed standing authority")
-    if not policy["archives"] or not operator.catalogue()["repositories"][repo]["local_checkout"]["archive_writes"]:
+    if not policy["archives"] or not catalogue_repo["local_checkout"]["archive_writes"]:
         raise PolicyError("First-copy TEST archives are outside standing authority")
     if (manifest["turns_per_task"] > policy["max_turns"]
             or datetime.fromisoformat(manifest["deadline"].replace("Z", "+00:00")).timestamp() - time.time() > policy["max_seconds"]

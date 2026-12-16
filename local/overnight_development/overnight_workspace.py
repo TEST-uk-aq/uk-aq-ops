@@ -34,6 +34,8 @@ def permitted(path, allow):
 def safe_name(path, *, write=False):
     if contains_secret(path.as_posix()) or any(ord(char) < 32 for char in path.as_posix()):
         raise PolicyError("Use a screened ordinary source path")
+    if path.as_posix().casefold() == "local/overnight_development/overnight-allowance.toml":
+        raise PolicyError("Operator allowance settings are outside delegated source authority")
     if write and path.as_posix().casefold() in OPERATIONAL_SETTINGS:
         raise PolicyError("Operational settings require separate authority")
     for part in path.parts:
@@ -100,8 +102,10 @@ class Workspace:
                                                         "GIT_OPTIONAL_LOCKS": "0"},
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, timeout=3)
+            if result.returncode == 0:
+                raise PolicyError("Ignored source is outside repository-wide eligibility")
             if result.returncode != 1:
-                raise PolicyError("Ignored or uncheckable source is outside repository-wide eligibility")
+                raise PolicyError("Git source eligibility check failed")
         target = self.path / path
         cursor = self.path
         for part in path.parts:
@@ -212,8 +216,9 @@ class Workspace:
             return
         if not archive_eligible(path, self.task["repo"]):
             return
-        # The archive is written by the controller using the exact repository-relative path.
-        archive = f'archive/{datetime.now(LONDON).date().isoformat()}/{path.as_posix()}'
+        from overnight_checkout import archive_relative
+        archive = archive_relative(path.as_posix(), self.task["repo"],
+                                   datetime.now(LONDON).date().isoformat()).as_posix()
         self.archive_target(archive)
         target = self.path / archive
         if target.exists():
@@ -362,15 +367,17 @@ class Workspace:
     def inputs(self, paths):
         seen = set()
         total = 0
+        broad = self.spec.get("source_mode") == "repository" and "." in paths
+        direct = "direct_checkout" in self.run.get("manifest", {})
         selected = ([name for name in self.changes() if not name.startswith("archive/")]
-                    if self.spec.get("source_mode") == "repository" and "." in paths
-                    else sorted(set(paths)))
+                    if direct else ["."]) if broad else sorted(set(paths))
         for prefix in selected:
-            path = self.path / relative(prefix)
+            path = self.path if prefix == "." else self.path / relative(prefix)
             # Validate prefixes before walking them, including symlink ancestors.
             if not path.exists() and not path.is_symlink():
                 continue
-            self.scoped(prefix, write=not permitted(relative(prefix), self.spec["read"]))
+            if prefix != ".":
+                self.scoped(prefix, write=not permitted(relative(prefix), self.spec["read"]))
             for entry in self.walk_files(path) if path.is_dir() else (path,):
                 if entry in seen:
                     continue
@@ -380,7 +387,12 @@ class Workspace:
                     safe_name(relative(name), write=not permitted(relative(name), self.spec["read"]))
                 except PolicyError:
                     continue
-                target = self.scoped(name, write=not permitted(relative(name), self.spec["read"]))
+                try:
+                    target = self.scoped(name, write=not permitted(relative(name), self.spec["read"]))
+                except PolicyError as error:
+                    if not broad or str(error) != "Ignored source is outside repository-wide eligibility":
+                        raise
+                    continue
                 data = self.file(target)
                 if data is None:
                     raise PolicyError(f"Scoped file disappeared while collecting inputs: {name}")

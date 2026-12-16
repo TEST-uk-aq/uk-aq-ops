@@ -28,16 +28,24 @@ def _roots(operator, repo):
     return entry, docs
 
 
-def observe(operator, repo, writes, read_files, *, recorded_archives=None, docs_authority=None):
+def observe(operator, repo, writes, read_files, *, recorded_archives=None, docs_authority=None,
+            source_mode=None, result_scope=False, read_scope=None, write_scope=None):
     entry, docs_entry = _roots(operator, repo)
-    broad = entry["policy"].get("source_mode") == "repository"
+    broad = (entry["policy"].get("source_mode") if source_mode is None else source_mode) == "repository"
+    if source_mode not in (None, "repository", "exact_files"):
+        raise PolicyError("Unknown recorded source authority")
     writes = source_paths(writes, write=True, empty=True, maximum=None if broad else 40)
-    selected = sorted(set(writes) | set(source_paths(read_files, empty=True,
-                                                     maximum=None if broad else 40)))
+    hints = source_paths(read_files, empty=True, maximum=None if broad else 40)
+    if broad and not result_scope:
+        writes, selected = [], []
+    else:
+        selected = sorted(set(writes) | set(hints))
     if not broad and (len(selected) > 40 or not selected):
         raise PolicyError("Select up to 40 exact shared source paths")
-    if (any(not permitted(Path(name), entry["policy"]["read"]) for name in selected)
-            or any(not permitted(Path(name), entry["registration"]["write_eligible"]) for name in writes)):
+    if (any(not permitted(Path(name), entry["policy"]["read"] if read_scope is None else read_scope)
+            for name in selected) or
+            any(not permitted(Path(name), entry["registration"]["write_eligible"] if write_scope is None else write_scope)
+                for name in writes)):
         raise PolicyError("Shared baseline exceeds the reviewed TEST registration ceiling")
     root_text = entry["local_checkout"]["root"]
     registration = entry["registration"]

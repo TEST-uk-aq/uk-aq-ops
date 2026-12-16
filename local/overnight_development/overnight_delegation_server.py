@@ -88,7 +88,9 @@ def dispatch(store, binding, method, arguments):
         writes = list(recorded["files"]) if broad else manifest["repos"][repo]["write"]
         reads = [] if broad else sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
         baseline = observe(operator, repo, writes, reads, recorded_archives=recorded["archives"],
-                           docs_authority=recorded.get("docs_authority"))
+                           docs_authority=recorded.get("docs_authority"),
+                           source_mode="repository" if broad else "exact_files", result_scope=broad,
+                           read_scope=manifest["repos"][repo]["read"], write_scope=manifest["repos"][repo]["write"])
         verify_recorded_observation(recorded, baseline)
         if broad:
             page = arguments.get("page", 1)
@@ -101,7 +103,9 @@ def dispatch(store, binding, method, arguments):
             chosen = names[first:first + 10]
             baseline_digest = baseline["digest"]
             result_digest = fingerprint(recorded)
-            return {"job": job, "run": row["run"],
+            return {"job": job, "run": row["run"], "repository": repo,
+                    "read_scope": manifest["repos"][repo]["read"],
+                    "write_scope": manifest["repos"][repo]["write"],
                     "baseline": {**baseline, "files": {name: baseline["files"][name] for name in chosen},
                                  "archives": {name: baseline["archives"][name] for name in chosen
                                               if name in baseline["archives"]}},
@@ -114,7 +118,10 @@ def dispatch(store, binding, method, arguments):
                     "total_files": len(names),
                     "report": {"source_mode": "repository", "changed_files": len(names),
                                "archives": len(recorded["archives"])}}
-        return {"job": job, "run": row["run"], "baseline": baseline,
+        return {"job": job, "run": row["run"], "repository": repo,
+                "read_scope": manifest["repos"][repo]["read"],
+                "write_scope": manifest["repos"][repo]["write"],
+                "write_paths": writes, "read_paths": reads, "baseline": baseline,
                 "recorded_result": recorded,
                 "report": direct_report(store, row["run"])}
     return binding.call(method, arguments)

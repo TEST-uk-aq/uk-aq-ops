@@ -17,7 +17,7 @@ from overnight_workspace import MAX_FILE, permitted
 MAX_SCOPE = 80
 MAX_SOURCE_BYTES = 12_000_000
 MAX_GIT_METADATA = 2_000_000
-OPERATIONAL = {"cloudflare/scheduler/jobs.toml"}
+OPERATIONAL = {"cloudflare/scheduler/jobs.toml", "local/overnight_development/overnight-allowance.toml"}
 GENERATION = {".venv", "venv", "node_modules", "dist", "build", "generated", "__pycache__", "coverage",
               ".pytest_cache", ".terraform", ".wrangler", ".cache", "archive", "archives"}
 NATIVE_GIT = (

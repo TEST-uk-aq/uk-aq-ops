@@ -254,7 +254,10 @@ class Binding:
                 reads = [] if broad else sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
                 baseline = observe(Operator(self.operator), repo, writes, reads,
                                    recorded_archives=recorded["archives"],
-                                   docs_authority=recorded.get("docs_authority"))
+                                   docs_authority=recorded.get("docs_authority"),
+                                   source_mode="repository" if broad else "exact_files", result_scope=broad,
+                                   read_scope=manifest["repos"][repo]["read"],
+                                   write_scope=manifest["repos"][repo]["write"])
                 verify_recorded_observation(recorded, baseline)
                 if params.get("baseline_digest"):
                     if params["baseline_digest"] != baseline["digest"]:

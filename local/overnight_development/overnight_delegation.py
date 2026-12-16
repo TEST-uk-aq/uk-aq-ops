@@ -174,6 +174,11 @@ class DelegationClient:
                     raise PolicyError("Repository handover page sequence is invalid")
                 part = self.call("handover", {"job": job, "page": page})
                 if (part.get("page") != page or part.get("total_files") != remote["total_files"] or
+                        part.get("repository") != remote.get("repository") or
+                        part.get("write_paths") != remote.get("write_paths") or
+                        part.get("read_paths") != remote.get("read_paths") or
+                        part.get("read_scope") != remote.get("read_scope") or
+                        part.get("write_scope") != remote.get("write_scope") or
                         part.get("baseline_digest") != remote.get("baseline_digest") or
                         part.get("recorded_digest") != remote.get("recorded_digest") or
                         {key: value for key, value in part["baseline"].items() if key not in ("files", "archives")} != baseline_static or
@@ -195,14 +200,20 @@ class DelegationClient:
                 raise PolicyError("Repository handover evidence is incomplete")
             remote = {**remote, "baseline": baseline, "recorded_result": recorded}
         task = request["objectives"][0]["free_form"]["task"]
+        repository = remote.get("repository", task["repo"])
+        if repository != task["repo"]:
+            raise PolicyError("Recorded job repository differs from the saved request")
         recorded = remote["recorded_result"]
-        selected = list(recorded["files"]) if remote["baseline"].get("source_mode") == "repository" else request["files"]
-        local = observe(self.operator, task["repo"], selected, request.get("read_files", []) if not
-                        remote["baseline"].get("source_mode") == "repository" else [],
-                        recorded_archives=recorded["archives"], docs_authority=recorded.get("docs_authority"))
+        broad = remote["baseline"].get("source_mode") == "repository"
+        selected = remote.get("write_paths", list(recorded["files"]) if broad else request["files"])
+        reads = remote.get("read_paths", [] if broad else request.get("read_files", []))
+        local = observe(self.operator, repository, selected, reads,
+                        recorded_archives=recorded["archives"], docs_authority=recorded.get("docs_authority"),
+                        source_mode="repository" if broad else "exact_files", result_scope=broad,
+                        read_scope=remote.get("read_scope"), write_scope=remote.get("write_scope"))
         match = compare(local, remote["baseline"])
         if match["status"] == "matched":
             verify_recorded_observation(recorded, local)
         return {"job": job, "sync": match, "pro_report": remote["report"],
-                "changed_files": len(recorded["files"]) if baseline.get("source_mode") == "repository" else None,
+                "changed_files": len(recorded["files"]) if broad else None,
                 "execution_host": "pro", "route": remote["route"]}
