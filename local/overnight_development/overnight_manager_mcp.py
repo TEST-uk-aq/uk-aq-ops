@@ -70,7 +70,7 @@ class Job(Arguments):
 
 
 class JobWait(Job):
-    seconds: Annotated[int, Field(ge=1, le=120)] = 120
+    seconds: Annotated[int, Field(ge=1, le=3600)] = 1800
 
 
 class Admit(Job):
@@ -118,7 +118,7 @@ TOOLS = {
     "registration_review": Tool(RegistrationSelection, "Prepare an inert reviewed registration change when permissions or identity changed.", write=True),
     "registration_refresh": Tool(RegistrationSelection, "Refresh an inert exact TEST registration proposal when needed.", write=True),
     "job_status": Tool(Job, "Read status for the exact locally bound job.", idempotent=True),
-    "job_wait": Tool(JobWait, "Wait deterministically for the exact job invocation to exit, up to 120 seconds. "
+    "job_wait": Tool(JobWait, "Wait deterministically for the exact job invocation to exit, default 1800 seconds, maximum 3600 seconds. "
                      "Prefer this to repeated status polling; a timeout does not stop or resubmit work. "
                      "Exit is not successful completion or verified handover.", idempotent=True),
     "job_report": Tool(JobReport, "Read screened implementation evidence, archives and changed-file inventory.", idempotent=True),
@@ -343,7 +343,7 @@ def wait_for_invocation(store, job, run_id, seconds):
         elif now >= until:
             outcome = "timeout"
         else:
-            time.sleep(min(2, until - now))
+            time.sleep(min(5, until - now))
             continue
         return {"job": job, "run": run_id, "status": observed["status"],
                 "phase": clean(observed["phase"], 200) if observed["phase"] else None,
