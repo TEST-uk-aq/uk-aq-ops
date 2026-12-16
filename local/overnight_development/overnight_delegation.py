@@ -124,7 +124,7 @@ class DelegationClient:
             process.stdin.write(frame)
             process.stdin.flush()
             process.stdin.close()
-            response = _frame(process.stdout, 180)
+            response = _frame(process.stdout, 3900 if method == "job_wait" else 180)
             if response.get("ok") is not True:
                 raise PolicyError(response.get("error", "Restricted Pro request was denied"))
             if not isinstance(response.get("result"), dict):
