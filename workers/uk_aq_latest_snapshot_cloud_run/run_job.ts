@@ -2061,6 +2061,9 @@ function reusablePhysicalEntries(
 }
 
 async function main(): Promise<void> {
+  if (Deno.env.get("UK_AQ_LATEST_SNAPSHOT_OWNER") !== "cloud-run") {
+    throw new Error("Latest Snapshot Cloud Run owner is fenced");
+  }
   const reconciliationRequest = await loadIntegrityReconciliationRequest();
   const isReconciliation = reconciliationRequest !== null;
   if (!hasRequiredR2Config(R2_CONFIG)) {

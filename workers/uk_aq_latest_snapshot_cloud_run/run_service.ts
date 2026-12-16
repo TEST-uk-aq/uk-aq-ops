@@ -79,6 +79,9 @@ export async function runJob(
   reconciliationRequest?: Record<string, unknown>,
   invocationId?: string,
 ): Promise<{ success: boolean; code: number; result?: Record<string, unknown> }> {
+  if (Deno.env.get("UK_AQ_LATEST_SNAPSHOT_OWNER") !== "cloud-run") {
+    throw new Error("Latest Snapshot Cloud Run owner is fenced");
+  }
   const traceId = invocationId || crypto.randomUUID();
   const startedMs = Date.now();
   let requestFile: string | null = null;
@@ -223,7 +226,16 @@ export async function runJob(
   throw new JobTimeoutError(JOB_TIMEOUT_MS);
 }
 
-export const handler = createLatestSnapshotHandler({ runJob });
+const applicationHandler = createLatestSnapshotHandler({ runJob });
+export const handler = (request: Request): Promise<Response> => {
+  if (request.method === "POST" && Deno.env.get("UK_AQ_LATEST_SNAPSHOT_OWNER") !== "cloud-run") {
+    return Promise.resolve(new Response(JSON.stringify({ ok: false, error: "owner_fenced" }), {
+      status: 503,
+      headers: { "content-type": "application/json" },
+    }));
+  }
+  return applicationHandler(request);
+};
 
 if (import.meta.main) {
   serve(handler, { port: PORT });

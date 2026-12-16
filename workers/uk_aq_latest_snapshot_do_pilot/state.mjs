@@ -38,6 +38,11 @@ const TABLE_MAPPERS = {
 };
 
 export async function loadCheckpoint(r2, config) {
+  if (!config.seedKey) {
+    const state = await r2.load(config.stateKey, MAX_STATE_BYTES, parseState);
+    if (!state?.value) throw new PilotError("missing_or_invalid_durable_state");
+    return { state, seedHash: null };
+  }
   const seed = await r2.load(config.seedKey, 16 * 1024, (value) => {
     const created = normalizeTimestamp(value?.subscription_created_at);
     const captured = normalizeTimestamp(value?.captured_at);
@@ -264,7 +269,7 @@ export async function applyAndPersist(r2, config, checkpoint, rows, metadata, in
   const saved = await r2.put(config.stateKey, bytes, {
     previous: state.object,
     hash,
-    customMetadata: { pilot_seed_sha256: checkpoint.seedHash },
+    customMetadata: checkpoint.seedHash ? { pilot_seed_sha256: checkpoint.seedHash } : undefined,
     value: persisted,
   });
   stats.written = true;

@@ -103,7 +103,7 @@ function physicalEntry(pollutant) {
   };
 }
 
-export async function publish(r2, config, state, metadata, summary, runStarted, checkBudget) {
+export async function publish(r2, config, state, metadata, summary, runStarted, checkBudget, triggerMode = "scheduler") {
   const prior = await r2.load(config.manifestKey, 256 * 1024, asRecord);
   const manifest = prior?.value;
   const byPollutant = previousEntries(manifest, config);
@@ -118,7 +118,8 @@ export async function publish(r2, config, state, metadata, summary, runStarted, 
     }
   }
 
-  const reason = fastPathRejection(manifest, config, state, metadata, byPollutant, products, summary.state.transitions);
+  const reason = triggerMode === "manual" ? "manual_rebuild" :
+    fastPathRejection(manifest, config, state, metadata, byPollutant, products, summary.state.transitions);
   publication.fast_path_rejection_reason = reason;
   publication.build_path = reason ? "full" : "unchanged_fast_path";
   publication.recovery_needed = Boolean(publication.products_out_of_sync ||
@@ -207,7 +208,7 @@ export async function publish(r2, config, state, metadata, summary, runStarted, 
     snapshot_family: "latest",
     version: "v2",
     generated_at: finished.toISOString(),
-    trigger_mode: "scheduler",
+    trigger_mode: triggerMode,
     source: {
       type: "pubsub_observation_state",
       pubsub_subscription: config.subscription,
@@ -234,11 +235,11 @@ export async function publish(r2, config, state, metadata, summary, runStarted, 
   publication.manifest_published = true;
   publication.recovered = recovery && ok;
 
-  if (config.reportMode === "all" || (config.reportMode === "failures" && !ok)) {
+  if (config.reportMode === "all" || (config.reportMode === "failures" && (triggerMode === "manual" || !ok))) {
     const key = config.runsPrefix + "/" + finished.toISOString().replace(/[:-]|\.\d{3}/g, "") + ".json";
     const report = jsonBytes({
       ok,
-      trigger_mode: "scheduler",
+      trigger_mode: triggerMode,
       manifest_key: config.manifestKey,
       reports_key: key,
       duration_ms: durationMs,
@@ -253,6 +254,7 @@ export async function publish(r2, config, state, metadata, summary, runStarted, 
       publication.run_report_written = true;
     } catch {
       publication.run_report_failed = true;
+      throw new PilotError("run_report_write_failed");
     }
   }
   if (!ok) throw new PilotError("partial_publication");

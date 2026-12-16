@@ -440,6 +440,9 @@ function writeReport(reportOutPath, payload) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.write_r2 && process.env.UK_AQ_LATEST_SNAPSHOT_OWNER !== "maintenance") {
+    throw new Error("Latest Snapshot recovery writer is fenced");
+  }
   const r2 = buildR2Config();
   if (!hasRequiredR2Config(r2)) {
     throw new Error("Missing required R2 config (CFLARE_R2_*/R2_*).");
