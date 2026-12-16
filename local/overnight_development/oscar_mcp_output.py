@@ -564,7 +564,7 @@ def project(method, value, run, proposal_id=None):
 
 def project_review(method, value, approval, params):
     """Allowlist typed results and bind their identities back to the local approval."""
-    from overnight_review import (INVENTORY_FILES, INVENTORY_PAGE_SIZE, MAX_FILES, MAX_HUNKS,
+    from overnight_review import (INVENTORY_FILES, INVENTORY_PAGE_SIZE, MAX_HUNKS,
                                   OMISSIONS, OUTCOMES, Unavailable, reviewed_path, screened)
 
     def bounded_int(low, high):
@@ -573,6 +573,16 @@ def project_review(method, value, approval, params):
                 raise ResponseError()
             return item
         return check
+
+    def positive(item):
+        if integer(item) < 1:
+            raise ResponseError()
+        return item
+
+    def nonnegative(item):
+        if integer(item) < 0:
+            raise ResponseError()
+        return item
 
     def path(item):
         return str(reviewed_path(string(item)))
@@ -597,7 +607,7 @@ def project_review(method, value, approval, params):
                   "structural": literal("passed|not_recorded|unconfirmed"),
                   "deployment": literal("confirmed|rolled_back|not_recorded|unconfirmed"),
                   "operational_acceptance": literal("accepted|not_recorded|unconfirmed"),
-                  "file_total": nullable(bounded_int(1, MAX_FILES)), **extra}
+                  "file_total": nullable(positive), **extra}
         projected = record(item, fields, required=fields)
         available = projected["available"]
         if (available != (projected["reason"] is None) or available != (projected["file_total"] is not None)
@@ -624,7 +634,7 @@ def project_review(method, value, approval, params):
                     type(items) is not list or len(items) != len(batch)):
                 raise ResponseError()
             projected = [candidate(item, approval.candidates[ident],
-                                   {"files": inventory_files, "files_omitted": nullable(bounded_int(0, MAX_FILES))})
+                                   {"files": inventory_files, "files_omitted": nullable(nonnegative)})
                          for item, ident in zip(items, batch)]
             for item in projected:
                 total = item["file_total"]
@@ -637,8 +647,8 @@ def project_review(method, value, approval, params):
         entry = approval.candidates.get(params["candidate_id"])
         if method != "candidate_diff" or entry is None:
             raise ResponseError()
-        fields = {"file": nullable(file), "file_page": bounded_int(1, MAX_FILES),
-                  "next_file_page": nullable(bounded_int(1, MAX_FILES)),
+        fields = {"file": nullable(file), "file_page": positive,
+                  "next_file_page": nullable(positive),
                   "hunk_page": bounded_int(1, MAX_HUNKS), "next_hunk_page": nullable(bounded_int(1, MAX_HUNKS)),
                   "hunk_total": nullable(bounded_int(0, 1_000_000)), "patch_header": nullable(string),
                   "hunk": nullable(string), "omission": nullable(literal("|".join(OMISSIONS)))}

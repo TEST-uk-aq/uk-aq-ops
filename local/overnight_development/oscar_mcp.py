@@ -25,7 +25,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 from oscar_billing import (ARGUMENTS as BILLING_ARGUMENTS, BILLING_REJECTIONS, MAX_BYTES as BILLING_BYTES,
                            METHODS as BILLING_METHODS, TIMEOUT as BILLING_TIMEOUT, BillingApproval)
 from oscar_mcp_output import PROPOSAL, RUN, ResponseError, project, project_review, without_prose
-from overnight_review import (Approval, INVENTORY_PAGE_SIZE, MAX_CANDIDATES, MAX_FILES, MAX_HUNKS,
+from overnight_review import (Approval, INVENTORY_PAGE_SIZE, MAX_CANDIDATES, MAX_HUNKS,
                               MAX_RESPONSE_BYTES, METHODS as REVIEW_METHODS, receipt as review_receipt)
 from overnight_isolation import capture
 from overnight_policy import deadline, keys, outside_sync, private_file, reasoning_effort, slug, start_epoch, text
@@ -226,7 +226,7 @@ class CandidatePage(Arguments):
 
 class CandidateDiff(Arguments):
     candidate_id: Name
-    file_page: Annotated[int, Field(ge=1, le=MAX_FILES)] = 1
+    file_page: Annotated[int, Field(ge=1)] = 1
     hunk_page: Annotated[int, Field(ge=1, le=MAX_HUNKS)] = 1
 
 
