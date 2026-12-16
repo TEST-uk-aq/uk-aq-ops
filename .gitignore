@@ -29,3 +29,4 @@ local/overnight_development/overnight-allowance.toml
 /.local/
 /work
 /supabase/.temp
+.wrangler/
