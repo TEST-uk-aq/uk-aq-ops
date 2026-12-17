@@ -48,6 +48,7 @@ _ROUTES = (
     (re.compile(r"^/api/media/articles/[1-9]\d*/guardian-image-refresh/(?:preview|apply)$"), {"POST"}),
     (re.compile(r"^/api/media/articles/[1-9]\d*/metadata/preview$"), {"POST"}),
     (re.compile(r"^/api/media/articles/[1-9]\d*/metadata/apply$"), {"PUT"}),
+    (re.compile(r"^/api/media/articles/metadata-diagnostics$"), {"GET"}),
     (re.compile(r"^/api/media/(?:ai-titles|ai-usage|runs|health)$"), {"GET"}),
     (re.compile(r"^/api/media/runs/gdelt$"), {"GET"}),
     (re.compile(r"^/api/media/source-domain-blocks$"), {"PUT"}),
@@ -189,8 +190,11 @@ def proxy_media_request(handler: Any, method: str) -> None:
 
     try:
         handler.send_response(upstream.status_code)
-        for name in ("Content-Type", "Content-Length", "ETag", "Last-Modified"):
-            value = upstream.headers.get(name)
+        for name in ("Content-Type", "Content-Length", "ETag", "Last-Modified", "Cache-Control",
+                     "Content-Security-Policy", "Content-Disposition", "X-Content-Type-Options",
+                     "X-Media-Article-Revision",
+                     "X-Media-Image-Validated-Host", "X-Media-Image-Validation"):
+            value = "nosniff" if name == "X-Content-Type-Options" else upstream.headers.get(name)
             if value:
                 handler.send_header(name, value)
         response_content_type = str(upstream.headers.get("Content-Type") or "").lower()
@@ -204,7 +208,6 @@ def proxy_media_request(handler: Any, method: str) -> None:
             and not upstream_no_store
         ) else "no-store"
         handler.send_header("Cache-Control", cache_control)
-        handler.send_header("X-Content-Type-Options", "nosniff")
         handler.end_headers()
         for chunk in upstream.iter_content(chunk_size=64 * 1024):
             if chunk:

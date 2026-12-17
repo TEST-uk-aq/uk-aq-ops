@@ -74,6 +74,7 @@
     runsKind: "publisher",
     publisherRuns: { rows: null, error: "", loading: false },
     gdeltRuns: { rows: null, error: "", loading: false },
+    imageDiagnostics: { rows: null, error: "", loading: false },
   };
 
   // Presentation-only: keep a hyphenated term together unless CSS must wrap it.
@@ -171,6 +172,7 @@
     if (!response.ok) {
       const error = new Error(payload?.admission_hold ? `${admissionReason(payload.admission_hold)}. Recheck publisher availability.` : String(payload?.error?.message || payload?.error || payload?.message || `Media request failed (${response.status})`));
       error.payload = payload;
+      error.retry = payload?.retry;
       throw error;
     }
     return payload;
@@ -191,6 +193,54 @@
         `Media request failed (${response.status})`));
     }
     return payload;
+  }
+
+  async function imagePreviewRequest(path, body) {
+    let response;
+    try {
+      response = await fetch(apiUrl(path), { method: "POST", cache: "no-store", credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "Accept": "image/*, application/json" },
+        body: JSON.stringify(body) });
+    } catch (_error) { throw new Error("Media admin unavailable."); }
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      const error = new Error(String(payload?.error?.message || payload?.error || "Image validation failed."));
+      error.payload = payload;
+      throw error;
+    }
+    const contentType = String(response.headers.get("Content-Type") || "").split(";", 1)[0].trim().toLowerCase();
+    if (!new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif", "image/bmp", "image/tiff"]).has(contentType)) {
+      throw new Error("Media returned a non-image response. Recheck eligibility and try again.");
+    }
+    const validation = response.headers.get("X-Media-Image-Validation");
+    if (validation !== "retrieved_and_validated") {
+      throw new Error("Media did not confirm successful image validation.");
+    }
+    const rawRevision = response.headers.get("X-Media-Article-Revision");
+    if (rawRevision === null || !/^(?:0|[1-9]\d*)$/.test(rawRevision.trim())) {
+      throw new Error("Media did not return an article revision. Reopen the detail and try again.");
+    }
+    const revision = Number(rawRevision);
+    if (!Number.isSafeInteger(revision) || revision < 0) {
+      throw new Error("Media did not return a safe article revision. Reopen the detail and try again.");
+    }
+    const blob = await response.blob();
+    if (blob.size < 1 || blob.type && blob.type.split(";", 1)[0].toLowerCase() !== contentType) {
+      throw new Error("Media returned empty or inconsistent image bytes.");
+    }
+    return { blob, revision,
+      host: String(response.headers.get("X-Media-Image-Validated-Host") || ""),
+      validation };
+  }
+
+  async function decodeRemotePreview(objectUrl) {
+    const image = new Image();
+    image.src = objectUrl;
+    if (typeof image.decode === "function") await image.decode();
+    else await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error("The browser could not decode the validated image."));
+    });
   }
 
   function articleImageState(article) {
@@ -220,7 +270,27 @@
       metadata_identity_slash_verified: "The publisher’s trailing-slash URL was verified as the same article.",
       preview_image_metadata_missing: "The bounded publisher response did not supply an image URL.",
       invalid_preview_image_url: "The publisher supplied an invalid or unsupported image URL.",
+      invalid_preview_image_host: "The image host is outside this publisher’s permitted image sources.",
+      invalid_preview_image_path: "The image URL is outside a recognized publisher image namespace.",
+      preview_image_tenant_missing: "Media could not verify the shared image platform tenant from this publisher’s page.",
+      preview_image_tenant_conflict: "The shared image platform tenant does not match this publisher.",
       preview_image_domain_blocked: "The publisher image is on a blocked domain.",
+      preview_image_metadata_ambiguous: "The exact article has conflicting listing image candidates. No image was selected.",
+      listing_unavailable: "The publisher listing could not be checked. Try again after its retry window.",
+      listing_domain_blocked: "The publisher listing host is blocked.",
+      listing_image_domain_blocked: "The publisher listing image is on a blocked domain.",
+      blocked_image_domain: "The image host or its publisher origin is blocked.",
+      manual_remote_image_not_permitted: "Manual remote image selection is not available for this source.",
+      publisher_image_is_article_url: "Choose an image file URL rather than the publisher article URL.",
+      image_upstream_timeout: "The image host did not respond before the preview limit.",
+      image_upstream_failed: "The image host could not provide the image. Try again later.",
+      publisher_http_429: "The publisher or image host is rate limiting requests. Try again after its retry window.",
+      image_upstream_redirect: "The image host redirected outside the permitted image sources.",
+      invalid_image_content_type: "The selected URL did not return an image content type.",
+      invalid_image_bytes: "The selected URL returned bytes that do not match a supported image.",
+      image_too_large: "The selected image exceeds the bounded preview size.",
+      publisher_image_not_manually_protected: "This image already uses automatic selection.",
+      metadata_work_in_progress: "Image recovery is already running for this article. Try again when it finishes.",
       invalid_local_copy_publisher_image_url: "Use a valid HTTPS image URL on the publisher’s domain or a Media-approved publisher image host.",
       publisher_restriction: "The publisher marked this article as restricted. Recheck publisher availability if access changes.",
       metadata_image_policy_not_permitted: "Metadata retrieval needs matching remote-preview or local-copy permissions. Check the source and article image policies.",
@@ -246,6 +316,7 @@
       metadata_proposal_changed: "The publisher values changed since preview. Reload metadata to review the current proposal.",
       metadata_image_proposal_changed: "The publisher image URL changed since preview. Reload metadata to review it again.",
       publisher_image_manually_protected: "The operator’s image selection or clear is protected from metadata reload and repair.",
+      publisher_retry_cooldown: "A publisher cooldown is active. Try again after the reported retry time.",
       local_copy_not_permitted: "Record local-copy permission on both the source and the article before retaining an image.",
       local_copy_image_identity_missing: "Reload metadata or confirm a publisher image URL before uploading a retained copy.",
       article_revision_changed: "The article changed. Reopen its detail and review the current values.",
@@ -256,18 +327,37 @@
     if (invalidHost) return `The publisher supplied an image on ${invalidHost[1]}, outside this source’s permitted image hosts.`;
     const status = /^article_head_http_(\d{3})$/.exec(code);
     if (status) return `The publisher returned HTTP ${status[1]} for the metadata request.`;
+    const listingStatus = /^listing_http_(\d{3})$/.exec(code);
+    if (listingStatus) return `The publisher listing returned HTTP ${listingStatus[1]}.`;
+    const imageStatus = /^image_upstream_http_(\d{3})$/.exec(code);
+    if (imageStatus) return `The publisher image host returned HTTP ${imageStatus[1]}.`;
     return String(code);
+  }
+
+  function manualImageErrorText(error) {
+    const diagnostic = error?.payload?.image_validation;
+    const code = diagnostic?.code || error?.message;
+    const host = diagnostic?.rejected_host || diagnostic?.request_host;
+    const retryAt = error?.payload?.retry?.not_before || error?.retry?.not_before;
+    return `${metadataReason(code)}${host ? ` Host: ${host}.` : ""}${retryAt ? ` Retry after ${formatUtcDateTime(retryAt)}.` : ""}`;
   }
 
   function metadataDiagnostics(data) {
     const metadata = data.metadata || {};
+    const retryAt = metadata.retry?.notBefore || metadata.retry?.not_before;
     return [
       metadataReason(data.metadata_error || metadata.image_error || data.reason),
       metadataReason(metadata.identity_diagnostic),
       data.publisher_image_protected ? metadataReason("publisher_image_manually_protected") : "",
       metadata.partial_failure ? "Only part of the publisher response could be read." : "",
       metadata.published_at_conflict ? "The publisher supplied conflicting publication dates." : "",
+      retryAt ? `Retry after ${formatUtcDateTime(retryAt)}.` : "",
     ].filter(Boolean).map(text => message(text)).join("");
+  }
+
+  function metadataErrorText(error) {
+    const retryAt = error?.retry?.not_before || error?.payload?.retry?.not_before;
+    return `${metadataReason(error?.message)}${retryAt ? ` Retry after ${formatUtcDateTime(retryAt)}.` : ""}`;
   }
 
   function possibleDuplicateReasonLabel(reason) {
@@ -2210,6 +2300,56 @@
     return `<section><h4>Image policy</h4><p>Article: <strong>${esc(article.image_policy)}</strong> · Source: <strong>${esc(article.source_image_policy)}</strong></p>${retainedWarning}<form class="media-inline-form" data-article-image-policy><label class="media-field"><span>Article image policy</span><select name="image_policy"><option value="blocked"${article.image_policy === "blocked" ? " selected" : ""}>blocked</option><option value="remote_preview"${article.image_policy === "remote_preview" ? " selected" : ""}>remote_preview</option><option value="local_copy_permitted"${article.image_policy === "local_copy_permitted" ? " selected" : ""}${sourceAllowsLocalCopy ? "" : " disabled"}>local_copy_permitted</option></select></label><label class="media-toggle"><input name="confirm_local_copy_permitted" type="checkbox"> <span>I explicitly confirm that the recorded permission, licence or other right permits this article’s image to be retained locally.</span></label><button type="submit" class="media-button media-button--primary">Save image policy</button></form><p class="media-subtext">A retained image can be uploaded only after both source and article policies are local_copy_permitted.</p><div data-article-image-policy-message></div></section>`;
   }
 
+  function remoteImageAcquisitionLabel(selection) {
+    return ({ operator_confirmed_publisher_url: "Operator image identity confirmed", protected_clear: "Operator cleared and protected",
+      automatic_selection_restored: "Automatic selection restored", publisher_metadata: "Publisher metadata" })[selection] || selection || "Publisher metadata";
+  }
+
+  function remoteImageValidationLabel(validation) {
+    return ({ validation_not_recorded: "Validation not recorded",
+      retrieved_and_validated: "Retrieved and validated",
+      publisher_metadata_observed: "Publisher metadata observed",
+      not_selected: "Not selected" })[validation] || validation || "Not selected";
+  }
+
+  function remoteImageControlsHtml(article) {
+    if (article.image_policy !== "remote_preview" || article.source_image_policy !== "remote_preview" ||
+        article.source_key === "the-guardian") return "";
+    const selection = article.publisher_image_selection || {};
+    const currentUrl = article.og_image_url;
+    const current = currentUrl
+      ? `<a href="${esc(currentUrl)}" target="_blank" rel="noopener noreferrer">${esc(currentUrl)}</a>` : "No image URL selected.";
+    const restore = selection.protected
+      ? `<button type="button" class="media-button" data-restore-automatic-image>Restore automatic selection</button>` : "";
+    const clear = currentUrl || !selection.protected
+      ? `<button type="button" class="media-button media-button--danger" data-clear-publisher-image>Clear and protect</button>` : "";
+    return `<section><h4>Remote image</h4>
+      <dl><dt>Current URL</dt><dd class="media-image-url">${current}</dd>
+        <dt>Hostname</dt><dd>${esc(selection.current_host || "—")}</dd>
+        <dt>Provenance</dt><dd>${esc(remoteImageAcquisitionLabel(selection.acquisition))}</dd>
+        <dt>Validation</dt><dd>${esc(remoteImageValidationLabel(selection.validation))}</dd>
+        ${selection.protection_action ? `<dt>Protection action</dt><dd>${esc(remoteImageAcquisitionLabel(selection.protection_action))}</dd>` : ""}
+        <dt>Protection</dt><dd>${selection.protected ? "Protected from automatic metadata selection" : "Automatic selection allowed"}</dd></dl>
+      <form class="media-inline-form" data-remote-image-selection>
+        <label class="media-field media-field--grow"><span>Publisher image URL</span><input name="publisher_image_url" type="url" maxlength="2048" placeholder="https://" required></label>
+        <label class="media-toggle"><input type="checkbox" name="confirm_article_image_and_rights" required>
+          <span>I confirm this image belongs to this exact article and its recorded permission permits this remote preview.</span></label>
+        <button type="submit" class="media-button media-button--primary">Validate &amp; preview</button>
+      </form>
+      <div data-remote-image-message aria-live="polite"></div>
+      <div class="media-actions">${clear}${restore}</div>
+      <p class="media-subtext">Saving a choice protects it from metadata reload and repair. Restore automatic selection clears that choice and queues one image-only recovery.</p>
+      <div data-remote-image-state-message aria-live="polite"></div>
+    </section>`;
+  }
+
+  function revokeRemoteImagePreview(dialog) {
+    const form = dialog.querySelector("[data-remote-image-selection]");
+    const objectUrl = form?.dataset.previewObjectUrl;
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    if (form) delete form.dataset.previewObjectUrl;
+  }
+
   function possibleDuplicateDetailHtml(possibleDuplicate) {
     if (!possibleDuplicate?.candidate) return "";
     const candidate = possibleDuplicate.candidate;
@@ -2264,6 +2404,7 @@
       const publicationInputs = publicationDateInputs(article.published_at);
       const imageUrl = articleImageUrl(article);
       const imageState = articleImageState(article);
+      const remoteImageControls = remoteImageControlsHtml(article);
       const localImageControls = localImageControlsHtml(article, imageState);
       const restoreCloseFocus = document.activeElement === loadingClose;
       dialog.innerHTML = `<div class="media-detail__inner"><div class="media-detail__header"><div><h3 id="media-article-detail-title">${esc(article.display_title || article.title)}</h3><p>${esc(article.publisher)} · ${esc(STATUS_LABELS[article.status] || article.status)}</p></div><button type="button" class="media-button" data-close-detail>Close</button></div>${notice ? message(notice, refreshedDetail && article.admission_hold ? "" : "success") : ""}
@@ -2279,12 +2420,14 @@
         ${threadsHistoryHtml(data)}
         <section><h4>Author</h4><form class="media-inline-form" data-detail-author><label class="media-field media-field--grow"><span>Author</span><input name="author" maxlength="500" value="${esc(article.author || "")}" autocomplete="off"></label><button class="media-button media-button--primary">Save Author</button></form><p class="media-subtext">Single line, maximum 500 characters. Saving a blank value clears the authoritative Author.</p><div data-detail-author-message></div></section>
         <section><h4>Publication date</h4><form class="media-inline-form" data-detail-publication-date><label class="media-field media-field--grow"><span>Publication date</span><input name="publication_date" type="date" value="${esc(publicationInputs.date)}"></label><label class="media-field media-field--grow"><span>Publication time (UTC, optional)</span><input name="publication_time" type="time" value="${esc(publicationInputs.time)}"></label><button class="media-button media-button--primary" data-save-publication-date>Save publication date</button>${article.published_at ? `<button type="button" class="media-button" data-clear-publication-date>Clear publication date</button>` : ""}</form><div data-detail-publication-date-message></div></section>
+        ${remoteImageControls}
         ${articleImagePolicyHtml(article)}
         ${localImageControls}
         <section><h4>Reload metadata</h4>${article.source_key === "the-guardian" && guardianRouteKeys.length ? `<label class="media-field"><span>Preferred Guardian RSS route</span><select data-guardian-route>${guardianRouteKeys.map(route => `<option value="${esc(route)}">${esc(route)}</option>`).join("")}<option value="">Search configured feeds</option></select></label>` : ""}<button class="media-button" data-reload-metadata>Reload metadata</button><div data-metadata-result aria-live="polite"></div></section>
         <section><details><summary>Discovery evidence and recent events (raw ISO UTC)</summary><pre>${esc(JSON.stringify({ discovery_evidence: data.discovery_evidence, events: data.events }, null, 2))}</pre></details></section></div>`;
       const close = dialog.querySelector("[data-close-detail]");
-      close.addEventListener("click", () => dialog.close());
+      close.addEventListener("click", () => { revokeRemoteImagePreview(dialog); dialog.close(); });
+      dialog.addEventListener("close", () => revokeRemoteImagePreview(dialog), { once: true });
       if (restoreCloseFocus) close.focus({ preventScroll: true });
       const detailStatus = dialog.querySelector("[data-detail-status]");
       detailStatus?.querySelector("select")?.addEventListener("change", event => {
@@ -2305,6 +2448,13 @@
         directPublish.disabled = !hasSocialSelection(dialog.querySelector("[data-direct-social]"));
       });
       directPublish?.addEventListener("click", () => void publishArticle(id, dialog));
+      dialog.querySelector("[data-remote-image-selection]")?.addEventListener("submit", event => {
+        event.preventDefault(); void validateRemotePublisherImage(id, event.currentTarget, article, dialog);
+      });
+      dialog.querySelector("[data-clear-publisher-image]")?.addEventListener("click", () =>
+        void clearPublisherImage(id, article, dialog));
+      dialog.querySelector("[data-restore-automatic-image]")?.addEventListener("click", () =>
+        void restoreAutomaticPublisherImage(id, article, dialog));
       if (selectedStatus) {
         const select = detailStatus?.querySelector("select");
         if (select && [...select.options].some(option => option.value === selectedStatus)) {
@@ -2430,6 +2580,131 @@
       await refreshOpenArticle(dialog, id, article.local_image?.exists
         ? "Retained local image replaced." : "Retained local image uploaded.", output);
     } catch (error) { button.disabled = false; output.innerHTML = message(metadataReason(error.message), "error"); }
+  }
+
+  async function validateRemotePublisherImage(id, form, article, dialog) {
+    const output = dialog.querySelector("[data-remote-image-message]");
+    const button = form.querySelector("button[type='submit']");
+    const values = new FormData(form);
+    const identity = {
+      publisher_image_url: String(values.get("publisher_image_url") || "").trim(),
+      confirm_article_image_and_rights: values.get("confirm_article_image_and_rights") === "on",
+    };
+    const oldObjectUrl = form.dataset.previewObjectUrl;
+    if (oldObjectUrl) URL.revokeObjectURL(oldObjectUrl);
+    delete form.dataset.previewObjectUrl;
+    button.disabled = true;
+    output.innerHTML = message("Retrieving and validating the candidate image…");
+    let candidateObjectUrl = null;
+    try {
+      const preview = await imagePreviewRequest(`articles/${id}/metadata/preview`, {
+        operator_image_identity: identity, render_image: true,
+      });
+      if (!Number.isSafeInteger(preview.revision) || preview.revision < 0) {
+        throw new Error("Media did not return an article revision. Reopen the detail and try again.");
+      }
+      candidateObjectUrl = URL.createObjectURL(preview.blob);
+      await decodeRemotePreview(candidateObjectUrl);
+      form.dataset.previewObjectUrl = candidateObjectUrl;
+      const same = identity.publisher_image_url === (article.og_image_url || "");
+      const replace = Boolean(article.og_image_url && !same);
+      const alreadyProtected = Boolean(article.publisher_image_selection?.protected);
+      const protectSameImage = same && !alreadyProtected;
+      output.innerHTML = `<div class="media-message">
+        <p>Current: ${article.og_image_url ? esc(article.og_image_url) : "—"}</p>
+        <p>Proposed: ${esc(identity.publisher_image_url)}</p>
+        <p>Validated host: ${esc(preview.host || "—")} · ${esc(preview.validation)}</p>
+        <img class="media-remote-image-preview" src="${esc(candidateObjectUrl)}" alt="Validated candidate publisher image">
+        ${same && alreadyProtected ? message("This URL is already selected and protected.") : `<button type="button" class="media-button media-button--primary" data-save-remote-image>${protectSameImage ? "Confirm and protect" : replace ? "Replace selected image" : "Save image selection"}</button>`}
+        <div data-remote-image-save-message aria-live="polite"></div>
+      </div>`;
+      output.querySelector("[data-save-remote-image]")?.addEventListener("click", async event => {
+        const save = event.currentTarget;
+        const current = new FormData(form);
+        if (String(current.get("publisher_image_url") || "").trim() !== identity.publisher_image_url ||
+            current.get("confirm_article_image_and_rights") !== "on") {
+          output.innerHTML = message("The URL or confirmation changed. Validate and preview the current choice again.", "error");
+          return;
+        }
+        if (replace && !window.confirm("Replace the current remote image selection?")) return;
+        save.disabled = true;
+        try {
+          const saved = await request(`articles/${id}/metadata/apply`, { method: "PUT", idempotent: "metadata",
+            body: { expected_revision: preview.revision,
+              expected_current_image_url: article.og_image_url || null,
+              expected_proposed_image_url: identity.publisher_image_url,
+              replace_existing_image: replace, apply_publisher_display_title: false,
+              operator_image_identity: identity } });
+          if (saved?.changed === false && saved?.reason === "publisher_image_already_selected") {
+            revokeRemoteImagePreview(dialog);
+            await refreshOpenArticle(dialog, id, "Image URL is already selected and protected.",
+              dialog.querySelector("[data-remote-image-state-message]"));
+            void renderArticles(false);
+            return;
+          }
+          if (saved?.article?.og_image_url !== identity.publisher_image_url) {
+            throw new Error("Media did not confirm the saved image URL.");
+          }
+          revokeRemoteImagePreview(dialog);
+          await refreshOpenArticle(dialog, id, "Remote image selection saved and protected.",
+            dialog.querySelector("[data-remote-image-state-message]"));
+          void renderArticles(false);
+        } catch (error) {
+          save.disabled = false;
+          const messageNode = output.querySelector("[data-remote-image-save-message]");
+          if (messageNode) messageNode.innerHTML = message(manualImageErrorText(error), "error");
+        }
+      });
+    } catch (error) {
+      if (candidateObjectUrl) URL.revokeObjectURL(candidateObjectUrl);
+      if (form.dataset.previewObjectUrl === candidateObjectUrl) delete form.dataset.previewObjectUrl;
+      output.innerHTML = message(manualImageErrorText(error), "error");
+    } finally { button.disabled = false; }
+  }
+
+  async function changeRemotePublisherImageState(id, article, dialog, operation) {
+    const output = dialog.querySelector("[data-remote-image-state-message]");
+    const restoring = operation === "restore";
+    const prompt = restoring
+      ? "Restore automatic selection? This clears the saved URL and queues one image-only recovery. Retained local image bytes are not changed."
+      : "Clear this publisher image URL and protect the clear from metadata reload and repair?";
+    if (!window.confirm(prompt)) return;
+    const button = dialog.querySelector(restoring ? "[data-restore-automatic-image]" : "[data-clear-publisher-image]");
+    if (button) button.disabled = true;
+    output.innerHTML = message(restoring ? "Restoring automatic selection…" : "Clearing and protecting the image…");
+    try {
+      const saved = await request(`articles/${id}/metadata/apply`, { method: "PUT", idempotent: "metadata",
+        body: { expected_revision: article.revision,
+          expected_current_image_url: article.og_image_url || null,
+          expected_proposed_image_url: null, replace_existing_image: false,
+          apply_publisher_display_title: false,
+          ...(restoring ? { restore_automatic_selection: true } : { confirm_image_clear: true }) } });
+      if (saved?.changed === false) {
+        revokeRemoteImagePreview(dialog);
+        await refreshOpenArticle(dialog, id, restoring
+          ? "Automatic selection is already restored."
+          : "The image URL is already clear and protected.", output);
+        void renderArticles(false);
+        return;
+      }
+      if (saved?.article?.og_image_url !== null) throw new Error("Media did not confirm the cleared image URL.");
+      revokeRemoteImagePreview(dialog);
+      await refreshOpenArticle(dialog, id, restoring
+        ? "Automatic selection restored. One image-only recovery was queued."
+        : "Image URL cleared and protected.", output);
+      void renderArticles(false);
+    } catch (error) {
+      if (button) button.disabled = false;
+      output.innerHTML = message(metadataReason(error.message), "error");
+    }
+  }
+
+  function clearPublisherImage(id, article, dialog) {
+    return changeRemotePublisherImageState(id, article, dialog, "clear");
+  }
+
+  function restoreAutomaticPublisherImage(id, article, dialog) {
+    return changeRemotePublisherImageState(id, article, dialog, "restore");
   }
 
   async function previewOperatorImageIdentity(id, form, dialog) {
@@ -2750,7 +3025,7 @@
           status.innerHTML = message(metadataReason(error.message), "error");
         }
       });
-    } catch (error) { output.innerHTML = message(metadataReason(error.message), "error"); }
+    } catch (error) { output.innerHTML = message(metadataErrorText(error), "error"); }
   }
 
   async function hydrateAiPreviewDetail(row) {
@@ -3099,24 +3374,54 @@
     return `<div class="media-table-wrap"><table class="media-table media-table--gdelt"><thead><tr><th>Started<br>UTC</th><th>Duration</th><th>Status</th><th>Window</th><th>Completed<br>through</th><th>Pairs<br>processed</th><th>Pairs<br>replayed</th><th>Missing<br>minutes</th><th>Matches</th><th>Candidates<br>inserted</th><th>Candidates<br>updated</th><th>UK<br>candidates</th><th>UK<br>promoted</th><th>Blocked<br>skipped</th><th>Malformed</th><th>Diagnostics</th></tr></thead><tbody>${rows.length ? rows.map(run => `<tr><td>${esc(formatUtcDateTime(run.started_at, false))}</td><td>${esc(duration(run.started_at, run.finished_at))}</td><td>${esc(run.status)}</td><td class="media-gdelt-window">${esc(formatGdeltMinute(run.window_start))} →<br>${esc(formatGdeltMinute(run.window_end))}</td><td>${esc(formatGdeltMinute(run.completed_through))}</td><td>${esc(run.complete_pairs_processed)}</td><td>${esc(run.complete_pairs_replayed)}</td><td>${esc(run.missing_minutes)}</td><td>${esc(run.matches_seen)}</td><td>${esc(run.candidates_inserted)}</td><td>${esc(run.candidates_updated)}</td><td>${esc(run.candidates_uk)}</td><td>${esc(run.uk_promoted)}</td><td>${esc(run.blocked_skipped ?? 0)}</td><td>${esc(run.malformed_rows)}</td><td>${run.error_code ? `<details><summary>${esc(run.error_code)} · stored run evidence</summary><pre>${esc(JSON.stringify(run, null, 2))}</pre></details>` : "—"}</td></tr>`).join("") : `<tr><td colspan="16" class="media-empty">No GDELT runs found.</td></tr>`}</tbody></table></div>`;
   }
 
+  function imageDiagnosticsTable(rows) {
+    return `<div class="media-table-wrap"><table class="media-table"><thead><tr><th>Publisher domain</th><th>Category</th><th>Reason</th><th>Extraction method</th><th>Request host</th><th>Rejected host</th><th>HTTP</th><th>Count</th><th>Latest check UTC</th></tr></thead><tbody>${rows.length ? rows.map(row => `<tr><td>${esc(row.source_domain || "—")}</td><td>${esc(row.category || "—")}</td><td>${esc(row.code || "—")}</td><td>${esc(row.extraction_method || "—")}</td><td>${esc(row.request_host || "—")}</td><td>${esc(row.rejected_host || "—")}</td><td>${esc(row.upstream_status || "—")}</td><td>${esc(row.occurrences ?? 0)}</td><td>${esc(formatUtcDateTime(row.last_checked_at, false))}</td></tr>`).join("") : `<tr><td colspan="9" class="media-empty">No image recovery diagnostics in the last seven days.</td></tr>`}</tbody></table></div>`;
+  }
+
+  function imageDiagnosticsCard() {
+    const current = state.imageDiagnostics;
+    const content = current.loading ? `<div class="media-loading">Loading image recovery diagnostics…</div>`
+      : current.error ? message(current.error, "error") : imageDiagnosticsTable(current.rows || []);
+    return `<section class="media-card"><div class="media-card__header"><div><h3>Image recovery diagnostics</h3><p>Up to 20 grouped, host-only diagnostics from the last seven days. Article URLs and response bodies are not included.</p></div><button type="button" class="media-button" data-refresh-image-diagnostics>Refresh</button></div>${content}</section>`;
+  }
+
   function renderRunsView() {
     const kind = state.runsKind;
     const current = runsState(kind);
     const table = current.loading ? `<div class="media-loading">Loading ${kind === "gdelt" ? "GDELT" : "Publisher"} Runs…</div>`
       : current.error ? message(current.error, "error")
         : kind === "gdelt" ? gdeltRunsTable(current.rows || []) : publisherRunsTable(current.rows || []);
-    setView(`<section class="media-card"><h3>Recent discovery runs</h3><p>Newest first; diagnostics are bounded to stored run evidence.</p><nav class="media-mini-nav" role="tablist" aria-label="Run type">${RUN_KINDS.map(runKind => `<button type="button" data-run-kind="${runKind}" role="tab" aria-selected="${runKind === kind}" class="${runKind === kind ? "is-active" : ""}">${runKind === "gdelt" ? "GDELT" : "Publisher"}</button>`).join("")}</nav>${table}</section>`);
+    setView(`<section class="media-card"><h3>Recent discovery runs</h3><p>Newest first; diagnostics are bounded to stored run evidence.</p><nav class="media-mini-nav" role="tablist" aria-label="Run type">${RUN_KINDS.map(runKind => `<button type="button" data-run-kind="${runKind}" role="tab" aria-selected="${runKind === kind}" class="${runKind === kind ? "is-active" : ""}">${runKind === "gdelt" ? "GDELT" : "Publisher"}</button>`).join("")}</nav>${table}</section>${imageDiagnosticsCard()}`);
     state.root.querySelectorAll("[data-run-kind]").forEach(button => button.addEventListener("click", () => {
       const nextKind = button.dataset.runKind;
       if (!RUN_KINDS.includes(nextKind) || nextKind === state.runsKind) return;
       state.runsKind = nextKind;
       void renderRuns(false);
     }));
+    state.root.querySelector("[data-refresh-image-diagnostics]")?.addEventListener("click", () =>
+      void renderImageDiagnostics(true));
+  }
+
+  async function renderImageDiagnostics(refresh) {
+    const current = state.imageDiagnostics;
+    if (!refresh && (current.rows !== null || current.loading)) return;
+    current.loading = true;
+    current.error = "";
+    if (state.tab === "runs") renderRunsView();
+    try {
+      const data = await request("articles/metadata-diagnostics");
+      current.rows = Array.isArray(data.diagnostics) ? data.diagnostics.slice(0, 20) : [];
+    } catch (error) { current.error = error.message || "Image diagnostics are unavailable."; }
+    finally {
+      current.loading = false;
+      if (state.tab === "runs") renderRunsView();
+    }
   }
 
   async function renderRuns(refresh) {
     const kind = state.runsKind;
     const current = runsState(kind);
+    void renderImageDiagnostics(refresh);
     if (!refresh && (current.rows !== null || current.loading)) {
       renderRunsView();
       return;

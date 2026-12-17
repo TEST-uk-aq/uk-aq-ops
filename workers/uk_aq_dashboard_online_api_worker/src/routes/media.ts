@@ -46,6 +46,7 @@ const ROUTES: Array<{ pattern: RegExp; methods: ReadonlySet<string> }> = [
   { pattern: /^\/api\/media\/articles\/[1-9]\d*\/guardian-image-refresh\/(preview|apply)$/, methods: new Set(['POST']) },
   { pattern: /^\/api\/media\/articles\/[1-9]\d*\/metadata\/preview$/, methods: new Set(['POST']) },
   { pattern: /^\/api\/media\/articles\/[1-9]\d*\/metadata\/apply$/, methods: new Set(['PUT']) },
+  { pattern: /^\/api\/media\/articles\/metadata-diagnostics$/, methods: new Set(['GET']) },
   { pattern: /^\/api\/media\/bluesky\/settings$/, methods: new Set(['GET', 'PUT']) },
   { pattern: /^\/api\/media\/facebook\/settings$/, methods: new Set(['GET', 'PUT']) },
   { pattern: /^\/api\/media\/facebook\/connection-check$/, methods: new Set(['POST']) },
@@ -183,7 +184,10 @@ export async function handleMediaRoute(request: Request, env: WorkerEnv,
   try { upstream = await fetch(target, { method, headers, body, redirect: 'manual' }); }
   catch { return errorEnvelope('MEDIA_ADMIN_UNREACHABLE', 'Media admin is unavailable', 502); }
   const responseHeaders = new Headers({ 'Cache-Control': 'no-store' });
-  for (const name of ['Content-Type', 'Content-Length', 'ETag', 'Last-Modified']) {
+  for (const name of ['Content-Type', 'Content-Length', 'ETag', 'Last-Modified',
+    'Content-Security-Policy', 'Content-Disposition', 'X-Content-Type-Options',
+    'X-Media-Article-Revision',
+    'X-Media-Image-Validated-Host', 'X-Media-Image-Validation']) {
     const value = upstream.headers.get(name);
     if (value) responseHeaders.set(name, value);
   }

@@ -286,6 +286,8 @@
 .media-image-state--retained { color: #175b2b; }
 .media-image-state--remote { color: #145d7a; }
 .media-image-state--unavailable { color: #861c17; }
+.media-image-url { overflow-wrap: anywhere; word-break: break-word; }
+.media-remote-image-preview { display: block; max-width: min(100%, 520px); max-height: 360px; object-fit: contain; margin: 12px 0; border-radius: 8px; background: #f0eee9; }
 .media-select-cell { width: 34px; text-align: center !important; }
 .media-select-cell input { width: 17px; height: 17px; accent-color: var(--accent-2); }
 .media-title-status { display: inline-flex; align-items: center; min-width: 82px; font-weight: 700; }
