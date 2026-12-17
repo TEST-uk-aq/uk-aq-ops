@@ -286,6 +286,7 @@ class Binding:
                 return {"job": params["job"], "approval_mode": "automatic_bounded", **result}
             if name == "job_handover":
                 from overnight_delegation_baseline import observe, recorded_result, verify_recorded_observation
+                delegation_timings = {}
                 job = self.job(store, params["job"])
                 if not job["run"]:
                     raise PolicyError("The exact job has not started")
@@ -295,7 +296,7 @@ class Binding:
                 run = store.run(job["run"])
                 manifest = run["manifest"]
                 repo = manifest["tasks"][0]["repo"]
-                recorded = recorded_result(store, run)
+                recorded = recorded_result(store, run, timings=delegation_timings)
                 broad = manifest["direct_checkout"].get("source_mode") == "repository"
                 writes = list(recorded["files"]) if broad else manifest["repos"][repo]["write"]
                 reads = [] if broad else sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
@@ -304,18 +305,21 @@ class Binding:
                                    docs_authority=recorded.get("docs_authority"),
                                    source_mode="repository" if broad else "exact_files", result_scope=broad,
                                    read_scope=manifest["repos"][repo]["read"],
-                                   write_scope=manifest["repos"][repo]["write"])
+                                   write_scope=manifest["repos"][repo]["write"], timings=delegation_timings)
                 verify_recorded_observation(recorded, baseline)
                 if params.get("baseline_digest"):
                     if params["baseline_digest"] != baseline["digest"]:
                         raise PolicyError("Pro working tree changed before exact handover verification")
-                    return {"job": params["job"], "status": "matched"}
+                    return {"job": params["job"], "status": "matched",
+                            "performance": {"delegation_timings": delegation_timings}}
                 if broad:
                     return {"job": params["job"], "status": "verified", "baseline_digest": baseline["digest"],
                             "recorded_result_digest": fingerprint(recorded), "changed_files": len(recorded["files"]),
-                            "archives": len(recorded["archives"]), "report": direct_report(store, job["run"])}
+                            "archives": len(recorded["archives"]), "report": direct_report(store, job["run"]),
+                            "performance": {"delegation_timings": delegation_timings}}
                 return {"job": params["job"], "baseline": baseline, "recorded_result": recorded,
-                        "report": direct_report(store, job["run"])}
+                        "report": direct_report(store, job["run"]),
+                        "performance": {"delegation_timings": delegation_timings}}
             if name == "prepare_receipt":
                 raise PolicyError("Remote preparation receipts are available only through the Air binding")
             if name in OPERATIONS:

@@ -23,6 +23,7 @@ Timestamp = Annotated[str,StringConstraints(min_length=19,max_length=40)]
 
 class Arguments(BaseModel):
     model_config = ConfigDict(extra="forbid",strict=True,allow_inf_nan=False,hide_input_in_errors=True)
+    diagnostics: bool = False
 
 
 class Paged(Arguments):

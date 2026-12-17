@@ -292,6 +292,72 @@ def slug(value):
     return value
 
 
+def reviewed_repository_aliases(resolved, catalogue, test_owner):
+    """Build a small alias map from reviewed TEST registration to executor profile IDs."""
+    if resolved is None:
+        return {}
+    if (not isinstance(resolved, dict) or resolved.get("schema") != "uk-aq-luna-resolved-catalogue.v1" or
+            resolved.get("version") != 1 or not isinstance(resolved.get("repositories"), dict) or
+            not isinstance(catalogue, dict) or not isinstance(catalogue.get("repositories"), dict)):
+        raise PolicyError("The reviewed local repository catalogue is unavailable")
+    aliases = {}
+    for canonical_id, entry in resolved["repositories"].items():
+        slug(canonical_id)
+        registration = entry.get("registration") if isinstance(entry, dict) else None
+        if not isinstance(registration, dict):
+            continue
+        owner = registration.get("owner")
+        if (registration.get("environment") != "TEST" or not isinstance(owner, str) or
+                owner.casefold() != test_owner.casefold() or registration.get("enabled") is False):
+            continue
+        actual = slug(registration.get("repository"))
+        canonical_name = slug(canonical_id)
+        names = {actual, "TEST-" + actual}
+        if actual.casefold() == canonical_name.casefold():
+            names.add("TEST-" + canonical_name)
+        for name in names:
+            try:
+                alias = slug(name).casefold()
+            except PolicyError:
+                continue
+            aliases.setdefault(alias, set()).add(canonical_id)
+    return {name: tuple(sorted(targets)) for name, targets in aliases.items()}
+
+
+def registered_repository(value, registry, test_owner, *, aliases=None):
+    """Resolve canonical IDs and only unambiguous aliases from reviewed TEST registration."""
+    requested = slug(value)
+    if not isinstance(registry, dict) or not isinstance(test_owner, str):
+        raise PolicyError("The reviewed repository registration is unavailable")
+    candidates = {requested} if requested in registry else set()
+    if aliases is not None:
+        if not isinstance(aliases, dict):
+            raise PolicyError("The reviewed repository aliases are unavailable")
+        targets = aliases.get(requested.casefold(), ())
+        if not isinstance(targets, (list, tuple, set, frozenset)):
+            raise PolicyError("The reviewed repository aliases are invalid")
+        candidates.update(targets)
+    for canonical_id, entry in registry.items():
+        registration = entry.get("registration", {}) if isinstance(entry, dict) else {}
+        owner = registration.get("owner")
+        if (registration.get("environment") != "TEST" or not isinstance(owner, str) or
+                owner.casefold() != test_owner.casefold() or not isinstance(registration.get("repository"), str)):
+            continue
+        try:
+            canonical_name = slug(canonical_id)
+            target_name = slug(registration["repository"])
+            names = {target_name, "TEST-" + target_name}
+            if target_name.casefold() == canonical_name.casefold():
+                names.add("TEST-" + canonical_name)
+            if any(requested.casefold() == name.casefold() for name in names):
+                candidates.add(canonical_id)
+        except PolicyError:
+            continue
+    if len(candidates) > 1:
+        raise PolicyError("Repository identifier is ambiguous in reviewed TEST registration")
+    return next(iter(candidates)) if candidates else requested
+
+
 def reasoning_effort(value):
     if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", value) or contains_secret(value):
         raise PolicyError("Reasoning effort must be a supported lowercase Codex effort identifier")

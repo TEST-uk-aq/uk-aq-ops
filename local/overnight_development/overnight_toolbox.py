@@ -1,7 +1,8 @@
 """Deterministic local manager operations. No executor or remote operations."""
 import ast
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 import csv
 from datetime import datetime
 import io
@@ -9,12 +10,15 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock as ThreadLock
 import time
 
 from overnight_checkout import checkout_lock, read_at
 from overnight_installation import profile_for
 from overnight_policy import (LONDON, WINDOWS, PolicyError, canonical, clean, contains_secret, fingerprint, keys, relative,
-                              slug, utc, validate_check_rules, validate_test_owner, validate_tool_profiles)
+                              registered_repository, slug, utc, validate_check_rules, validate_test_owner,
+                              validate_tool_profiles)
+from oscar_mcp_output import RUN
 from overnight_preparation import archive_operation, private_file, private_path, private_parent, unique_fields
 from overnight_state import SHARED_OMISSION, LockBusy, shared_prose
 from overnight_toolbox_source import (
@@ -44,6 +48,9 @@ OPERATIONS = {
     "development_context": "Collect compact scoped evidence for a proposed TEST change.",
 }
 
+_ACTIVE_READER_GUARD = ThreadLock()
+_ACTIVE_READERS = Counter()
+
 
 def page_rows(rows, page, size=10):
     start = (page - 1) * size
@@ -63,6 +70,96 @@ def evidence_rows(rows, page, *, coverage=None, size=10):
 def identity_digest(source):
     return fingerprint({"head": source.header["head"], "index": source.header["index"],
                         "files": {name: file.public() for name, file in sorted(source.working.items())}})
+
+
+class RequestMetrics:
+    def __init__(self, timeout=120):
+        self.started = time.monotonic()
+        self.deadline = self.started + timeout
+        self.phase_name = "operation"
+        self.failed_phase = None
+        self.phase_seconds = Counter()
+        self.phase_cpu_seconds = Counter()
+        self.counts = Counter()
+        self.git_seconds = Counter()
+        self.git_cpu_seconds = Counter()
+        self.git_calls = Counter()
+        self.git_failures = Counter()
+        self.file_read_seconds = 0.0
+        self.file_read_bytes = 0
+        self.lock_wait_seconds = 0.0
+        self.reservation = None
+        self.repository = None
+        self.checkout_root = None
+        self.operation = None
+
+    @contextmanager
+    def phase(self, name):
+        previous = self.phase_name
+        started = time.monotonic()
+        cpu_started = time.thread_time()
+        self.phase_name = name
+        try:
+            yield
+        except BaseException:
+            if self.failed_phase is None:
+                self.failed_phase = name
+            raise
+        finally:
+            self.phase_seconds[name] += time.monotonic() - started
+            self.phase_cpu_seconds[name] += time.thread_time() - cpu_started
+            self.phase_name = previous
+
+    def tick(self):
+        if time.monotonic() >= self.deadline:
+            if self.failed_phase is None:
+                self.failed_phase = self.phase_name
+            raise TimeoutError("Local toolbox operation exceeded its time budget")
+
+    def add(self, name, amount=1):
+        self.counts[name] += amount
+
+    def git_call(self, command, args, elapsed, controller_cpu):
+        category = ("git_status_inspection" if command == "ls-files" and args[:1] == ("--others",) else
+                    "source_inventory" if command == "ls-files" else
+                    "ignore_verification" if command == "check-ignore" else
+                    "git_object_io" if command == "cat-file" else "git_metadata")
+        self.git_calls[category] += 1
+        self.git_seconds[category] += elapsed
+        self.git_cpu_seconds[category] += controller_cpu
+
+    def git_failure(self, category):
+        self.git_failures[category] += 1
+
+    def file_read(self, elapsed, byte_count):
+        self.file_read_seconds += elapsed
+        self.file_read_bytes += byte_count
+
+    def lock_observed(self, elapsed, acquired, mode):
+        self.lock_wait_seconds += elapsed
+        self.reservation = {"state": "acquired" if acquired else "held_lock_conflict", "requested_mode": mode}
+
+    def public(self):
+        return {
+            "phase": self.failed_phase or self.phase_name,
+            "elapsed_seconds": round(time.monotonic() - self.started, 3),
+            "phase_seconds": {name: round(value, 3) for name, value in sorted(self.phase_seconds.items())},
+            "phase_controller_cpu_seconds": {name: round(value, 3)
+                                              for name, value in sorted(self.phase_cpu_seconds.items())},
+            "files_discovered": self.counts["files_discovered"],
+            "files_inspected": self.counts["files_inspected"],
+            "files_hashed": self.counts["files_hashed"],
+            "files_excluded": self.counts["files_excluded"],
+            "files_omitted": self.counts["files_omitted"],
+            "git": {name: {"calls": self.git_calls[name], "elapsed_seconds": round(self.git_seconds[name], 3),
+                           "controller_cpu_seconds": round(self.git_cpu_seconds[name], 3)}
+                    for name in sorted(self.git_calls)},
+            "git_failures": dict(sorted(self.git_failures.items())),
+            "working_tree_reads": {"elapsed_seconds": round(self.file_read_seconds, 3),
+                                   "bytes": self.file_read_bytes},
+            "lock_wait_seconds": round(self.lock_wait_seconds, 3),
+            "reservation": self.reservation,
+        }
 
 
 def archive_failure_reason(exc):
@@ -109,26 +206,74 @@ class Toolbox:
                 self.resolved_catalogue.get("schema") != "uk-aq-luna-resolved-catalogue.v1" or
                 self.resolved_catalogue.get("version") != 1):
             raise PolicyError("The reviewed local repository catalogue is unavailable")
-        self.expires = time.monotonic() + 120
+        self._request_metrics = ContextVar(f"luna_toolbox_metrics_{id(self)}", default=None)
+        # MCP bindings construct a Toolbox per request; share reader tracking across instances.
+        self._active_reader_guard = _ACTIVE_READER_GUARD
+        self._active_readers = _ACTIVE_READERS
 
     def tick(self):
-        if time.monotonic() >= self.expires:
-            raise TimeoutError("Local toolbox operation exceeded its time budget")
+        metrics = self._request_metrics.get()
+        if metrics:
+            metrics.tick()
+
+    def phase(self, name):
+        metrics = self._request_metrics.get()
+        return metrics.phase(name) if metrics else nullcontext()
+
+    def request_metrics(self):
+        return self._request_metrics.get()
 
     def call(self, name, request):
+        metrics = RequestMetrics()
+        metrics.operation = name
+        token = self._request_metrics.set(metrics)
+        try:
+            return self._call(name, request, metrics)
+        finally:
+            self._request_metrics.reset(token)
+
+    def _call(self, name, request, metrics):
         if name not in OPERATIONS:
             raise PolicyError("Unsupported local toolbox operation")
+        try:
+            with self.phase("repository_resolution"):
+                request = self.canonical_request(name, request)
+        except PolicyError:
+            return {"operation": name, "environment": "TEST", "observed_at": utc(), "status": "blocked",
+                    "reason": "The repository identifier is ambiguous or outside reviewed registration",
+                    "coverage": {"inspected": 0, "omitted": None},
+                    "diagnostics": metrics.public()}
         if name == "archive_ensure":
             try:
-                return self.archive_ensure(request)
+                with self.phase("archive_integrity_and_verification"):
+                    payload = self.archive_ensure(request)
+                if payload.get("status") == "done":
+                    return {"status": "done"}
+                if payload.get("status") == "incomplete" and metrics.failed_phase is None:
+                    metrics.failed_phase = "archive_integrity_and_verification"
+                if (metrics.failed_phase or
+                        payload.get("status") in {"blocked", "busy", "incomplete", "stale", "unavailable"}):
+                    payload["diagnostics"] = metrics.public()
+                return payload
             except (LockBusy, Drift, Unavailable, PolicyError, OSError, ValueError, TypeError,
                     KeyError, TimeoutError, UnicodeError, sqlite3.Error) as exc:
+                if isinstance(exc, LockBusy):
+                    metrics.lock_observed(exc.wait_seconds, False, exc.requested_mode)
                 reason = archive_failure_reason(exc)
                 paths = request.get("files", [])
-                return {"status": "blocked", "files": [{"path": name if isinstance(name, str) and is_safe(name)
-                                                         else "<invalid-path>", "reason": reason}
-                                                        for name in paths[:40]]}
-        started = time.monotonic()
+                if isinstance(exc, LockBusy):
+                    payload = self.busy_payload(exc, metrics)
+                    payload["operation"] = name
+                    payload["files"] = [{"path": item if isinstance(item, str) and is_safe(item)
+                                         else "<invalid-path>", "reason": reason} for item in paths[:40]]
+                else:
+                    payload = {"status": "blocked", "files": [{"path": item if isinstance(item, str) and is_safe(item)
+                                                                 else "<invalid-path>", "reason": reason}
+                                                                for item in paths[:40]]}
+                if request.get("diagnostics") or metrics.failed_phase:
+                    payload["diagnostics"] = metrics.public()
+                return payload
+        started = metrics.started
         result = {"operation": name, "environment": "TEST", "observed_at": utc(),
                   "scope": {key: request[key] for key in ("repository", "left_repository", "right_repository",
                                                         "live_source", "live_revision", "revision", "paths", "files",
@@ -142,11 +287,13 @@ class Toolbox:
                 del result["scope"][field]
         try:
             if name.startswith("archive_"):
-                payload = self.archive(request, name.removeprefix("archive_"))
+                with self.phase("archive_integrity_and_verification"):
+                    payload = self.archive(request, name.removeprefix("archive_"))
             else:
                 payload = getattr(self, name)(request)
-        except LockBusy:
-            payload = {"status": "busy", "reason": "The local checkout is reserved"}
+            self.tick()
+        except LockBusy as exc:
+            payload = self.busy_payload(exc, metrics)
         except Drift as exc:
             payload = {"status": "stale", "reason": archive_failure_reason(exc) if name.startswith("archive_") else str(exc)}
         except (Unavailable, FileNotFoundError, TimeoutError) as exc:
@@ -158,13 +305,92 @@ class Toolbox:
         except (PolicyError, KeyError, ValueError, TypeError) as exc:
             payload = ({"status": "blocked", "reason": archive_failure_reason(exc)} if name.startswith("archive_")
                        else {"status": "blocked", "reason": "The requested evidence or registered scope failed validation"})
-        result.update(status="observed", coverage={"inspected": 0, "omitted": None})
-        result.update(payload)
+        with self.phase("response_generation"):
+            result.update(status="observed", coverage={"inspected": 0, "omitted": None})
+            result.update(payload)
+        metrics.phase_name = "complete"
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        diagnostics_required = (bool(metrics.failed_phase) or result.get("status") in
+                                {"blocked", "busy", "incomplete", "stale", "unavailable"})
+        if request.get("diagnostics") or diagnostics_required:
+            result["diagnostics"] = metrics.public()
         if len(canonical(result).encode()) > 38_000:
-            return {**{k: result[k] for k in ("operation", "observed_at", "elapsed_seconds")},
-                    "status": "truncated", "coverage": {"omitted": None}, "reason": "Use a narrower scope or detail selector"}
+            compact = {k: result[k] for k in ("operation", "observed_at", "elapsed_seconds")}
+            if request.get("diagnostics") or diagnostics_required:
+                compact["diagnostics"] = metrics.public()
+            return {**compact, "status": "truncated", "coverage": {"omitted": None},
+                    "reason": "Use a narrower scope or detail selector"}
         return result
+
+    def canonical_request(self, name, request):
+        repositories = {"archive_ensure", "archive_status", "archive_prepare", "archive_verify", "repo_status",
+                        "repo_changes", "file_compare", "repo_compare", "promotion_check", "structural_check",
+                        "config_compare", "dependency_find", "development_context"}
+        if name not in repositories:
+            return request
+        selected = dict(request)
+        for field in ("repository", "left_repository", "right_repository"):
+            value = selected.get(field)
+            if isinstance(value, str):
+                selected[field] = self.repository_alias(value)
+        return selected
+
+    def repository_alias(self, value):
+        registry = (self.resolved_catalogue.get("repositories", {}) if self.resolved_catalogue is not None
+                    else self.catalogue["repositories"])
+        return registered_repository(value, registry, self.config["test_owner"])
+
+    def busy_payload(self, exc, metrics):
+        if metrics.reservation is None or metrics.reservation.get("state") != "held_lock_conflict":
+            metrics.lock_observed(exc.wait_seconds, False, exc.requested_mode)
+        reservation = {"state": "held_os_lock_conflict", "requested_mode": exc.requested_mode,
+                       "wait_seconds": round(exc.wait_seconds, 3), "owner": "unknown_local_operation"}
+        if exc.reservation_kind == "checkout":
+            root = metrics.checkout_root
+            active = []
+            inconsistent = False
+            state_unknown = False
+            if root:
+                try:
+                    rows = self.store.rows("SELECT run FROM invocations WHERE finished IS NULL")
+                except (sqlite3.Error, OSError, ValueError, TypeError):
+                    rows = []
+                    state_unknown = True
+                for row in rows:
+                    try:
+                        if not isinstance(row["run"], str) or not re.fullmatch(RUN, row["run"]):
+                            inconsistent = True
+                            continue
+                        run = self.store.run(row["run"])
+                        direct = run["manifest"].get("direct_checkout")
+                        if direct and direct.get("root") == root:
+                            active.append(row["run"])
+                    except (KeyError, TypeError, ValueError, PolicyError, sqlite3.Error):
+                        inconsistent = True
+                        continue
+            if state_unknown:
+                reservation.update(state="unknown_reservation_state", owner="unknown_local_operation")
+            elif inconsistent or len(active) > 1:
+                reservation.update(state="inconsistent_reservation_state", owner="unknown_local_operation")
+            elif len(active) == 1:
+                reservation.update(state="correlated_active_job_for_checkout", job=active[0],
+                                   owner="correlated_controller_invocation", lock_owner_verified=False)
+            else:
+                readers = []
+                if root:
+                    with self._active_reader_guard:
+                        readers = sorted({operation for (path, operation), count in self._active_readers.items()
+                                          if path == root and count})
+                if exc.requested_mode == "exclusive" and readers:
+                    reservation.update(state="conflicting_local_deterministic_operation",
+                                       owner="local_toolbox_readers", operations=readers[:8])
+                elif exc.requested_mode == "shared":
+                    reservation.update(state="exclusive_checkout_reservation")
+                else:
+                    reservation.update(state="checkout_lock_conflict", owner="unknown_local_operation")
+        metrics.reservation = reservation
+        return {"status": "busy", "reason": "A local OS checkout reservation is actively held",
+                "reservation": reservation}
 
     def registered(self, repo):
         registry = (self.resolved_catalogue.get("repositories", {}) if self.resolved_catalogue is not None
@@ -188,20 +414,43 @@ class Toolbox:
         return entry, settings
 
     def test_source(self, repo, stack, acquired):
-        entry, settings = self.registered(repo)
+        with self.phase("repository_resolution"):
+            entry, settings = self.registered(repo)
         root = entry["local_checkout"]["root"]
         registration = entry.get("registration", {})
-        git = LocalGit(root, self.store.root, registration.get("owner", self.config["test_owner"]),
-                       registration.get("repository", repo), self.tick)
+        metrics = self.request_metrics()
+        if metrics:
+            metrics.repository = repo
+            metrics.checkout_root = root
         if root not in acquired:
-            stack.enter_context(checkout_lock(git.root))
+            with self.phase("lock_acquisition"):
+                stack.enter_context(self.read_checkout_lock(Path(root), metrics))
             acquired.add(root)
-        if self.resolved_catalogue is not None:
-            root_stat, git_stat = git.root.stat(), git.git_dir.stat()
-            if ([root_stat.st_dev, root_stat.st_ino] != registration.get("root_identity") or
-                    [git_stat.st_dev, git_stat.st_ino] != registration.get("git_identity")):
-                raise Drift("The registered checkout identity changed; review and refresh registration")
-        return RepoSource(git, repo, entry, entry["policy"]["read"], settings)
+        with self.phase("git_metadata_inspection"):
+            git = LocalGit(root, self.store.root, registration.get("owner", self.config["test_owner"]),
+                           registration.get("repository", repo), self.tick, metrics=metrics)
+            if self.resolved_catalogue is not None:
+                root_stat, git_stat = git.root.stat(), git.git_dir.stat()
+                if ([root_stat.st_dev, root_stat.st_ino] != registration.get("root_identity") or
+                        [git_stat.st_dev, git_stat.st_ino] != registration.get("git_identity")):
+                    raise Drift("The registered checkout identity changed; review and refresh registration")
+            return RepoSource(git, repo, entry, entry["policy"]["read"], settings, metrics=metrics)
+
+    @contextmanager
+    def read_checkout_lock(self, root, metrics):
+        root_key = str(root)
+        operation = metrics.operation if metrics else "local_toolbox_read"
+        with checkout_lock(root, shared=True, observer=metrics.lock_observed if metrics else None):
+            key = (root_key, operation)
+            with self._active_reader_guard:
+                self._active_readers[key] += 1
+            try:
+                yield
+            finally:
+                with self._active_reader_guard:
+                    self._active_readers[key] -= 1
+                    if not self._active_readers[key]:
+                        del self._active_readers[key]
 
     def live_source(self, source, revision):
         rule = self.settings.get("live_sources", {}).get(slug(source))
@@ -223,7 +472,9 @@ class Toolbox:
                 exact_paths(rule[field])
         if utc_epoch(rule["observed_at"]) > time.time():
             raise PolicyError("LIVE observation timestamp is in the future")
-        git = LocalGit(rule["root"], self.store.root, rule["owner"], rule["repository"], self.tick, committed_only=True)
+        with self.phase("git_metadata_inspection"):
+            git = LocalGit(rule["root"], self.store.root, rule["owner"], rule["repository"], self.tick,
+                           committed_only=True, metrics=self.request_metrics())
         if (("root_identity" in rule and list(git.identity) != rule["root_identity"]) or
                 ("git_identity" in rule and list(git.git_identity) != rule["git_identity"])):
             raise Drift("The registered committed-source checkout identity changed")
@@ -236,7 +487,8 @@ class Toolbox:
         with ExitStack() as stack:
             src = self.test_source(repo, stack, set())
             yield src
-            src.validate()
+            with self.phase("baseline_and_drift_verification"):
+                src.validate()
 
     @contextmanager
     def pair(self, request):
@@ -254,22 +506,29 @@ class Toolbox:
                 repository = request.get("right_repository", request["left_repository"])
                 right = left if repository == left.repo else self.test_source(repository, stack, locked)
             yield left, right
-            left.validate()
-            if right is not left:
-                right.validate()
+            with self.phase("baseline_and_drift_verification"):
+                left.validate()
+                if right is not left:
+                    right.validate()
 
     def archive_report(self, request, action):
         repo, files = request["repository"], request["files"]
-        entry, settings = self.registered(repo)
+        with self.phase("repository_resolution"):
+            entry, settings = self.registered(repo)
         registration = entry.get("registration", {})
+        metrics = self.request_metrics()
+        if metrics:
+            metrics.repository = repo
+            metrics.checkout_root = entry["local_checkout"]["root"]
         if registration.get("environment") != "TEST" or not registration.get("owner") or not registration.get("repository"):
             raise Unavailable("Archive source lacks reviewed TEST repository identity")
-        git = LocalGit(entry["local_checkout"]["root"], self.store.root,
-                       registration["owner"], registration["repository"], self.tick)
+        with self.phase("git_metadata_inspection"):
+            git = LocalGit(entry["local_checkout"]["root"], self.store.root,
+                           registration["owner"], registration["repository"], self.tick, metrics=metrics)
         if (registration.get("root_identity") != list(git.identity) or
                 registration.get("git_identity") != list(git.git_identity)):
             raise Drift("Registered archive checkout identity changed")
-        source = RepoSource(git, repo, entry, entry["policy"]["write"], settings)
+        source = RepoSource(git, repo, entry, entry["policy"]["write"], settings, metrics=metrics)
         return archive_operation(self.store, self.operator, repo, files, action, request.get("expected"),
                                  source=source, tick=self.tick, mirror=self.job_resolver is None)
 
@@ -296,25 +555,28 @@ class Toolbox:
         chosen, coverage = src.select(paths, ("head", "index", "worktree"),
                                       offset=(page - 1) * 10 if broad_page else 0,
                                       maximum=10 if broad_page else MAX_SCOPE)
-        rules = src.instructions(chosen)
-        counts, rows = Counter(), []
-        for name in chosen:
-            head, index, work = (src.file(endpoint, name) for endpoint in ("head", "index", "worktree"))
-            staged, unstaged = change_kind(head, index), change_kind(index, work)
-            known = {"added", "deleted", "modified", "mode_changed", "type_changed"}
-            if staged in known:
-                counts["staged"] += 1
-            if unstaged in known and name in src.index:
-                counts["unstaged"] += 1
-            if index.state == "missing" and head.state == "missing" and work.state == "present":
-                counts["untracked"] += 1
-            if index.state == "conflicted":
-                counts["conflicted"] += 1
-            if staged in ("unknown", "unsupported") or unstaged in ("unknown", "unsupported"):
-                counts["unknown"] += 1
-            if (staged, unstaged) != ("identical", "identical"):
-                rows.append({"path": name, "staged": staged, "unstaged": unstaged,
-                             "working_tree": work.public(), "index": index.public()})
+        with self.phase("instruction_verification"):
+            rules = src.instructions(chosen)
+        with self.phase("file_identity_and_hashing"):
+            src.prepare([(endpoint, name) for name in chosen for endpoint in ("head", "index", "worktree")])
+            counts, rows = Counter(), []
+            for name in chosen:
+                head, index, work = (src.file(endpoint, name) for endpoint in ("head", "index", "worktree"))
+                staged, unstaged = change_kind(head, index), change_kind(index, work)
+                known = {"added", "deleted", "modified", "mode_changed", "type_changed"}
+                if staged in known:
+                    counts["staged"] += 1
+                if unstaged in known and name in src.index:
+                    counts["unstaged"] += 1
+                if index.state == "missing" and head.state == "missing" and work.state == "present":
+                    counts["untracked"] += 1
+                if index.state == "conflicted":
+                    counts["conflicted"] += 1
+                if staged in ("unknown", "unsupported") or unstaged in ("unknown", "unsupported"):
+                    counts["unknown"] += 1
+                if (staged, unstaged) != ("identical", "identical"):
+                    rows.append({"path": name, "staged": staged, "unstaged": unstaged,
+                                 "working_tree": work.public(), "index": index.public()})
         coverage["unknown"] = counts["unknown"]
         result = {"identity": src.header, "scope_digest": identity_digest(src), "reservation": "stable_read",
                   "counts": {key: counts[key] for key in ("staged","unstaged","untracked","conflicted","unknown")},
@@ -363,49 +625,64 @@ class Toolbox:
                 raise PolicyError("Some requested paths fall outside reviewed comparison scope")
             excluded = 0
         else:
-            candidates = set(left.entries(a)) | set(right.entries(b))
-            if a == "worktree":
-                candidates.update(left.untracked())
-            if b == "worktree":
-                candidates.update(right.untracked())
-            chosen = sorted(name for name in candidates if is_safe(name) and left.allow(name) and right.allow(name))
-            excluded = len(candidates) - len(chosen)
+            with self.phase("source_discovery"):
+                candidates = set(left.entries(a)) | set(right.entries(b))
+                if a == "worktree":
+                    candidates.update(left.untracked())
+                if b == "worktree":
+                    candidates.update(right.untracked())
+            with self.phase("eligibility_filtering"):
+                chosen = sorted(name for name in candidates if is_safe(name) and left.allow(name) and right.allow(name))
+                excluded = len(candidates) - len(chosen)
+            metrics = self.request_metrics()
+            if metrics:
+                metrics.add("files_discovered", len(candidates))
+                metrics.add("files_excluded", excluded)
         broad_page = paths is None and left.entry.get("policy", {}).get("source_mode") == "repository"
         total = len(chosen)
         offset = (request["page"] - 1) * 10 if broad_page else 0
         limit = 10 if broad_page else MAX_SCOPE
-        chosen = chosen[offset:offset + limit]
+        with self.phase("pagination"):
+            chosen = chosen[offset:offset + limit]
         coverage = {"selected": total, "inspected": len(chosen),
                     "omitted": total - len(chosen), "excluded": excluded, "unknown": 0,
                     "source_offset": offset, "remaining_after_page": max(0, total - offset - len(chosen))}
-        left.instructions(chosen)
-        if left is not right:
-            right.instructions(chosen)
-        rows, counts, lines = [], Counter(), Counter()
-        for name in chosen:
-            category = self.category(name,left,right)
-            if right.environment == "LIVE" and category == "operational_configuration":
-                counts["excluded_operational_configuration"] += 1
-                rows.append({"path":name,"class":category,"change":"excluded_operational_configuration"})
-                continue
-            old, new = left.file(a,name), right.file(b,name)
-            change = change_kind(old,new)
-            counts[change] += 1
-            if "binary" in (old.state,new.state):
-                counts["binary"] += 1
-            if change in ("unknown","conflicted","unsupported"):
-                coverage["unknown"] += 1
-            row = {"path": name, "change": change, "left": old.public(), "right": new.public(),
-                   "class": category}
-            if statistics and change in ("added","deleted","modified"):
-                row["lines"] = line_stats(old,new)
-                if row["lines"] is not None:
-                    lines.update(row["lines"])
-                    lines["files_with_line_counts"] += 1
-                else:
-                    lines["files_without_line_counts"] += 1
-            if change != "identical" or request.get("include_unchanged"):
-                rows.append(row)
+        with self.phase("instruction_verification"):
+            left.instructions(chosen)
+            if left is not right:
+                right.instructions(chosen)
+        with self.phase("file_identity_and_hashing"):
+            eligible = [name for name in chosen if not (
+                right.environment == "LIVE" and
+                self.category(name, left, right) == "operational_configuration")]
+            left.prepare([(a, name) for name in eligible])
+            if right is not left:
+                right.prepare([(b, name) for name in eligible])
+            rows, counts, lines = [], Counter(), Counter()
+            for name in chosen:
+                category = self.category(name,left,right)
+                if right.environment == "LIVE" and category == "operational_configuration":
+                    counts["excluded_operational_configuration"] += 1
+                    rows.append({"path":name,"class":category,"change":"excluded_operational_configuration"})
+                    continue
+                old, new = left.file(a,name), right.file(b,name)
+                change = change_kind(old,new)
+                counts[change] += 1
+                if "binary" in (old.state,new.state):
+                    counts["binary"] += 1
+                if change in ("unknown","conflicted","unsupported"):
+                    coverage["unknown"] += 1
+                row = {"path": name, "change": change, "left": old.public(), "right": new.public(),
+                       "class": category}
+                if statistics and change in ("added","deleted","modified"):
+                    row["lines"] = line_stats(old,new)
+                    if row["lines"] is not None:
+                        lines.update(row["lines"])
+                        lines["files_with_line_counts"] += 1
+                    else:
+                        lines["files_without_line_counts"] += 1
+                if change != "identical" or request.get("include_unchanged"):
+                    rows.append(row)
         result={"left":left.identity(a),"right":right.identity(b),"counts":dict(counts),
                 "status":summary_state(coverage),"coverage":coverage}
         if statistics:
@@ -446,17 +723,20 @@ class Toolbox:
                 names = exact_paths(names) if names else []
                 if any((name not in direct["files"] and not broad) or not src.allow(name) for name in names):
                     raise PolicyError("File is outside the approved job baseline")
-                src.instructions(names)
-                rows = []
-                for name in names:
-                    pin = direct["files"].get(name, {"sha256": "missing", "dirty": False})
-                    current = src.file("worktree",name)
-                    receipt = self.store.one("SELECT expected,pending FROM snapshots WHERE run=? AND path=?",
-                                             run["id"],name)
-                    rows.append({"path":name,"baseline_sha256":pin["sha256"],"pre_existing_change":pin["dirty"],
-                                 "current":current.public(),"delegated_sha256":receipt["expected"] if receipt else None,
-                                 "controller_write_confirmed":bool(receipt and not receipt["pending"] and
-                                                                   (current.digest or ("missing" if current.state=="missing" else None)) == receipt["expected"])})
+                with self.phase("instruction_verification"):
+                    src.instructions(names)
+                with self.phase("file_identity_and_hashing"):
+                    src.prepare([("worktree", name) for name in names])
+                    rows = []
+                    for name in names:
+                        pin = direct["files"].get(name, {"sha256": "missing", "dirty": False})
+                        current = src.file("worktree",name)
+                        receipt = self.store.one("SELECT expected,pending FROM snapshots WHERE run=? AND path=?",
+                                                 run["id"],name)
+                        rows.append({"path":name,"baseline_sha256":pin["sha256"],"pre_existing_change":pin["dirty"],
+                                     "current":current.public(),"delegated_sha256":receipt["expected"] if receipt else None,
+                                     "controller_write_confirmed":bool(receipt and not receipt["pending"] and
+                                                                       (current.digest or ("missing" if current.state=="missing" else None)) == receipt["expected"])})
                 if source_page:
                     return {"job": request["job"], "baseline_head": direct["head"],
                             "right": src.identity("worktree"), "items": rows,
@@ -493,18 +773,28 @@ class Toolbox:
             old_paths, new_paths = ([pair[key] for pair in pairs] for key in ("old","new"))
             exact_paths(old_paths)
             exact_paths(new_paths)
-            left.instructions(old_paths)
-            right.instructions(new_paths)
-            rows, diff = [], None
-            for old_name,new_name in zip(old_paths,new_paths):
-                if right.environment == "LIVE" and any(self.category(path,left,right) == "operational_configuration"
-                                                         for path in (old_name,new_name)):
-                    rows.append({"old_path":old_name,"new_path":new_name,"change":"excluded_operational_configuration"})
-                    continue
-                old,new,row = self.file_pair(request,left,right,old_name,new_name)
-                rows.append(row)
-                if request["diff"] and len(pairs)==1:
-                    diff = diff_lines(old_name,new_name,old,new)
+            with self.phase("instruction_verification"):
+                left.instructions(old_paths)
+                right.instructions(new_paths)
+            with self.phase("file_identity_and_hashing"):
+                eligible = [(old_name, new_name) for old_name, new_name in zip(old_paths, new_paths)
+                            if not (right.environment == "LIVE" and any(
+                                self.category(path, left, right) == "operational_configuration"
+                                for path in (old_name, new_name)))]
+                if not request["left"].startswith("archive:"):
+                    left.prepare([(request["left"], name) for name in sorted({old for old, _ in eligible})])
+                if not request["right"].startswith("archive:"):
+                    right.prepare([(request["right"], name) for name in sorted({new for _, new in eligible})])
+                rows, diff = [], None
+                for old_name,new_name in zip(old_paths,new_paths):
+                    if right.environment == "LIVE" and any(self.category(path,left,right) == "operational_configuration"
+                                                             for path in (old_name,new_name)):
+                        rows.append({"old_path":old_name,"new_path":new_name,"change":"excluded_operational_configuration"})
+                        continue
+                    old,new,row = self.file_pair(request,left,right,old_name,new_name)
+                    rows.append(row)
+                    if request["diff"] and len(pairs)==1:
+                        diff = diff_lines(old_name,new_name,old,new)
             unknown = sum(item["change"] in ("unknown","unsupported","conflicted") for item in rows)
             result = {"left":left.identity(request["left"]),"right":right.identity(request["right"]),
                       "status":"incomplete" if unknown else "observed",
@@ -531,7 +821,20 @@ class Toolbox:
         with self.pair(ref) as (test,live):
             if any(not test.allow(path) or not live.allow(path) for path in files):
                 raise PolicyError("Promotion scope differs from the reviewed source capability")
-            test.instructions(files)
+            eligible = []
+            for path in files:
+                category = self.category(path, test, live)
+                if category in ("operational_configuration", "unclassified_configuration"):
+                    continue
+                if category == "shared_template" and any(
+                        path not in source.settings.get("templates", []) for source in (test, live)):
+                    continue
+                eligible.append(path)
+            with self.phase("instruction_verification"):
+                test.instructions(files)
+            with self.phase("file_identity_and_hashing"):
+                test.prepare([(request["test_revision"], path) for path in eligible])
+                live.prepare([(request["live_revision"], path) for path in eligible])
             acceptance = self.acceptance(review,request,files,test.settings.get("promotion_gates",[]))
             live_identity = live.identity(request["live_revision"])
             max_age = live.settings.get("max_age_seconds",86400)
@@ -635,7 +938,8 @@ class Toolbox:
     def structural_check(self, request):
         with self.single(request["repository"]) as src:
             names = exact_paths(request["paths"], maximum=40)
-            src.instructions(names)
+            with self.phase("instruction_verification"):
+                src.instructions(names)
             checks = src.entry["policy"].get("checks", {})
             approved = src.settings.get("check_inputs", {})
             selected = request["checks"]
@@ -645,12 +949,14 @@ class Toolbox:
             if request["endpoint"] == "index" or request["endpoint"].startswith("archive:"):
                 raise PolicyError("Checks require a pinned commit or working tree")
             inputs = {}
-            for path in names:
-                blob = src.file(request["endpoint"],path)
-                if blob.state != "present":
-                    return {"status":"incomplete","reason":"A required source input is missing or unsupported",
-                            "coverage":{"inspected":len(inputs),"omitted":len(names)-len(inputs)}}
-                inputs[path] = (blob.data,0o700 if blob.mode=="100755" else 0o600)
+            with self.phase("file_identity_and_hashing"):
+                src.prepare([(request["endpoint"], path) for path in names])
+                for path in names:
+                    blob = src.file(request["endpoint"],path)
+                    if blob.state != "present":
+                        return {"status":"incomplete","reason":"A required source input is missing or unsupported",
+                                "coverage":{"inspected":len(inputs),"omitted":len(names)-len(inputs)}}
+                    inputs[path] = (blob.data,0o700 if blob.mode=="100755" else 0o600)
             pin = Workspace.input_digest((path,*item) for path,item in inputs.items())
             if request["endpoint"] == "worktree" and request.get("expected_inputs") != pin:
                 return {"status":"unverified","input_digest":pin,"source":src.identity("worktree"),
@@ -697,7 +1003,8 @@ class Toolbox:
     def docs_data(self, request):
         docs_repo = self.config["docs_repo"]
         git = LocalGit(self.catalogue["local_system_docs"],self.store.root,
-                       self.config["test_owner"],docs_repo,self.tick,committed_only=True)
+                       self.config["test_owner"],docs_repo,self.tick,committed_only=True,
+                       metrics=self.request_metrics())
         revision = approved_revision(git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip())
         if request.get("revision") is not None and approved_revision(request["revision"]) != revision:
             raise Drift("Requested System Docs authority is stale")
@@ -713,15 +1020,20 @@ class Toolbox:
         chosen = list(dict.fromkeys(router if not request.get("paths") else request["paths"]))
         if len(chosen)>16 or not set(chosen)<=set(router):
             raise PolicyError("Select exact files from the routed contract scope")
-        rows, unavailable, omitted = [], 0, 0
-        terms = [term.casefold() for term in request.get("terms",[])]
+        selected_paths = {}
         for name in chosen:
             path = relative(name)
             if (path.parts[0]!="system_docs" or path.suffix!=".md" or
                     any(re.search(r"(?i)(?:^|[-_])(drafts?|archives?|legacy|investigations?)(?:$|[-_.])",part)
                         for part in path.parts[1:])):
                 raise PolicyError("Selected contract is outside authoritative documentation")
-            blob = git.exact_committed(revision,name)
+            selected_paths[name] = path
+        committed = git.exact_committed_many(revision, chosen)
+        rows, unavailable, omitted = [], 0, 0
+        terms = [term.casefold() for term in request.get("terms",[])]
+        for name in chosen:
+            path = selected_paths[name]
+            blob = committed[name]
             if blob.state != "present":
                 unavailable += 1
                 continue
@@ -771,6 +1083,11 @@ class Toolbox:
             files = exact_paths(request["paths"],maximum=16)
             left.instructions(files)
             right.instructions(files)
+            eligible = [name for name in files if self.category(name, left, right) != "operational_configuration"
+                        and name in left.settings.get("templates", [])
+                        and name in right.settings.get("templates", [])]
+            left.prepare([(request["left"], name) for name in eligible])
+            right.prepare([(request["right"], name) for name in eligible])
             rows = []
             for path in files:
                 if self.category(path,left,right) == "operational_configuration":
@@ -818,7 +1135,10 @@ class Toolbox:
         neighbours = [name for name in chosen if name not in seeds][:MAX_SCOPE-len(seeds)]
         chosen = sorted(set(seeds) | set(neighbours))
         coverage["omitted"] += len(candidates)-len(chosen)
-        src.instructions(chosen)
+        with self.phase("instruction_verification"):
+            src.instructions(chosen)
+        with self.phase("file_identity_and_hashing"):
+            src.prepare([(endpoint, path) for path in chosen])
         names=set(chosen)
         edges=[]
         unknown=0
@@ -979,8 +1299,9 @@ class Toolbox:
         with self.single(repo) as src:
             status=self.status_data(src,paths,1,True)
             changes=self.compare_data(src,src,{"paths":paths,"left":request["baseline"],"right":"worktree","page":1,"inventory":True},statistics=True)
-            contracts=self.docs_data({"repository":repo,"revision":request.get("docs_revision"),"areas":request.get("areas",[]),
-                                      "terms":request.get("terms",[]),"page":1})
+            with self.phase("instruction_verification"):
+                contracts=self.docs_data({"repository":repo,"revision":request.get("docs_revision"),"areas":request.get("areas",[]),
+                                          "terms":request.get("terms",[]),"page":1})
             deps=self.dependency_data(src,{"files":paths[:20],"paths":paths,"endpoint":"worktree","page":1,
                                            "symbols":request.get("symbols",[]),"direction":"dependencies","depth":1})
             files={name:src.file("worktree",name).public() for name in paths}
@@ -994,9 +1315,9 @@ class Toolbox:
                             content.append({"path":name,"excerpt":excerpt})
             anchor=identity_digest(src)
             instruction_lines=[]
-            revision=src.entry["review"]["revision"]
+            revision=src.header["head"]
             for path in status["instructions"]:
-                evidence=src.git.exact_committed(revision,path)
+                evidence=src.committed_instruction(path)
                 for number,line in enumerate(evidence.data.decode().splitlines(),1):
                     terms=[term.casefold() for term in request.get("terms",[])]
                     if line.startswith("## ") or any(term in line.casefold() for term in terms):

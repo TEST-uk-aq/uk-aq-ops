@@ -5,20 +5,34 @@ their staged object IDs, modes, instruction authority and first-copy archives
 are compared. The observation is repeated before automatic admission.
 """
 from datetime import date, datetime
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import time
 from zoneinfo import ZoneInfo
 
-from overnight_checkout import (archive_relative, baseline_files, checkout_header,
+from overnight_checkout import (archive_relative, baseline_files, checkout_header, checkout_lock,
                                 checkout_identity, git, instructions, read_at,
-                                repository_baseline, source_paths, staged_index, validate_checkout, verify_docs_pin,
+                                repository_baseline, source_paths, validate_checkout, verify_docs_pin,
                                 website_archive_workflow)
-from overnight_policy import PolicyError, content_digest, fingerprint
+from overnight_policy import PolicyError, content_digest, fingerprint, registered_repository
 from overnight_workspace import archive_eligible
 from overnight_workspace import permitted
 
 
 MODE_COMPARISON = "git-executable-v1"
+
+
+@contextmanager
+def _timed(timings, name):
+    if timings is None:
+        yield
+        return
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[name] = round(timings.get(name, 0.0) + time.monotonic() - started, 6)
 
 
 def logical_mode(mode):
@@ -50,16 +64,33 @@ def valid_digest(value):
 def _roots(operator, repo):
     catalogue = operator.catalogue()
     resolved = catalogue.get("toolbox", {}).get("resolved_catalogue", {})
-    entry = resolved.get("repositories", {}).get(repo)
+    registry = resolved.get("repositories", {})
+    test_owner = operator.controller_config()["test_owner"]
+    repo = registered_repository(repo, registry, test_owner)
+    entry = registry.get(repo)
     docs = resolved.get("system_docs")
-    if not entry or not docs or entry.get("registration", {}).get("environment") != "TEST":
+    registration = entry.get("registration", {}) if isinstance(entry, dict) else {}
+    owner = registration.get("owner")
+    if (not entry or not docs or registration.get("environment") != "TEST" or
+            not isinstance(owner, str) or owner.casefold() != test_owner.casefold()):
         raise PolicyError("Both logical TEST checkout and System Docs must be registered")
-    return entry, docs
+    return entry, docs, repo
 
 
 def observe(operator, repo, writes, read_files, *, recorded_archives=None, docs_authority=None,
-            source_mode=None, result_scope=False, read_scope=None, write_scope=None):
-    entry, docs_entry = _roots(operator, repo)
+            source_mode=None, result_scope=False, read_scope=None, write_scope=None, timings=None):
+    entry, _, canonical_repo = _roots(operator, repo)
+    registration = entry["registration"]
+    root, _ = checkout_identity(entry["local_checkout"]["root"], registration["owner"], registration["repository"])
+    with checkout_lock(root, shared=True):
+        return _observe_locked(operator, canonical_repo, writes, read_files, recorded_archives=recorded_archives,
+                               docs_authority=docs_authority, source_mode=source_mode, result_scope=result_scope,
+                               read_scope=read_scope, write_scope=write_scope, timings=timings)
+
+
+def _observe_locked(operator, repo, writes, read_files, *, recorded_archives=None, docs_authority=None,
+                    source_mode=None, result_scope=False, read_scope=None, write_scope=None, timings=None):
+    entry, docs_entry, repo = _roots(operator, repo)
     broad = (entry["policy"].get("source_mode") if source_mode is None else source_mode) == "repository"
     if source_mode not in (None, "repository", "exact_files"):
         raise PolicyError("Unknown recorded source authority")
@@ -83,37 +114,48 @@ def observe(operator, repo, writes, read_files, *, recorded_archives=None, docs_
     if (registration.get("root_identity") != identity or
             registration.get("git_identity") != [git_info.st_dev, git_info.st_ino]):
         raise PolicyError("Registered TEST checkout directory identity changed")
-    before = checkout_header(root, identity)
-    inventory = repository_baseline(root, identity) if broad else None
-    relevant = inventory if broad else selected
-    staged = staged_index(root, relevant)
-    files = {name: inventory.get(name, {"sha256": "missing", "mode": None, "dirty": False})
-             for name in selected} if broad else baseline_files(root, identity, selected)
-    authority = instructions(root, identity, {"revision": before["head"], "paths": []}, relevant, current=True)
-    if docs_authority is None:
-        docs, _ = checkout_identity(docs_entry["root"], docs_entry["owner"], docs_entry["repository"])
-        docs_head = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
-        authority_revision = docs_head
+    with _timed(timings, "checkout_header_capture_seconds"):
+        before = checkout_header(root, identity)
+    if broad:
+        inventory, staged = repository_baseline(root, identity, include_staged=True, timings=timings)
     else:
-        authority_revision = docs_authority["revision"]
-        docs_head = verify_docs_pin(docs_entry["root"], docs_entry["owner"], docs_entry["repository"],
-                                    authority_revision, docs_authority["files"])
+        inventory = None
+        files, staged = baseline_files(root, identity, selected, include_staged=True, timings=timings)
+    relevant = inventory if broad else selected
+    if broad:
+        files = {name: inventory.get(name, {"sha256": "missing", "mode": None, "dirty": False})
+                 for name in selected}
+    authority = instructions(root, identity, {"revision": before["head"], "paths": []}, relevant,
+                             current=True, timings=timings)
+    if docs_authority is None:
+        with _timed(timings, "docs_revision_verification_seconds"):
+            docs, _ = checkout_identity(docs_entry["root"], docs_entry["owner"], docs_entry["repository"])
+            docs_head = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+            authority_revision = docs_head
+    else:
+        with _timed(timings, "docs_revision_verification_seconds"):
+            authority_revision = docs_authority["revision"]
+            docs_head = verify_docs_pin(docs_entry["root"], docs_entry["owner"], docs_entry["repository"],
+                                        authority_revision, docs_authority["files"])
     day = datetime.now(ZoneInfo("Europe/London")).date().isoformat()
     recorded_archives = recorded_archives or {}
     if set(recorded_archives) - set(writes):
         raise PolicyError("Recorded archive scope differs from the selected TEST files")
     archives = {}
-    for name in writes:
-        if archive_eligible(Path(name), repo) or website_archive_workflow(name, repo) or name in recorded_archives:
-            selected_day = recorded_archives.get(name, {}).get("date_london", day)
-            try:
-                if date.fromisoformat(selected_day).isoformat() != selected_day:
-                    raise ValueError()
-            except (TypeError, ValueError):
-                raise PolicyError("Recorded archive date is invalid") from None
-            body, mode = read_at(root, archive_relative(name, repo, selected_day), identity=identity)
-            archives[name] = {"sha256": content_digest(body), "mode": mode}
-    if checkout_header(root, identity) != before:
+    with _timed(timings, "archive_evidence_reads_seconds"):
+        for name in writes:
+            if archive_eligible(Path(name), repo) or website_archive_workflow(name, repo) or name in recorded_archives:
+                selected_day = recorded_archives.get(name, {}).get("date_london", day)
+                try:
+                    if date.fromisoformat(selected_day).isoformat() != selected_day:
+                        raise ValueError()
+                except (TypeError, ValueError):
+                    raise PolicyError("Recorded archive date is invalid") from None
+                body, mode = read_at(root, archive_relative(name, repo, selected_day), identity=identity)
+                archives[name] = {"sha256": content_digest(body), "mode": mode}
+    with _timed(timings, "checkout_header_recheck_seconds"):
+        after = checkout_header(root, identity)
+    if after != before:
         raise PolicyError("Shared checkout changed during logical baseline observation")
     result = {"repository": repo, "head": before["head"], "head_ref": before["head_ref"],
               "files": files, "staged": {name: [mode.decode(), oid.decode()]
@@ -157,45 +199,55 @@ def compare(left, right):
             "left_digest": left.get("digest"), "right_digest": right.get("digest")}
 
 
-def recorded_result(store, run):
+def recorded_result(store, run, *, timings=None):
     """Bind handover to the Pro's durable broker result, not two later observations."""
     direct = run["manifest"]["direct_checkout"]
-    rows = store.rows("SELECT path,expected,pending,mode FROM snapshots WHERE run=?", run["id"])
+    with checkout_lock(Path(direct["root"]), shared=True):
+        return _recorded_result_locked(store, run, timings=timings)
+
+
+def _recorded_result_locked(store, run, *, timings=None):
+    """Build handover identities while the registered checkout has a shared reservation."""
+    direct = run["manifest"]["direct_checkout"]
+    with _timed(timings, "recorded_snapshot_query_seconds"):
+        rows = store.rows("SELECT path,expected,pending,mode FROM snapshots WHERE run=?", run["id"])
     broad = direct.get("source_mode") == "repository"
     if any(row["pending"] is not None or not broad and row["path"] not in direct["files"] for row in rows):
         raise PolicyError("Delegated source write remains unresolved")
     if len({row["path"] for row in rows}) != len(rows):
         raise PolicyError("Delegated result has multiple source snapshots for one path")
-    validate_checkout(run, snapshots=rows)
-    snapshots = {row["path"]: row for row in rows}
-    files = {}
-    for name in (snapshots if broad else direct["files"]):
-        pin = direct["files"].get(name, {"sha256": "missing", "mode": None, "dirty": False})
-        row = snapshots.get(name)
-        digest = row["expected"] if row else pin["sha256"]
-        files[name] = {"sha256": digest,
-                       "mode": None if digest == "missing" else (row["mode"] or 0o600) if row else pin["mode"]}
+    validate_checkout(run, snapshots=rows, timings=timings)
+    with _timed(timings, "recorded_source_identity_assembly_seconds"):
+        snapshots = {row["path"]: row for row in rows}
+        files = {}
+        for name in (snapshots if broad else direct["files"]):
+            pin = direct["files"].get(name, {"sha256": "missing", "mode": None, "dirty": False})
+            row = snapshots.get(name)
+            digest = row["expected"] if row else pin["sha256"]
+            files[name] = {"sha256": digest,
+                           "mode": None if digest == "missing" else (row["mode"] or 0o600) if row else pin["mode"]}
     archives = {}
-    for item in store.rows("SELECT message FROM events WHERE run=? AND kind='direct_archive' ORDER BY id", run["id"]):
-        receipt = json.loads(item["message"])
-        name = receipt.get("path")
-        if (name not in direct["files"] and not broad or
-                receipt.get("status") not in ("created", "reused", "exempt")):
-            raise PolicyError("Recorded delegated archive outcome is incomplete")
-        if receipt["status"] == "exempt":
-            continue
-        day = receipt.get("date_london")
-        if (not isinstance(day, str) or date.fromisoformat(day).isoformat() != day or
-                receipt.get("archive") != str(archive_relative(name, run["manifest"]["tasks"][0]["repo"], day))):
-            raise PolicyError("Recorded delegated archive path is invalid")
-        digest = receipt.get("archive_sha256")
-        if not isinstance(digest, str) or len(digest) != 64:
-            raise PolicyError("Recorded delegated archive identity is incomplete")
-        prior = archives.get(name)
-        if prior and prior["sha256"] != digest:
-            raise PolicyError("Recorded delegated first-copy archive identities conflict")
-        archives[name] = {"date_london": day, "sha256": digest,
-                          "first_copy_evidence": receipt.get("first_copy_evidence", "unknown")}
+    with _timed(timings, "recorded_archive_receipt_recovery_seconds"):
+        for item in store.rows("SELECT message FROM events WHERE run=? AND kind='direct_archive' ORDER BY id", run["id"]):
+            receipt = json.loads(item["message"])
+            name = receipt.get("path")
+            if (name not in direct["files"] and not broad or
+                    receipt.get("status") not in ("created", "reused", "exempt")):
+                raise PolicyError("Recorded delegated archive outcome is incomplete")
+            if receipt["status"] == "exempt":
+                continue
+            day = receipt.get("date_london")
+            if (not isinstance(day, str) or date.fromisoformat(day).isoformat() != day or
+                    receipt.get("archive") != str(archive_relative(name, run["manifest"]["tasks"][0]["repo"], day))):
+                raise PolicyError("Recorded delegated archive path is invalid")
+            digest = receipt.get("archive_sha256")
+            if not isinstance(digest, str) or len(digest) != 64:
+                raise PolicyError("Recorded delegated archive identity is incomplete")
+            prior = archives.get(name)
+            if prior and prior["sha256"] != digest:
+                raise PolicyError("Recorded delegated first-copy archive identities conflict")
+            archives[name] = {"date_london": day, "sha256": digest,
+                              "first_copy_evidence": receipt.get("first_copy_evidence", "unknown")}
     repo = run["manifest"]["tasks"][0]["repo"]
     for name in (snapshots if broad else direct["files"]):
         pin = direct["files"].get(name, {"sha256": "missing"})

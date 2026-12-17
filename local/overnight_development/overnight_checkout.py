@@ -27,6 +27,18 @@ GIT_METADATA_ARG_BYTES = 48_000
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
+@contextmanager
+def _timed(timings, name):
+    if timings is None:
+        yield
+        return
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[name] = round(timings.get(name, 0.0) + time.monotonic() - started, 6)
+
+
 def source_path(value, *, write=False):
     path = relative(value)
     if any(ord(ch) < 32 or ch in ":*?[]\\" for ch in value) or contains_secret(value):
@@ -185,9 +197,10 @@ def checkout_identity(root, owner, repository):
     return path, [info.st_dev, info.st_ino]
 
 
-def checkout_lock(path):
+def checkout_lock(path, *, shared=False, observer=None):
     directory = private_dir(Path.home() / ".local/state/uk-aq-overnight-checkout-locks")
-    return lock(directory / (fingerprint(str(path)) + ".lock"))
+    return lock(directory / (fingerprint(str(path)) + ".lock"), shared=shared, observer=observer,
+                reservation_kind="checkout")
 
 
 def checkout_header(root, identity):
@@ -216,8 +229,9 @@ def checkout_header(root, identity):
     return {"head": head, "head_ref": branch or None, "index": fingerprint([content_digest(index_data), content_digest(shared_data)])}
 
 
-def instructions(root, identity, review, scope, *, archive=False, current=False):
-    revision = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip() if current else review["revision"]
+def instructions(root, identity, review, scope, *, archive=False, current=False, timings=None):
+    with _timed(timings, "instruction_revision_lookup_seconds"):
+        revision = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip() if current else review["revision"]
     if not REVISION.fullmatch(revision):
         raise PolicyError("Pin the reviewed local instruction revision")
     selected = {"AGENTS.md"}
@@ -232,111 +246,142 @@ def instructions(root, identity, review, scope, *, archive=False, current=False)
             applicable.update(str(directory / filename) for filename in ("AGENTS.md", "AGENTS.override.md"))
     if current:
         selected = set()
-        for batch in metadata_batches(sorted(applicable)):
-            records = git(root, "ls-tree", "-rz", revision, "--", *batch)
-            selected.update(record.split(b"\t", 1)[1].decode()
-                            for record in records.split(b"\0") if record)
+        with _timed(timings, "instruction_tree_lookup_seconds"):
+            for batch in metadata_batches(sorted(applicable)):
+                records = git(root, "ls-tree", "-rz", revision, "--", *batch)
+                selected.update(record.split(b"\t", 1)[1].decode()
+                                for record in records.split(b"\0") if record)
         if "AGENTS.md" not in selected:
             raise PolicyError("The current committed AGENTS authority is missing")
     result = {}
-    for name in sorted(selected | applicable):
-        path = relative(name)
-        body, _ = read_at(root, path, identity=identity)
-        if body is None:
-            if name in selected:
-                raise PolicyError("A reviewed local instruction file is missing")
-            continue
-        if name not in selected:
-            raise PolicyError("Review the applicable local AGENTS files before granting this scope")
-        screened_source(body)
-        if body != git(root, "show", f"{revision}:{name}", limit=MAX_FILE):
-            raise PolicyError("Local AGENTS instructions differ from the operator-reviewed revision")
-        if name == "AGENTS.md" and not archive and AUTHORITY_MARKER.encode() not in body.splitlines():
-            raise PolicyError("The repository has no reviewed controller-managed implementation opt-in")
-        result[name] = content_digest(body)
+    with _timed(timings, "instruction_source_and_blob_verification_seconds"):
+        for name in sorted(selected | applicable):
+            path = relative(name)
+            body, _ = read_at(root, path, identity=identity)
+            if body is None:
+                if name in selected:
+                    raise PolicyError("A reviewed local instruction file is missing")
+                continue
+            if name not in selected:
+                raise PolicyError("Review the applicable local AGENTS files before granting this scope")
+            screened_source(body)
+            if body != git(root, "show", f"{revision}:{name}", limit=MAX_FILE):
+                raise PolicyError("Local AGENTS instructions differ from the operator-reviewed revision")
+            if name == "AGENTS.md" and not archive and AUTHORITY_MARKER.encode() not in body.splitlines():
+                raise PolicyError("The repository has no reviewed controller-managed implementation opt-in")
+            result[name] = content_digest(body)
     return result
 
 
-def blob_index(root, paths):
+def blob_index(root, paths, *, timings=None):
     if not paths:
         return {}, {}
     head = {}
-    for record in git(root, "ls-tree", "-rz", "HEAD", "--", *paths).split(b"\0"):
-        if record:
-            meta, name = record.split(b"\t", 1)
-            head[name.decode()] = (meta.split()[0], meta.split()[2])
-    return head, staged_index(root, paths)
-
-
-def staged_index(root, paths):
-    """Read logical staged identities without an unnecessary HEAD tree query."""
-    index = {}
-    for batch in metadata_batches(paths):
-        for record in git(root, "ls-files", "--stage", "-z", "--", *batch).split(b"\0"):
+    with _timed(timings, "head_tree_lookup_seconds"):
+        for record in git(root, "ls-tree", "-rz", "HEAD", "--", *paths).split(b"\0"):
             if record:
                 meta, name = record.split(b"\t", 1)
-                mode, object_id, stage = meta.split()
-                if stage != b"0":
-                    raise PolicyError("Conflicted index paths are outside delegated scope")
-                index[name.decode()] = (mode, object_id)
+                head[name.decode()] = (meta.split()[0], meta.split()[2])
+    return head, staged_index(root, paths, timings=timings)
+
+
+def staged_index(root, paths, *, timings=None):
+    """Read logical staged identities without an unnecessary HEAD tree query."""
+    index = {}
+    with _timed(timings, "staged_index_lookup_seconds"):
+        for batch in metadata_batches(paths):
+            if timings is not None:
+                timings["staged_index_batches"] = timings.get("staged_index_batches", 0) + 1
+            for record in git(root, "ls-files", "--stage", "-z", "--", *batch).split(b"\0"):
+                if record:
+                    meta, name = record.split(b"\t", 1)
+                    mode, object_id, stage = meta.split()
+                    if stage != b"0":
+                        raise PolicyError("Conflicted index paths are outside delegated scope")
+                    index[name.decode()] = (mode, object_id)
     return index
 
 
-def baseline_files(root, identity, paths, *, skip_unreadable=False, algorithm=None):
-    heads, indexed = blob_index(root, paths)
-    if paths and git(root, "check-ignore", "--", *paths, missing=True):
-        raise PolicyError("An ignored local file is outside the approved source boundary")
+def baseline_files(root, identity, paths, *, skip_unreadable=False, algorithm=None,
+                   include_staged=False, timings=None):
+    heads, indexed = blob_index(root, paths, timings=timings)
+    if paths:
+        with _timed(timings, "ignore_rule_verification_seconds"):
+            if git(root, "check-ignore", "--", *paths, missing=True):
+                raise PolicyError("An ignored local file is outside the approved source boundary")
     if algorithm is None:
-        algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
+        with _timed(timings, "git_object_format_lookup_seconds"):
+            algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
     if algorithm not in ("sha1", "sha256"):
         raise PolicyError("Unsupported Git object format")
     result = {}
-    for name in paths:
-        try:
-            body, mode = read_at(root, relative(name), identity=identity)
-            screened_source(body)
-        except UnicodeError:
-            if skip_unreadable:
-                continue
-            raise
-        except PolicyError as exc:
-            if skip_unreadable and str(exc) in ("Expected a small regular file without links",
-                                                  "Probable credential in scoped source"):
-                continue
-            raise
-        except OSError:
-            if skip_unreadable and (root / name).is_symlink():
-                continue
-            raise
-        work = None if body is None else (
-            b"100755" if mode & 0o100 else b"100644",
-            hashlib.new(algorithm, f"blob {len(body)}\0".encode() + body).hexdigest().encode())
-        if name in indexed and indexed[name][0] not in (b"100755", b"100644"):
-            raise PolicyError("Git links or special paths are outside delegated scope")
-        result[name] = {"sha256": content_digest(body), "mode": mode,
-                        "dirty": heads.get(name) != indexed.get(name) or indexed.get(name) != work}
-    return result
+    if timings is not None:
+        timings["baseline_files_requested"] = timings.get("baseline_files_requested", 0) + len(paths)
+    with _timed(timings, "source_read_screen_and_hash_seconds"):
+        for name in paths:
+            try:
+                body, mode = read_at(root, relative(name), identity=identity)
+                screened_source(body)
+            except UnicodeError:
+                if skip_unreadable:
+                    continue
+                raise
+            except PolicyError as exc:
+                if skip_unreadable and str(exc) in ("Expected a small regular file without links",
+                                                      "Probable credential in scoped source"):
+                    continue
+                raise
+            except OSError:
+                if skip_unreadable and (root / name).is_symlink():
+                    continue
+                raise
+            work = None if body is None else (
+                b"100755" if mode & 0o100 else b"100644",
+                hashlib.new(algorithm, f"blob {len(body)}\0".encode() + body).hexdigest().encode())
+            if name in indexed and indexed[name][0] not in (b"100755", b"100644"):
+                raise PolicyError("Git links or special paths are outside delegated scope")
+            result[name] = {"sha256": content_digest(body), "mode": mode,
+                            "dirty": heads.get(name) != indexed.get(name) or indexed.get(name) != work}
+    if timings is not None:
+        timings["baseline_files_recorded"] = timings.get("baseline_files_recorded", 0) + len(result)
+    return (result, indexed) if include_staged else result
 
 
-def repository_baseline(root, identity):
+def repository_baseline(root, identity, *, include_staged=False, timings=None):
     """Screen ordinary tracked/untracked source without disclosing file bodies."""
     names = []
-    for raw in git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-                   limit=16_000_000).split(b"\0"):
-        if not raw:
-            continue
-        try:
-            name = raw.decode("utf-8")
-            source_path(name, write=True)
-        except (UnicodeError, PolicyError):
-            continue
-        names.append(name)
-    names = sorted(set(names))
+    with _timed(timings, "repository_git_inventory_seconds"):
+        inventory = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                        limit=16_000_000)
+    with _timed(timings, "repository_inventory_path_filtering_seconds"):
+        for raw in inventory.split(b"\0"):
+            if not raw:
+                continue
+            try:
+                name = raw.decode("utf-8")
+                source_path(name, write=True)
+            except (UnicodeError, PolicyError):
+                continue
+            names.append(name)
+        names = sorted(set(names))
+    if timings is not None:
+        timings["repository_inventory_paths"] = timings.get("repository_inventory_paths", 0) + len(names)
     result = {}
-    algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
+    staged = {}
+    with _timed(timings, "git_object_format_lookup_seconds"):
+        algorithm = git(root, "rev-parse", "--show-object-format").decode().strip()
     for batch in metadata_batches(names):
-        result.update(baseline_files(root, identity, batch, skip_unreadable=True,
-                                     algorithm=algorithm))
+        if include_staged:
+            part, part_staged = baseline_files(root, identity, batch, skip_unreadable=True, algorithm=algorithm,
+                                               include_staged=True, timings=timings)
+            staged.update(part_staged)
+        else:
+            part = baseline_files(root, identity, batch, skip_unreadable=True, algorithm=algorithm,
+                                  timings=timings)
+        result.update(part)
+    if include_staged:
+        staged = {name: item for name, item in staged.items() if name in result}
+        return result, staged
     return result
 
 
@@ -370,7 +415,7 @@ def register(catalogue, config, repo):
     return entry, local, *identity
 
 
-def prepare_checkout(catalogue, config, repo, request):
+def prepare_checkout(catalogue, config, repo, request, *, timings=None):
     entry, local, path, identity = register(catalogue, config, repo)
     broad = entry["policy"].get("source_mode") == "repository"
     if broad:
@@ -392,9 +437,11 @@ def prepare_checkout(catalogue, config, repo, request):
     review = entry["review"]
     with checkout_lock(path):
         header = checkout_header(path, identity)
-        baseline = repository_baseline(path, identity) if broad else baseline_files(path, identity, reads)
-        applicable = instructions(path, identity, review, baseline if broad else reads, current=True)
-        staged_entries = staged_index(path, baseline if broad else reads)
+        if broad:
+            baseline, staged_entries = repository_baseline(path, identity, include_staged=True, timings=timings)
+        else:
+            baseline, staged_entries = baseline_files(path, identity, reads, include_staged=True, timings=timings)
+        applicable = instructions(path, identity, review, baseline if broad else reads, current=True, timings=timings)
         if checkout_header(path, identity) != header:
             raise PolicyError("Checkout changed during baseline review")
         if not broad and {name for name, item in baseline.items() if item["dirty"]} != set(dirty):
@@ -472,27 +519,29 @@ def verify_docs_pin(root, owner, repository, revision, hashes, *, identity=None,
     return head
 
 
-def validate_checkout(run, *, snapshots=(), initial_admission=False):
+def validate_checkout(run, *, snapshots=(), initial_admission=False, timings=None):
     manifest, config = run["manifest"], run["config"]
     direct = manifest["direct_checkout"]
     broad = direct.get("source_mode") == "repository"
     repo = manifest["tasks"][0]["repo"]
     root, identity = checkout_identity(direct["root"], config["test_owner"],
                                        direct.get("registered_repository", actual_repository(repo)))
-    header = checkout_header(root, identity)
+    with _timed(timings, "checkout_identity_and_header_seconds"):
+        header = checkout_header(root, identity)
     changed = (header != {key: direct[key] for key in ("head", "head_ref", "index")}
                if "staged" not in direct else
                any(header[key] != direct[key] for key in (("head", "head_ref", "index") if broad else ("head", "head_ref"))))
     if identity != direct["identity"] or changed:
         raise PolicyError("Approved checkout HEAD or index drifted")
-    if "staged" in direct:
-        current_staged = staged_index(root, direct["files"])
+    if "staged" in direct and not broad:
+        current_staged = staged_index(root, direct["files"], timings=timings)
         staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in current_staged.items()}
         if staged != direct["staged"]:
             raise PolicyError("Scoped staged entries changed")
     review = {"revision": direct["instruction_revision"], "paths": list(direct["instructions"])}
-    if instructions(root, identity, review, direct["files"]) != direct["instructions"]:
-        raise PolicyError("Pinned local instructions changed")
+    if not broad:
+        if instructions(root, identity, review, direct["files"], timings=timings) != direct["instructions"]:
+            raise PolicyError("Pinned local instructions changed")
     if "docs_revision" in direct:
         if manifest.get("docs_revision") != direct["docs_revision"]:
             raise PolicyError("Recorded System Docs revision differs from the direct job authority")
@@ -502,10 +551,15 @@ def validate_checkout(run, *, snapshots=(), initial_admission=False):
     owned = {row["path"]: row for row in snapshots}
     current = {}
     if broad:
-        current = repository_baseline(root, identity)
+        current, current_staged = repository_baseline(root, identity, include_staged=True, timings=timings)
+        current_staged = {name: value for name, value in current_staged.items() if name in direct["files"]}
+        staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in current_staged.items()}
+        if "staged" in direct and staged != direct["staged"]:
+            raise PolicyError("Scoped staged entries changed")
         if set(current) - set(direct["files"]) - set(owned):
             raise PolicyError("Unexpected new ordinary source in the delegated checkout")
-        applicable = instructions(root, identity, review, set(direct["files"]) | set(owned), current=True)
+        applicable = instructions(root, identity, review, set(direct["files"]) | set(owned),
+                                  current=True, timings=timings)
         if applicable != direct["instructions"]:
             raise PolicyError("Applicable repository instructions changed during delegated development")
     def observed(name):
@@ -626,7 +680,7 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
     if set(required) & set(exempt):
         raise PolicyError("Archive overrides must be disjoint")
     rows = []
-    with checkout_lock(root):
+    with checkout_lock(root, shared=action in ("status", "verify")):
         if source is not None:
             source.validate()
         for name in paths:

@@ -22,7 +22,7 @@ from overnight_policy import (
     LOCAL_PINNED_BASELINE, MANAGER_REVIEWED, PolicyError, REVISION, WINDOWS, allows_baseline_advance, canonical, clean, contains_secret, controller_fingerprint,
     deadline, eligible_local_baselines, file_hash, fingerprint, integer, is_within, keys, overnight_auth_home, outside_sync,
     private_dir, private_file, reasoning_effort, slug, start_epoch, text, usage_available, usage_stop,
-    utc, validate_manifest,
+    registered_repository, utc, validate_manifest,
 )
 from overnight_proposals import (
     authorise, capability_fingerprint, catalogue_review, compile_manifest, resolve_catalogue, reviewed_instruction_pins,
@@ -253,7 +253,7 @@ def reviewed_handoff(entry):
     return body
 
 
-def compile_request(catalogue, request, ident):
+def compile_request(catalogue, request, ident, *, test_owner=None, repository_aliases=None):
     keys(request, ("objectives", "deadline"),
          ("reserves", "instructions", "reasoning_effort", "start_at", "exhaustion_policy", "follow_up_templates",
           "profile", "model", "speed", "baseline_revision", "docs_revision", "buffers", "usage_phase",
@@ -344,7 +344,10 @@ def compile_request(catalogue, request, ident):
         task["objective"] = text("\n\n".join(instructions), "objective")
         if contains_secret(canonical(task)):
             raise PolicyError("Objective text contains credential-like material")
-        repo = slug(task["repo"])
+        repo = (registered_repository(task["repo"], catalogue["repositories"], test_owner,
+                                      aliases=repository_aliases) if test_owner is not None else
+                slug(task["repo"]))
+        task["repo"] = repo
         if repo not in catalogue["repositories"]:
             raise PolicyError("Select a reviewed repository profile")
         git = names(profile.get("git", []), 5, "Git permission")
@@ -524,6 +527,7 @@ def requires_evidence(manifest):
 def prepare_run(store, operator, request, *, manager_client=None, remote_baseline=None,
                 remote_request_id=None, manager_transport=None):
     with record_invocation(store.root, "prepare-run") as (log, directory, progress):
+        delegation_timings = log.setdefault("delegation_timings", {})
         config, catalogue = operator.controller_config(), operator.catalogue()
         catalogue_overnight = catalogue["defaults"]["mode"] == "overnight"
         profile = request.get("profile", "overnight" if catalogue_overnight else None)
@@ -543,16 +547,19 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             if manager_client is not None:
                 with daytime_executor_slot(store):
                     pass
-        config, catalogue = resolve_catalogue(store, config, catalogue, cache=needs_git or daytime)
+        config, catalogue, repository_aliases = resolve_catalogue(
+            store, config, catalogue, cache=needs_git or daytime, return_aliases=True)
         ident = uuid4().hex
         log["stage"] = "validating_request"
-        compiled = compile_request(catalogue, request, ident)
+        compiled = compile_request(catalogue, request, ident, test_owner=config["test_owner"],
+                                   repository_aliases=repository_aliases)
         options = {}
         if daytime:
             repo = compiled["tasks"][0]["repo"]
             if remote_baseline is not None:
                 from overnight_delegation_baseline import compare, observe
-                local_baseline = observe(operator, repo, request.get("files", []), request.get("read_files", []))
+                local_baseline = observe(operator, repo, request.get("files", []), request.get("read_files", []),
+                                         timings=delegation_timings)
                 if compare(remote_baseline, local_baseline)["status"] != "matched":
                     raise PolicyError("Air and Pro scoped TEST checkout baselines differ")
                 options["air_baseline"] = remote_baseline
@@ -560,7 +567,8 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                     raise PolicyError("Bind the remote preparation to one stable request identity")
                 options["delegation_request_id"] = remote_request_id
             progress("Reviewing the bounded TEST working-tree and index baseline")
-            direct, reads, writes = prepare_checkout(catalogue, config, repo, request)
+            direct, reads, writes = prepare_checkout(catalogue, config, repo, request,
+                                                     timings=delegation_timings)
             options["direct_checkout"] = direct
             if queries:
                 options["daytime_evidence_queries"] = queries
@@ -653,7 +661,8 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                 if task["repo"] not in historical[name]["repositories"]:
                     historical[name]["repositories"].append(task["repo"])
         manifest = compile_manifest(config, catalogue, compiled, store.root, provisional=needs_git,
-                                    prepared={**options, "historical_findings": historical})
+                                    prepared={**options, "historical_findings": historical},
+                                    repository_aliases=repository_aliases)
         management_window(operator, manifest, time.time())
         until = deadline(manifest["deadline"])
         if manifest["usage"]["mode"] != "required" or until > time.time() + 7 * 86400:
@@ -679,7 +688,13 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                     raise PolicyError(f"Pin the operator-reviewed instruction revision for {name}")
                 progress(f"Synchronising reviewed TEST repository {name}")
                 with git.repository_cache(name) as cache:
-                    main = repository_baseline(git, name, spec, allow_advance=allow_advance)
+                    started = time.monotonic()
+                    try:
+                        main = repository_baseline(git, name, spec, allow_advance=allow_advance)
+                    finally:
+                        delegation_timings["remote_repository_baseline_seconds"] = round(
+                            delegation_timings.get("remote_repository_baseline_seconds", 0.0) +
+                            time.monotonic() - started, 6)
                     pinned = spec.get("baseline_revision", main)
                     progress(f"{name}: reviewed baseline {pinned}; observed TEST main {main}")
                     synchronise_baseline(git, cache, name, main, pinned, progress=progress)
@@ -982,6 +997,7 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
     policy_context = active(store, operator) if automatic_client is not None else nullcontext((None, None))
     with (record_invocation(store.root, "launch-run") as (log, _, progress),
           lock(store.root / "initial-launch.lock"), policy_context as (standing, boundary)):
+        delegation_timings = log.setdefault("delegation_timings", {})
         row, config, manifest = exact_proposal(store, ident, digest)
         until = deadline(manifest["deadline"])
         if until <= time.time():
@@ -999,7 +1015,8 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 broad = direct.get("source_mode") == "repository"
                 writes = [] if broad else manifest["repos"][manifest["tasks"][0]["repo"]]["write"]
                 reads = [] if broad else sorted(set(direct["files"]) - set(writes))
-                observed = observe(operator, manifest["tasks"][0]["repo"], writes, reads)
+                observed = observe(operator, manifest["tasks"][0]["repo"], writes, reads,
+                                   timings=delegation_timings)
                 if compare(remote_baseline, observed)["status"] != "matched":
                     raise PolicyError("Air and Pro scoped TEST checkout baselines differ at admission")
         elif daytime:
@@ -1049,7 +1066,9 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 if competing:
                     raise PolicyError("Another active local daytime job has this TEST checkout")
                 with checkout_lock(Path(manifest["direct_checkout"]["root"])):
-                    validate_checkout({"manifest": manifest, "config": config}, initial_admission=True)
+                    validate_checkout({"manifest": manifest, "config": config}, initial_admission=True,
+                                      timings=delegation_timings)
+                log["delegation_timings"] = dict(delegation_timings)
             if manifest["mode"] == "overnight":
                 log["git_cache"] = []
                 log["observed_main"] = recheck_sources(store, config, manifest, until, progress=progress,
@@ -1131,6 +1150,9 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
         except (OSError, ValueError, sqlite3.Error) as exc:
             result.update(oscar_binding="failed", oscar_error=clean(exc, 250))
         log.update(result)
+        if automatic_client is not None and delegation_timings:
+            result["performance"] = {"delegation_timings": dict(delegation_timings)}
+            log["performance"] = result["performance"]
         return result
 
 

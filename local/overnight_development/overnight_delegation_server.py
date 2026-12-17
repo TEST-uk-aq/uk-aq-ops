@@ -73,6 +73,7 @@ def dispatch(store, binding, method, arguments):
                             automatic_client=binding.client, remote_baseline=arguments.get("baseline"), manager_transport=binding.transport)
         return {"job": job, "approval_mode": "automatic_bounded", **result}
     if method == "handover":
+        delegation_timings = {}
         job = arguments.get("job")
         row = binding.job(store, job)
         if not row["run"]:
@@ -83,14 +84,15 @@ def dispatch(store, binding, method, arguments):
         run = store.run(row["run"])
         manifest = run["manifest"]
         repo = manifest["tasks"][0]["repo"]
-        recorded = recorded_result(store, run)
+        recorded = recorded_result(store, run, timings=delegation_timings)
         broad = manifest["direct_checkout"].get("source_mode") == "repository"
         writes = list(recorded["files"]) if broad else manifest["repos"][repo]["write"]
         reads = [] if broad else sorted(set(manifest["direct_checkout"]["files"]) - set(writes))
         baseline = observe(operator, repo, writes, reads, recorded_archives=recorded["archives"],
                            docs_authority=recorded.get("docs_authority"),
                            source_mode="repository" if broad else "exact_files", result_scope=broad,
-                           read_scope=manifest["repos"][repo]["read"], write_scope=manifest["repos"][repo]["write"])
+                           read_scope=manifest["repos"][repo]["read"], write_scope=manifest["repos"][repo]["write"],
+                           timings=delegation_timings)
         verify_recorded_observation(recorded, baseline)
         if broad:
             page = arguments.get("page", 1)
@@ -117,13 +119,15 @@ def dispatch(store, binding, method, arguments):
                     "page": page, "next_page": page + 1 if first + 10 < len(names) else None,
                     "total_files": len(names),
                     "report": {"source_mode": "repository", "changed_files": len(names),
-                               "archives": len(recorded["archives"])}}
+                               "archives": len(recorded["archives"])},
+                    "performance": {"delegation_timings": delegation_timings}}
         return {"job": job, "run": row["run"], "repository": repo,
                 "read_scope": manifest["repos"][repo]["read"],
                 "write_scope": manifest["repos"][repo]["write"],
                 "write_paths": writes, "read_paths": reads, "baseline": baseline,
                 "recorded_result": recorded,
-                "report": direct_report(store, row["run"])}
+                "report": direct_report(store, row["run"]),
+                "performance": {"delegation_timings": delegation_timings}}
     return binding.call(method, arguments)
 
 

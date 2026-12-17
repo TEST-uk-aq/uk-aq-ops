@@ -10,7 +10,8 @@ from uuid import uuid4
 from overnight_isolation import capture, minimal_env
 from overnight_policy import (LONDON, PolicyError, REVISION, SHARED_FINDINGS, SHARED_FINDINGS_SCOPE,
                               SINGLE_OBJECTIVE_FINDINGS_SCOPE, canonical, deadline,
-                              file_hash, fingerprint, keys, load_json, private_file, relative, slug, start_epoch, utc,
+                              file_hash, fingerprint, keys, load_json, private_file, registered_repository,
+                              relative, reviewed_repository_aliases, slug, start_epoch, utc,
                               validate_config, validate_manifest)
 from overnight_state import lock, write_atomic
 
@@ -76,30 +77,39 @@ def catalogue_review(config, catalogue, root, *, cache=False):
     return catalogue
 
 
-def resolve_catalogue(store, config, catalogue, *, cache=False):
+def resolve_catalogue(store, config, catalogue, *, cache=False, return_aliases=False):
     config = validate_config(deepcopy(config), store.root, fill_tool_hashes=True)
     catalogue = deepcopy(catalogue)
+    toolbox = catalogue.get("toolbox", {})
+    resolved = toolbox.get("resolved_catalogue") if isinstance(toolbox, dict) else None
+    aliases = reviewed_repository_aliases(resolved, catalogue, config["test_owner"])
     # The local manager's standalone sources and promotion reviews convey no executor authority.
     catalogue.pop("toolbox", None)
     catalogue = catalogue_review(config, catalogue, store.root, cache=cache)
-    return config, catalogue
+    return (config, catalogue, aliases) if return_aliases else (config, catalogue)
 
 
 def propose(store, config, catalogue, request):
     if "start_at" in request:
         raise PolicyError("Use prepare-run for scheduled initial startup")
-    config, catalogue = resolve_catalogue(store, config, catalogue)
-    manifest = compile_manifest(config, catalogue, request, store.root)
+    config, catalogue, aliases = resolve_catalogue(store, config, catalogue, return_aliases=True)
+    manifest = compile_manifest(config, catalogue, request, store.root, repository_aliases=aliases)
     return save_proposal(store, config, catalogue, manifest)
 
 
-def compile_manifest(config, catalogue, request, root, *, provisional=False, prepared=None):
+def compile_manifest(config, catalogue, request, root, *, provisional=False, prepared=None, repository_aliases=None):
     keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort", "start_at",
                                              *(("templates",) if prepared is not None else ())))
     defaults = catalogue["defaults"]
     keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
          ("docs_revision", "deadline", "deadline_local", "reasoning_effort"))
-    manifest = {"version": 1, **deepcopy(defaults), "tasks": request["tasks"], "shared_findings": SHARED_FINDINGS}
+    tasks = deepcopy(request["tasks"])
+    if isinstance(tasks, list):
+        for task in tasks:
+            if isinstance(task, dict) and "repo" in task:
+                task["repo"] = registered_repository(task["repo"], catalogue["repositories"],
+                                                       config["test_owner"], aliases=repository_aliases)
+    manifest = {"version": 1, **deepcopy(defaults), "tasks": tasks, "shared_findings": SHARED_FINDINGS}
     if prepared is not None:
         manifest.update(prepared, templates=request["templates"])
     if "start_at" in request:
@@ -134,7 +144,11 @@ def compile_manifest(config, catalogue, request, root, *, provisional=False, pre
         raise PolicyError("Select named repository profiles")
     for name, selection in request["repositories"].items():
         keys(selection, (), ("branch", "git", "checks", "baseline_revision"))
-        entry = catalogue["repositories"].get(name)
+        repository = registered_repository(name, catalogue["repositories"], config["test_owner"],
+                                           aliases=repository_aliases)
+        if repository in manifest["repos"]:
+            raise PolicyError("Select each registered repository only once")
+        entry = catalogue["repositories"].get(repository)
         if not entry:
             raise PolicyError(f"Repository profile is unavailable: {name}")
         base = deepcopy(entry["policy"])
@@ -148,7 +162,7 @@ def compile_manifest(config, catalogue, request, root, *, provisional=False, pre
             base["branch"] = selection["branch"]
         if "baseline_revision" in selection:
             base["baseline_revision"] = selection["baseline_revision"]
-        manifest["repos"][name] = base
+        manifest["repos"][repository] = base
     requested_ops = request.get("operations", [])
     if not isinstance(requested_ops, list) or any(name not in catalogue["operations"] for name in requested_ops):
         raise PolicyError("Select approved operation names")

@@ -4,7 +4,11 @@ Use the local `uk-aq-luna` entry from [the private installation runbook](DAYTIME
 
 After operator review and activation of repository policy v2, the seven verified TEST application repositories use shared repository-wide ordinary source eligibility. The local toolbox discovers screened tracked and untracked ordinary source throughout each registered checkout; exact path arrays on individual calls remain bounded transfer selectors, not standing permission lists. `archive_ensure` retains its 40-path call bound and local `archive_enabled` requirement. It now recognises active website HTML/CSS, Dockerfiles and workflow YAML as code-like first-copy candidates under the same dated archive convention; documentation, tests, historical archives and generated content remain exempt. System Docs and LIVE evidence keep their separate read-only routes. Existing v1 registrations preserve their original scopes.
 
-For v2 unfiltered `repo_status`, `repo_changes` and `repo_compare`, `page` advances through screened source paths in ten-path batches; each response reports its source offset and next page. `repo_changes` with a daytime `job` also pages the complete baseline and newly written paths. Explicit `paths` requests retain their existing per-call limits and comparison behaviour. Coverage counts are per observed batch, so a page is not a claim that the whole repository was inspected in that call.
+For v2 unfiltered `repo_status`, `repo_changes` and `repo_compare`, `page` advances through screened source paths in ten-path batches; each response reports its source offset and next page. Discovery uses Git's tracked and ignore-aware untracked inventories. Exact per-file identities are read only for the selected page, and larger baseline, archive and handover operations retain their complete-evidence requirements. `repo_changes` with a daytime `job` also pages the complete baseline and newly written paths. Explicit `paths` requests retain their existing per-call limits and comparison behaviour. Coverage counts are per observed batch, so a page is not a claim that the whole repository was inspected in that call.
+
+Registered repository aliases accept the canonical ID and reviewed actual repository slug. When registration proves the mapping unique, the `TEST-` prefixed actual repository slug is also accepted. Toolbox and proposal/admission requests are canonicalized before evidence, reservation, proposal or receipt creation. Ambiguous and unregistered aliases fail closed. Add `"diagnostics": true` to a request for compact per-phase timings, Git subprocess counts and failure categories, lock wait and discovered/inspected/hashed/excluded/omitted file counts. Failed requests and timeouts include diagnostics automatically; ordinary success responses stay compact by default. A complete `archive_ensure` response remains `{"status":"done"}`.
+
+Compatible read-only checkout inspections use shared local advisory locks; archive creation/preparation and delegated writes keep exclusive locks. Reads of the same checkout and reads of different checkouts can proceed concurrently. Lock acquisition is nonblocking and reports `busy` on conflict, with a safe operation or job reference only when local evidence supports it. The locks apply only on this Mac: independent editors, Git commands and Dropbox activity remain covered by exact identity and drift checks, not by a distributed reservation. No operation retries automatically.
 
 ## Review the private catalogue
 
@@ -44,7 +48,7 @@ The following example is an excerpt to merge into the private catalogue. Replace
 }
 ```
 
-- Register explicit untracked files only where their exact contents are approved for inspection. Broad discovery is limited to safe tracked/index paths and these registered untracked files. Ignored, credential-bearing and protected paths are withheld.
+- Repository-wide discovery uses the reviewed source policy and filters generated, ignored, credential-bearing and protected paths before file inspection. Exact scoped requests remain bounded and follow the same path checks.
 - The `commits` list permits exact additional locally available TEST revision IDs. Current committed HEAD is also selectable. Git reads use the trusted macOS Command Line Tools or Xcode Git under the existing Seatbelt boundary.
 - List environment-independent templates explicitly under `templates`. Use `operational` for environment-owned settings. The scheduler jobs file is always excluded from promotion.
 - For named structural checks, `check_inputs` must equal the complete approved file set needed by that check, within the repo read scope. Use the existing pinned tool profiles for other approved executables and assets. Install the hash-pinned YAML parser with the private runtime for YAML template comparisons.
@@ -115,7 +119,7 @@ For CLI calls, use the `luna` wrapper from the installation guide. Pass a small 
 | `archive_status` | `archive-status` | Exact `repository` and `files`. |
 | `archive_prepare` | `archive-prepare` | Same scope, optionally `expected` SHA-256 values for known first pre-change bytes of dirty files. |
 | `archive_verify` | `archive-verify` | Same scope, with receipt-backed preservation reported independently of current equality. |
-| `repo_status` | `repo-status` | `repository`, optional exact `paths`, `inventory: true` and `page`. |
+| `repo_status` | `repo-status` | `repository`, optional exact `paths`, `inventory: true`, `page` and optional `diagnostics: true`. |
 | `repo_changes` | `repo-changes` | `repository` with `left` and `right`, or `stages: true`, or an exact approved `job` baseline. |
 | `file_compare` | `file-compare` | `left_repository`, `left`, `right` and explicit `pairs` of `old` and `new`. Use `diff: true` for one pair. |
 | `repo_compare` | `repo-compare` | `left_repository`, endpoints and optional `right_repository` or registered `live_source`. |

@@ -268,7 +268,7 @@ def inspect_test(ident, spec, local, policy, state):
         return inspect_docs(ident, spec, root, git)
     validate_scopes(root, spec["read"])
     git = LocalGit(str(root), state, spec["owner"], spec["repository"], lambda: None)
-    with checkout_lock(git.root):
+    with checkout_lock(git.root, shared=True):
         return inspect_checkout(ident, spec, root, git)
 
 

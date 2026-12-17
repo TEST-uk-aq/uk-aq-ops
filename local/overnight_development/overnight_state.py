@@ -1180,14 +1180,29 @@ class Store:
 class LockBusy(PolicyError):
     """Another controller currently holds a local execution lock."""
 
+    def __init__(self, message, *, wait_seconds=0.0, requested_mode="exclusive", reservation_kind="controller"):
+        super().__init__(message)
+        self.wait_seconds = max(0.0, float(wait_seconds))
+        self.requested_mode = requested_mode
+        self.reservation_kind = reservation_kind
+
 
 @contextmanager
-def lock(path):
+def lock(path, *, shared=False, observer=None, reservation_kind="controller"):
+    started = time.monotonic()
+    mode = "shared" if shared else "exclusive"
     with path.open("a") as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise LockBusy(f"Another controller owns {path.name}") from None
+            elapsed = time.monotonic() - started
+            if observer:
+                observer(elapsed, False, mode)
+            raise LockBusy("Another local controller operation holds the reservation", wait_seconds=elapsed,
+                           requested_mode=mode, reservation_kind=reservation_kind) from None
+        elapsed = time.monotonic() - started
+        if observer:
+            observer(elapsed, True, mode)
         yield
 
 

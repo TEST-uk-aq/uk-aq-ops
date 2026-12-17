@@ -4,6 +4,7 @@ The Air computes local evidence before sending. A route is chosen before any
 request bytes are dispatched; a dropped response is ambiguous and never
 causes a replay on the fallback route.
 """
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import subprocess
 import time
 
 from overnight_delegation_baseline import compare, observe, verify_recorded_observation
-from overnight_policy import PolicyError, fingerprint
+from overnight_policy import PolicyError, fingerprint, registered_repository
 from overnight_preparation import read_object
 
 
@@ -22,6 +23,18 @@ MAX_FRAME = 64000
 READBACK = {"job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window",
             "daytime_policy_status", "prepare_receipt", "handover"}
 REMOTE = READBACK | {"prepare_daytime", "automatic_admit"}
+
+
+def merge_performance(target, result):
+    if not isinstance(result, dict):
+        return
+    performance = result.get("performance")
+    phases = performance.get("delegation_timings") if isinstance(performance, dict) else None
+    if not isinstance(phases, dict):
+        return
+    for name, value in phases.items():
+        if isinstance(name, str) and isinstance(value, (int, float)) and not isinstance(value, bool):
+            target[name] = target.get(name, 0) + value
 
 
 class FrameError(PolicyError):
@@ -138,26 +151,46 @@ class DelegationClient:
             process.wait(timeout=2)
 
     def prepare(self, request, persist=None):
+        request = self.canonical_task_request(request)
         task = request["objectives"][0]["free_form"]["task"]
-        baseline = observe(self.operator, task["repo"], request.get("files", []), request.get("read_files", []))
+        timings = {}
+        baseline = observe(self.operator, task["repo"], request.get("files", []), request.get("read_files", []),
+                           timings=timings)
         request_id = fingerprint([request, baseline, self.config["client"]])
         if persist is not None:
             persist(request_id, request)
         try:
-            return self.call("prepare_daytime", {"request": request, "baseline": baseline,
-                                                 "request_id": request_id})
+            result = self.call("prepare_daytime", {"request": request, "baseline": baseline,
+                                                    "request_id": request_id})
+            prior_performance = result.get("performance")
+            if not isinstance(prior_performance, dict):
+                prior_performance = {}
+            result["performance"] = {**prior_performance, "air_baseline_timings": timings}
+            return result
         except PolicyError as error:
             if "ambiguous" in str(error):
                 raise PolicyError("Preparation response uncertain; use prepare_receipt for " + request_id) from None
             raise
 
     def admit(self, job, sha256, request):
+        request = self.canonical_task_request(request)
         task = request["objectives"][0]["free_form"]["task"]
-        baseline = observe(self.operator, task["repo"], request.get("files", []), request.get("read_files", []))
-        return self.call("automatic_admit", {"job": job, "sha256": sha256, "baseline": baseline})
+        timings = {}
+        baseline = observe(self.operator, task["repo"], request.get("files", []), request.get("read_files", []),
+                           timings=timings)
+        result = self.call("automatic_admit", {"job": job, "sha256": sha256, "baseline": baseline})
+        prior_performance = result.get("performance")
+        if not isinstance(prior_performance, dict):
+            prior_performance = {}
+        result["performance"] = {**prior_performance, "air_admission_baseline_timings": timings}
+        return result
 
     def handover(self, job, request):
+        request = self.canonical_task_request(request)
         remote = self.call("handover", {"job": job})
+        pro_page_timings = {}
+        merge_performance(pro_page_timings, remote)
+        pro_page_count = 1
         if remote["baseline"].get("source_mode") == "repository":
             if remote.get("page") != 1 or type(remote.get("total_files")) is not int:
                 raise PolicyError("Repository handover has no bounded first page")
@@ -173,6 +206,8 @@ class DelegationClient:
                 if next_page != page or page > (remote["total_files"] + 9) // 10:
                     raise PolicyError("Repository handover page sequence is invalid")
                 part = self.call("handover", {"job": job, "page": page})
+                merge_performance(pro_page_timings, part)
+                pro_page_count += 1
                 if (part.get("page") != page or part.get("total_files") != remote["total_files"] or
                         part.get("repository") != remote.get("repository") or
                         part.get("write_paths") != remote.get("write_paths") or
@@ -207,13 +242,28 @@ class DelegationClient:
         broad = remote["baseline"].get("source_mode") == "repository"
         selected = remote.get("write_paths", list(recorded["files"]) if broad else request["files"])
         reads = remote.get("read_paths", [] if broad else request.get("read_files", []))
+        air_timings = {}
         local = observe(self.operator, repository, selected, reads,
                         recorded_archives=recorded["archives"], docs_authority=recorded.get("docs_authority"),
                         source_mode="repository" if broad else "exact_files", result_scope=broad,
-                        read_scope=remote.get("read_scope"), write_scope=remote.get("write_scope"))
+                        read_scope=remote.get("read_scope"), write_scope=remote.get("write_scope"),
+                        timings=air_timings)
         match = compare(local, remote["baseline"])
         if match["status"] == "matched":
             verify_recorded_observation(recorded, local, cross_host=True)
         return {"job": job, "sync": match, "pro_report": remote["report"],
                 "changed_files": len(recorded["files"]) if broad else None,
-                "execution_host": "pro", "route": remote["route"]}
+                "execution_host": "pro", "route": remote["route"],
+                "performance": {"pro_handover_page_count": pro_page_count,
+                                "pro_handover_page_timings": pro_page_timings,
+                                "air_handover_baseline_timings": air_timings}}
+
+    def canonical_task_request(self, request):
+        selected = deepcopy(request)
+        task = selected["objectives"][0]["free_form"]["task"]
+        catalogue = self.operator.catalogue()
+        resolved = catalogue.get("toolbox", {}).get("resolved_catalogue", {})
+        registry = resolved.get("repositories", {})
+        task["repo"] = registered_repository(task["repo"], registry,
+                                             self.operator.controller_config()["test_owner"])
+        return selected
