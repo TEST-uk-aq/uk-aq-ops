@@ -63,14 +63,20 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
     backupReportOut: null,
     dryRun: false,
     forcePruneRecheck: false,
+    pruneStaleParquet: true,
     allowExperimentalPackOnly: false,
     timeseriesBindingPacksOnly: false,
     packPublisherReportOut: null,
+    retirementMirrorJournal: null,
+    retirementMirrorSha256: null,
+    retirementContinuationReceipt: null,
+    retirementContinuationSha256: null,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--dry-run") args.dryRun = true;
     else if (flag === "--force-prune-recheck") args.forcePruneRecheck = true;
+    else if (flag === "--no-prune-stale-parquet") args.pruneStaleParquet = false;
     else if (flag === "--allow-experimental-pack-only") {
       args.allowExperimentalPackOnly = true;
     } else if (flag === "--timeseries-binding-packs-only") {
@@ -107,6 +113,8 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
       else if (flag === "--backup-report-out") args.backupReportOut = value;
       else if (flag === "--retirement-mirror-journal") args.retirementMirrorJournal = value;
       else if (flag === "--retirement-mirror-sha256") args.retirementMirrorSha256 = value;
+      else if (flag === "--retirement-continuation-receipt") args.retirementContinuationReceipt = value;
+      else if (flag === "--retirement-continuation-sha256") args.retirementContinuationSha256 = value;
       else if (flag === "--pack-publisher-report-out") {
         args.packPublisherReportOut = value;
       }
@@ -135,11 +143,18 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
   if (args.generation !== null && !["v2", "v3"].includes(args.generation)) {
     throw new Error("--generation must be exactly v2 or v3");
   }
-  if (args.retirementMirrorJournal || args.retirementMirrorSha256) {
+  const hasMirrorReceipt = !!args.retirementMirrorJournal || !!args.retirementMirrorSha256;
+  const hasContinuationReceipt = !!args.retirementContinuationReceipt || !!args.retirementContinuationSha256;
+  if (hasMirrorReceipt || hasContinuationReceipt) {
     if (!args.retirementMirrorJournal || !/^[a-f0-9]{64}$/.test(args.retirementMirrorSha256 ?? "") || args.dryRun ||
-      args.forcePruneRecheck || args.timeseriesBindingPacksOnly || args.maxDaysPerRun !== "0") {
-      throw new Error("Retirement checkpoint convergence requires its completed journal and digest with a full normal backup");
+      args.forcePruneRecheck || args.timeseriesBindingPacksOnly || args.maxDaysPerRun !== "0" ||
+      (hasContinuationReceipt && (!args.retirementContinuationReceipt || !/^[a-f0-9]{64}$/.test(args.retirementContinuationSha256 ?? "")))) {
+      throw new Error("Retirement checkpoint convergence requires the completed linked receipts and a full normal backup");
     }
+    if (args.generation === "v2") throw new Error("Retirement checkpoint convergence requires generation v3");
+  }
+  if (!args.pruneStaleParquet && (!args.retirementMirrorJournal || args.retirementContinuationReceipt)) {
+    throw new Error("--no-prune-stale-parquet is reserved for pre-continuation manifest convergence with the original mirror receipt");
   }
   assertExperimentalPackOnlyDestination({
     mode: args.timeseriesBindingBackupMode,
@@ -209,6 +224,9 @@ export function runLockedHistoryBackup({
     UK_AQ_R2_HISTORY_VERSION: args.generation,
   };
   const generation = resolveObservationHistoryGeneration(selectedEnv);
+  if (args.retirementMirrorJournal && generation.version !== "v3") {
+    throw new Error("Retirement checkpoint convergence requires generation v3");
+  }
   const backupEnv = args.generation == null ? env : {
     ...selectedEnv,
     UK_AQ_R2_HISTORY_V2_OBSERVATIONS_PREFIX: generation.observations_prefix,
@@ -291,7 +309,26 @@ export function runLockedHistoryBackup({
     log,
     now,
   });
-  runRequired(node, [
+  runRequired(node, buildDropboxSyncArguments(args), { env: backupEnv, run });
+  reportStageComplete("Dropbox sync", syncStartedAtMs, { log, now });
+  return {
+    ok: true,
+    ...(args.pruneStaleParquet === false ? { retirement_preparation: true, complete: false } : {}),
+    generation: generation.version,
+    observations_global_operation_lock: {
+      owner: lock.owner,
+      run_id: lock.run_id,
+      logical_identity: lock.logical_identity,
+      acquired: lock.acquired,
+      wait_ms: lock.wait_ms,
+      outcome: lock.outcome,
+      boundary: "inventory_through_copy_verification_and_checkpoint_publication",
+    },
+  };
+}
+
+export function buildDropboxSyncArguments(args) {
+  return [
     "scripts/backup_r2/sync_history_to_dropbox.mjs",
     "--source-root", args.sourceRoot,
     "--dest-root", args.destRoot,
@@ -306,27 +343,16 @@ export function runLockedHistoryBackup({
     "--checkpoint-flush-seconds", args.checkpointFlushSeconds,
     "--force-prune-max-days-per-run", args.forcePruneMaxDaysPerRun,
     "--report-out", args.backupReportOut,
+    ...(args.pruneStaleParquet === false ? ["--no-prune-stale-parquet"] : []),
     ...(args.retirementMirrorJournal ? ["--retirement-mirror-journal", args.retirementMirrorJournal,
       "--retirement-mirror-sha256", args.retirementMirrorSha256] : []),
+    ...(args.retirementContinuationReceipt ? ["--retirement-continuation-receipt", args.retirementContinuationReceipt,
+      "--retirement-continuation-sha256", args.retirementContinuationSha256] : []),
     ...(args.dryRun ? ["--dry-run"] : []),
     ...(args.forcePruneRecheck ? ["--force-prune-recheck"] : []),
     ...(args.allowExperimentalPackOnly ? ["--allow-experimental-pack-only"] : []),
     ...(args.timeseriesBindingPacksOnly ? ["--timeseries-binding-packs-only"] : []),
-  ], { env: backupEnv, run });
-  reportStageComplete("Dropbox sync", syncStartedAtMs, { log, now });
-  return {
-    ok: true,
-    generation: generation.version,
-    observations_global_operation_lock: {
-      owner: lock.owner,
-      run_id: lock.run_id,
-      logical_identity: lock.logical_identity,
-      acquired: lock.acquired,
-      wait_ms: lock.wait_ms,
-      outcome: lock.outcome,
-      boundary: "inventory_through_copy_verification_and_checkpoint_publication",
-    },
-  };
+  ];
 }
 
 export async function main({ argv = process.argv.slice(2), env = process.env } = {}) {

@@ -7,6 +7,7 @@ import { isDeepStrictEqual as equal } from "node:util";
 
 import { assertSelectedBackupState, observationMonthStateShardKey, sha256Hex, stateMonthEntry, validateHierarchicalStateRoot, validateObservationMonthState } from "../../backup_r2/lib/hierarchical_backup_v2.mjs";
 import { observationPruneAuditMonthShardKey, validateObservationPruneAuditMonthState } from "../../backup_r2/lib/observation_prune_audit.mjs";
+import { collectManifestParquetReferences } from "../../backup_r2/lib/stale_parquet_prune.mjs";
 import { assertAuthorityCurrent, createJournal, generation, readRecoveryJournal, verifyRetirement } from "./uk_aq_connector_history_retirement.mjs";
 
 const prefix = generation.observations_prefix;
@@ -236,9 +237,7 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
     }
     const preservation = await preservationFor(key, object, archived.get(key), original.archive.root,
       quarantine_root, preservationSnapshots, origin.diagnostics);
-    const day = scopeDay(key);
-    const delegated = entry.kind === "parquet" && day && changes.has(`${prefix}/day_utc=${day}/manifest.json`) &&
-      preservation.kind === "archive";
+    const delegated = entry.kind === "parquet" && scopeDay(key) && preservation.kind === "archive";
     (delegated ? deferred : deletes).push({ ...object, kind: entry.kind, preservation });
     return !delegated;
   };
@@ -401,6 +400,17 @@ export async function checkMirrorSource(origin, plan) {
   await assertAuthorityCurrent(origin, plan.source, "Retirement mirror source changed");
 }
 
+export async function verifyMirrorSourceEvidence(origin, plan) {
+  const { graph, chain } = await retirementEvidence(origin, plan.input, plan.verification);
+  requireThat(equal(chain, plan.chain) && equal(graph.authority.canonical_root, plan.source.canonical_root) &&
+    equal(graph.authority.latest_global, plan.source.latest_global) &&
+    equal(graph.authority.control?.identity ?? null, plan.source.control),
+  "Retirement mirror evidence changed");
+  for (const entry of plan.deferred) requireThat(!graph.committed.has(entry.key),
+    `Deferred Parquet remains referenced by the final R2 graph: ${entry.key}`);
+  return { graph, chain };
+}
+
 export async function verifyMirror({ origin, mirror, plan }) {
   requireThat(plan.schema_version === 2, "Earlier mirror approval requires a newly reviewed scoped plan");
   requireThat(equal(mirror.target, plan.destination), "Retirement mirror destination changed");
@@ -506,13 +516,17 @@ export async function readMirrorReceipt(filename, approvedSha256) {
   return plan;
 }
 
-export async function verifyMirrorBeforeBackup(plan, { list, read }) {
+export async function verifyMirrorBeforeBackup(plan, { list, read, continuationReady = false, continuation = null, preservationStamps = null }) {
+  if (continuation) requireThat(continuation.plan?.original_mirror?.approved_sha256 === digest(plan) &&
+    continuation.plan?.original_mirror?.plan_sha256 === digest(plan) &&
+    digest(continuation.plan?.r2_retirement_evidence) === digest({ input: plan.input, chain: plan.chain }),
+  "Retirement continuation receipt is linked to a different mirror operation");
   for (const [key, before, after] of [
     [rootKey, plan.predecessor.root_sha256, plan.source.canonical_root.sha256],
     [latestKey, plan.predecessor.latest_sha256, plan.source.latest_global.sha256],
   ]) {
     const current = sha256Hex(await read(key));
-    requireThat(current === before || current === after, `Destination authority changed before backup: ${key}`);
+    requireThat(current === after || current === before, `Destination authority changed before backup: ${key}`);
   }
   const deferred = new Map(plan.deferred.map(entry => [entry.key, entry]));
   const retained = new Set(plan.retained_file_keys);
@@ -522,6 +536,7 @@ export async function verifyMirrorBeforeBackup(plan, { list, read }) {
     for (const [key, actual] of mirrorListingIdentities(await list(folder), folder)) {
       const entry = deferred.get(key);
       if (entry) {
+        if (continuation) throw new Error(`Retirement continuation receipt contradicts present deferred Parquet: ${key}`);
         const { kind: _kind, preservation: _preservation, ...expected } = entry;
         requireThat(equal(actual, expected), `Deferred mirror Parquet identity changed: ${key}`);
       } else {
@@ -533,11 +548,23 @@ export async function verifyMirrorBeforeBackup(plan, { list, read }) {
   requireThat(!retained.size && digest(unaffected.sort(keyOrder)) === plan.unchanged_mirror_sha256,
     "Retained destination sibling inventory changed before backup");
   for (const entry of changed.values()) {
-    const hash = sha256Hex(await read(entry.key));
-    requireThat(hash === entry.predecessor_sha256 || hash === entry.sha256, `Destination manifest drift before backup: ${entry.key}`);
+    if (entry.key === rootKey || entry.key === latestKey) continue;
+    const text = await read(entry.key);
+    const hash = sha256Hex(text);
+    requireThat(hash === entry.sha256 || hash === entry.predecessor_sha256, `Destination manifest drift before backup: ${entry.key}`);
+    if (continuation || continuationReady) {
+      // A legitimate predecessor aggregate/connector manifest may remain until
+      // normal backup. Only a direct Parquet reference requires prior copy.
+      const day = scopeDay(entry.key);
+      const unit = day ? `${prefix}/day_utc=${day}` : prefix;
+      const references = collectManifestParquetReferences([{ relative_path: entry.key.slice(unit.length + 1), text }], unit);
+      for (const relativePath of references.keys()) requireThat(!deferred.has(`${unit}/${relativePath}`),
+        `MANIFEST_BACKED_DESTINATION_DIVERGENCE: retained destination manifest still references deferred Parquet: ${entry.key}`);
+    }
   }
   for (const { key, byte_size, dropbox_hash, preservation } of deferred.values()) {
-    const archive = await mirrorFileIdentity(preservation.path);
+    requireThat(await realpath(preservation.path) === preservation.path, `Deferred preservation path changed: ${key}`);
+    const archive = await mirrorFileIdentity(preservation.path, { stamps: preservationStamps });
     requireThat(archive.sha256 === preservation.sha256 && archive.byte_size === byte_size && archive.dropbox_hash === dropbox_hash,
       `Deferred mirror Parquet preservation changed: ${key}`);
   }

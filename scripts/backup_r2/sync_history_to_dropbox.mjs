@@ -4,6 +4,8 @@ import { resolveObservationHistoryGeneration, assertObservationHistoryGeneration
 import { assertHistoryBackupSource, assertHistoryBackupDestination, assertHistoryBackupRemotes } from "./lib/history_backup_targets.mjs";
 import fs from "node:fs";
 import { readMirrorReceipt, verifyMirrorBeforeBackup } from "../operations/lib/uk_aq_retirement_mirror.mjs";
+import { readMirrorContinuationReceipt } from "../operations/lib/uk_aq_retirement_mirror_continuation.mjs";
+import { fileHash } from "../operations/lib/uk_aq_inactive_history_scope.mjs";
 import { validateRetiredCheckpointAdmission, finishRetiredCheckpoint } from "./lib/retired_observation_checkpoint.mjs";
 import os from "node:os";
 import path from "node:path";
@@ -189,6 +191,8 @@ function usage() {
     `  --force-prune-max-days-per-run <N> Default: ${DEFAULT_FORCE_PRUNE_MAX_DAYS}`,
     `  --rclone-bin <name>          Default: ${DEFAULT_RCLONE_BIN}`,
     "  --no-prune-stale-parquet     Disable post-copy stale observation Parquet pruning",
+    "  --retirement-mirror-journal <path> --retirement-mirror-sha256 <sha>",
+    "  --retirement-continuation-receipt <path> --retirement-continuation-sha256 <sha>",
     "  --force-prune-recheck        Audit a bounded rolling batch of current observation days",
     "  --dry-run                    Plan/copy/prune dry-run only",
     "  --report-out <file>          Write JSON report",
@@ -196,7 +200,7 @@ function usage() {
   ].join("\n"));
 }
 
-function parseArgs(argv) {
+export function parseDropboxSyncArgs(argv, env = process.env) {
   const args = {
     source_root: "",
     dest_root: "",
@@ -235,9 +239,13 @@ function parseArgs(argv) {
       index += 1;
       continue;
     }
-    if (["--retirement-mirror-journal", "--retirement-mirror-sha256"].includes(arg)) {
+    if (["--retirement-mirror-journal", "--retirement-mirror-sha256",
+      "--retirement-continuation-receipt", "--retirement-continuation-sha256"].includes(arg)) {
+      const value = argv[index + 1];
+      if (!value?.trim() || value.startsWith("--")) throw new Error(`${arg} requires a value`);
       const field = arg.slice(2).replaceAll("-", "_");
-      args[field] = String(argv[++index] || "").trim();
+      args[field] = value.trim();
+      index += 1;
       continue;
     }
     if (arg === "--state-root-prefix") {
@@ -342,9 +350,9 @@ function parseArgs(argv) {
     }
     throw new Error(`Unknown argument: ${arg}`);
   }
-  const generation = resolveObservationHistoryGeneration(process.env);
-  if (!argv.includes("--inventory-root-prefix")) args.inventory_root_prefix = process.env.UK_AQ_R2_HISTORY_HIERARCHICAL_INVENTORY_PREFIX || generation.backup_inventory_prefix;
-  if (!argv.includes("--state-root-prefix")) args.state_root_prefix = process.env.UK_AQ_R2_HISTORY_HIERARCHICAL_STATE_PREFIX || generation.backup_state_prefix;
+  const generation = resolveObservationHistoryGeneration(env);
+  if (!argv.includes("--inventory-root-prefix")) args.inventory_root_prefix = env.UK_AQ_R2_HISTORY_HIERARCHICAL_INVENTORY_PREFIX || generation.backup_inventory_prefix;
+  if (!argv.includes("--state-root-prefix")) args.state_root_prefix = env.UK_AQ_R2_HISTORY_HIERARCHICAL_STATE_PREFIX || generation.backup_state_prefix;
   assertObservationHistoryGenerationPrefixes(generation, { inventoryPrefix: args.inventory_root_prefix, statePrefix: args.state_root_prefix });
   if (!args.source_root) throw new Error("--source-root is required");
   if (!args.dest_root) throw new Error("--dest-root is required");
@@ -352,10 +360,21 @@ function parseArgs(argv) {
     throw new Error("--inventory-root-prefix is required");
   }
   if (!args.state_root_prefix) throw new Error("--state-root-prefix is required");
-  if (args.retirement_mirror_journal || args.retirement_mirror_sha256) {
+  if (args.retirement_mirror_journal || args.retirement_mirror_sha256 ||
+    args.retirement_continuation_receipt || args.retirement_continuation_sha256) {
     if (!args.retirement_mirror_journal || !/^[a-f0-9]{64}$/.test(args.retirement_mirror_sha256 ?? "") ||
       args.dry_run || args.force_prune_recheck || args.timeseries_binding_packs_only || args.max_days_per_run !== 0 ||
-      !args.prune_stale_parquet) throw new Error("Retirement checkpoint convergence requires a completed journal and a full normal backup");
+      ((args.retirement_continuation_receipt || args.retirement_continuation_sha256) &&
+        (!args.retirement_continuation_receipt || !/^[a-f0-9]{64}$/.test(args.retirement_continuation_sha256 ?? "")))) {
+      throw new Error("Retirement checkpoint convergence requires the completed journal and a full normal backup");
+    }
+    if (generation.version !== "v3") throw new Error("Retirement checkpoint convergence requires generation v3");
+  }
+  if (args.retirement_continuation_receipt && !args.retirement_mirror_journal) {
+    throw new Error("Retirement continuation receipts require the original completed mirror journal");
+  }
+  if (args.retirement_continuation_receipt && !args.prune_stale_parquet) {
+    throw new Error("Final continuation backup convergence requires the standard normal backup profile");
   }
   if (args.force_prune_recheck && !args.prune_stale_parquet) {
     throw new Error("--force-prune-recheck cannot be combined with --no-prune-stale-parquet");
@@ -364,6 +383,7 @@ function parseArgs(argv) {
     mode: args.timeseries_binding_backup_mode,
     destRoot: args.dest_root,
     allowExperimentalPackOnly: args.allow_experimental_pack_only,
+    env,
   });
   if (
     args.timeseries_binding_packs_only
@@ -1361,7 +1381,7 @@ function runForcedObservationPruneRecheck(
 }
 
 async function main() {
-  const args = parseArgs(process.argv.slice(2));
+  const args = parseDropboxSyncArgs(process.argv.slice(2));
   assertHistoryBackupSource(args.source_root);
   assertHistoryBackupDestination(args.dest_root);
   assertHistoryBackupRemotes({ rcloneBin: args.rclone_bin, dropbox: true });
@@ -1423,15 +1443,29 @@ async function main() {
   assertSelectedBackupState(generation, stateRoot);
   stateRoot.observation_generation = generation.version;
   let retirement = null;
+  let retirementContinuation = null;
+  const retirementPreparation = Boolean(args.retirement_mirror_journal && !args.prune_stale_parquet);
   if (args.retirement_mirror_journal) {
     const plan = await readMirrorReceipt(args.retirement_mirror_journal, args.retirement_mirror_sha256);
+    if (plan.deferred.length && !retirementPreparation && !args.retirement_continuation_receipt) {
+      throw new Error("Deferred retirement Parquet requires its independent continuation receipt before backup completion");
+    }
+    if (!plan.deferred.length && retirementPreparation) throw new Error("No deferred retirement Parquet; run the normal locked backup");
     if (generation.version !== "v3" || args.state_root_prefix !== generation.backup_state_prefix ||
       plan.destination !== args.dest_root || !existingStateResult ||
       sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.source_root, generation.observations_root_key))) !== plan.source.canonical_root.sha256 ||
       sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.source_root, generation.observations_timeseries_latest_key))) !== plan.source.latest_global.sha256) {
       throw new Error("Retirement receipt does not match current backup source or destination");
     }
+    const mirrorJournalSha256 = await fileHash(args.retirement_mirror_journal, 768 * 1024 * 1024 - 1);
+    if (args.retirement_continuation_receipt) retirementContinuation = await readMirrorContinuationReceipt(
+      args.retirement_continuation_receipt, args.retirement_continuation_sha256, {
+        mirrorPlan: plan,
+        mirrorJournalPath: args.retirement_mirror_journal,
+        mirrorJournalSha256,
+      });
     await verifyMirrorBeforeBackup(plan, {
+      continuation: retirementContinuation,
       list(key) {
         const listed = runRclone(args.rclone_bin, ["lsjson", joinTargetPath(args.dest_root, key), "--recursive", "--files-only",
           "--hash", "--hash-type", "dropbox"], { allow_failure: true });
@@ -1448,12 +1482,16 @@ async function main() {
         joinTargetPath(args.dest_root, parent), { hash: false, maxDepth: 1 }).map(item => item.Path)));
       if (dirs.get(parent).has(path.posix.basename(entry.key))) throw new Error(`Retired mirror object is not absent: ${entry.key}`);
     }
-    retirement = validateRetiredCheckpointAdmission({ plan, inventory: inventoryRoot, stateRoot,
+    retirement = await validateRetiredCheckpointAdmission({ plan, inventory: inventoryRoot, stateRoot, continuation: retirementContinuation,
+      stateRootPrefix: args.state_root_prefix, observationsPrefix: generation.observations_prefix,
+      loadCheckpointMonth(key) { return rcloneCat(args.rclone_bin, joinTargetPath(args.dest_root, key), DROPBOX_READ_RETRY); },
       checkpointSha256: sha256Hex(existingStateResult.text), loadMonth(month) {
         const shard = validateObservationMonthInventoryShard(readJsonRequired(args.rclone_bin, args.source_root,
           month.inventory_shard_key).parsed);
         assertSelectedObservationInventoryShard(generation, shard);
         return shard;
+      }, loadSourceMonthManifest(month) {
+        return readJsonRequired(args.rclone_bin, args.source_root, month.manifest_key).parsed;
       } });
   }
 
@@ -1788,7 +1826,7 @@ async function main() {
             monthStateDirty = true;
             dirtyUnits += 1;
             report.observations.days_copied += 1;
-            if (result.verified && result.prune) {
+            if (result.verified && result.prune && !retirementPreparation) {
               pruneAuditStore.recordSuccess(day, copiedAt, "normal_copy");
             }
           }
@@ -2177,7 +2215,7 @@ async function main() {
       });
       report.observations.hierarchy_files_copied.push(inventoryRoot.observations.source_root_manifest_key);
     };
-    if (retirement) {
+    if (retirement && !retirementPreparation) {
       const writeVerified = (key, payload) => {
         const result = uploadJson({ rcloneBin: args.rclone_bin, root: args.dest_root, relativePath: key, payload, dryRun: false });
         if (sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.dest_root, key), DROPBOX_READ_RETRY)) !== result.hash) {
@@ -2189,8 +2227,13 @@ async function main() {
         sourceHash: inventoryRoot.observations.source_root_hash,
         read: key => readJsonMaybe(args.rclone_bin, args.dest_root, key, DROPBOX_READ_RETRY)?.parsed ?? null,
         write: writeVerified, copyRoot, writeRoot: payload => writeVerified(stateRootKey(args), payload) });
-      report.retirement_checkpoint = { approved_sha256: args.retirement_mirror_sha256, retired_units: retirement.units };
+      report.retirement_checkpoint = { approved_sha256: args.retirement_mirror_sha256,
+        continuation_receipt_sha256: args.retirement_continuation_sha256 ?? null, retired_units: retirement.units };
       stateRootDirty = false;
+    } else if (retirementPreparation) {
+      copyRoot();
+      report.retirement_preparation = { mirror_approved_sha256: args.retirement_mirror_sha256,
+        parquet_pruning_suppressed: true, retirement_checkpoint_deferred: true };
     } else {
       copyRoot();
       setStateRootProcessedHash(stateRoot, inventoryRoot.observations.source_root_hash);
@@ -2228,7 +2271,7 @@ async function main() {
   report.observations.processed_source_root_hash =
     stateRoot.observations.processed_source_root_hash;
   report.completed_at = new Date().toISOString();
-  report.complete = (!retirement || Boolean(report.retirement_checkpoint)) && report.observations.incomplete_months.length === 0
+  const copiedUnitsComplete = report.observations.incomplete_months.length === 0
     && report.observations.incomplete_years.length === 0
     && report.timeseries_binding.incomplete_ranges.length === 0
     && report.timeseries_binding_packs.complete
@@ -2236,6 +2279,8 @@ async function main() {
     && report.run_manifests.complete
     && !report.latest_timeseries.incomplete
     && report.verification.complete;
+  report.complete = copiedUnitsComplete && (!retirement || Boolean(report.retirement_checkpoint));
+  if (retirementPreparation && report.retirement_preparation) report.retirement_preparation.complete = copiedUnitsComplete;
   report.ok = report.prune.forced_failed_days === 0
     && report.latest_timeseries.error === null
     && report.verification.error === null;
@@ -2243,7 +2288,7 @@ async function main() {
   console.log(JSON.stringify(report, null, 2));
   if (!report.ok) {
     process.exitCode = 1;
-  } else if (!report.complete && !args.dry_run && args.max_days_per_run === 0) {
+  } else if (!report.complete && !report.retirement_preparation?.complete && !args.dry_run && args.max_days_per_run === 0) {
     process.exitCode = 1;
   }
 }
