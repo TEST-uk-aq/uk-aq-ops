@@ -33,6 +33,7 @@
     hidden: [["approved", "Approve", "unhide"], ["rejected", "Reject", "reject"]],
   };
   const MAX_BATCH_SELECTION = 50;
+  const MAX_IMAGE_REPAIR_BATCH = 32;
   const BLUESKY_TEMPLATE_LIMIT = 120;
   const BLUESKY_POST_LIMIT = 300;
   const BLUESKY_PLACEHOLDERS = ["{publisher}", "{publisher_mention}"];
@@ -64,6 +65,7 @@
     aiUsage: null,
     aiUsageUnavailable: false,
     batchMessage: "",
+    imageRepairPreview: null,
     sourcesVisibility: "non_blocked",
     sourcesFeedback: "",
     sourcesRows: [],
@@ -276,6 +278,8 @@
       preview_image_tenant_conflict: "The shared image platform tenant does not match this publisher.",
       preview_image_domain_blocked: "The publisher image is on a blocked domain.",
       preview_image_metadata_ambiguous: "The exact article has conflicting listing image candidates. No image was selected.",
+      publisher_restriction_deferred: "Image recovery is deferred by the publisher’s admission restriction.",
+      future_publication_date_deferred: "Image recovery is deferred until the publisher’s future publication date is eligible.",
       listing_unavailable: "The publisher listing could not be checked. Try again after its retry window.",
       listing_domain_blocked: "The publisher listing host is blocked.",
       listing_image_domain_blocked: "The publisher listing image is on a blocked domain.",
@@ -558,6 +562,64 @@
       `<option value="${target}">${STATUS_LABELS[target]}</option>`).join("")}`;
   }
 
+  const IMAGE_REPAIR_STATE_LABELS = {
+    eligible: "Eligible to queue",
+    queued: "Queued · recovery not yet confirmed",
+    already_pending: "Already pending",
+    recovered: "Recovered",
+    unavailable: "Unavailable",
+  };
+  const IMAGE_REPAIR_REASON_LABELS = {
+    article_not_found: "Article no longer exists.",
+    article_status_not_eligible: "Only Pending or Approved articles can be repaired.",
+    source_retired: "This publisher source is retired.",
+    source_not_active: "This publisher source is not active for metadata acquisition.",
+    publisher_metadata_not_permitted: "Publisher policy does not permit this metadata route.",
+    private_article_route: "The private Substack inbox link cannot be retrieved for automatic recovery.",
+    image_policy_not_permitted: "Article and publisher image policies do not permit image recovery.",
+    image_protected: "The image is protected by an operator selection or clear.",
+    image_already_present: "An image is already selected.",
+    publisher_admission_required: "Publisher admission is closed or unresolved.",
+    publisher_domain_blocked: "The article domain is currently blocked.",
+    work_in_progress: "A repair lease or reconciliation is already active.",
+    work_already_pending: "Repair work is already pending.",
+    date_already_present_or_protected: "The publication date is present or protected.",
+    image_already_present_or_protected: "The image is present or protected.",
+    work_not_repairable: "Existing work is not in a safe terminal state for explicit repair.",
+    eligibility_changed: "Eligibility changed before the queue request was applied.",
+  };
+
+  function imageRepairPanelHtml() {
+    const preview = state.imageRepairPreview;
+    if (!preview) {
+      const selectedCount = selectedArticles().length;
+      return selectedCount > MAX_IMAGE_REPAIR_BATCH
+        ? `<p class="media-message media-message--error">${selectedCount} articles are selected. Image repair accepts at most ${MAX_IMAGE_REPAIR_BATCH} selected articles per batch.</p>`
+        : '<p class="media-subtext">Image only · current selected rows only · maximum 32 per batch.</p>';
+    }
+    if (preview.phase === "loading") return '<p class="media-subtext">Checking selected articles for image-only repair eligibility…</p>';
+    if (preview.phase === "queueing") return '<p class="media-subtext">Queueing the eligible selected articles…</p>';
+    const entries = Array.isArray(preview.rows) ? preview.rows : [];
+    const eligible = entries.filter(row => row.state === "eligible").length;
+    const excluded = entries.length - eligible;
+    const counts = Object.fromEntries(["queued", "already_pending", "recovered", "unavailable"].map(status =>
+      [status, entries.filter(row => row.state === status).length]));
+    const articleById = new Map(state.articles.map(article => [Number(article.id), article]));
+    const rows = entries.map(row => {
+      const article = articleById.get(Number(row.id));
+      const title = article ? (article.display_title || article.title) : `Article ${row.id}`;
+      const stateLabel = IMAGE_REPAIR_STATE_LABELS[row.state] || "Unavailable";
+      const reason = row.reason ? IMAGE_REPAIR_REASON_LABELS[row.reason] || "The Media Admin API excluded this article." : "";
+      return `<li><strong>#${esc(row.id)} · ${esc(title)}</strong> · ${esc(stateLabel)}${reason ? ` — ${esc(reason)}` : ""}</li>`;
+    }).join("");
+    const resultSummary = preview.phase === "queued"
+      ? `<p><strong>Queue results:</strong> ${counts.queued} queued · ${counts.already_pending} already pending · ${counts.recovered} recovered · ${counts.unavailable} unavailable.</p><p class="media-subtext">Queue acceptance does not confirm image recovery. Check the refreshed image state and diagnostics.</p>`
+      : `<p><strong>Image-only scope:</strong> ${entries.length} selected · ${eligible} eligible · ${excluded} excluded.</p>`;
+    const queueButton = preview.phase === "ready" && eligible > 0
+      ? `<button type="button" class="media-button media-button--primary" data-queue-image-repair>Queue ${eligible} image-only repair${eligible === 1 ? "" : "s"}</button>` : "";
+    return `<div class="media-message" role="status"><strong>Bulk image repair</strong>${resultSummary}${preview.error ? message(preview.error, "error") : ""}<ul>${rows || `<li>${esc(preview.error || "No selected articles were returned by Media Admin.")}</li>`}</ul>${queueButton}</div>`;
+  }
+
   function statusControl(article) {
     return `<div class="media-status-control" data-status-control data-id="${article.id}" data-current="${article.status}">
       <select aria-label="Article Status for ${esc(article.title)}">${statusOptions(article)}</select>
@@ -796,7 +858,7 @@
 
   function bulkToolbarHtml() {
     const count = state.selectedArticleIds.size;
-    return `<div class="media-bulk-toolbar"><strong>${count} selected</strong><label class="media-field"><span>Change Article Status to</span><select data-bulk-status ${count ? "" : "disabled"}>${bulkStatusOptions()}</select></label>${socialSelectionHtml("bulk", unavailableSocialOptions("Choose Approved to select social destinations."), true)}<button type="button" class="media-button media-button--primary" data-save-bulk ${count ? "" : "disabled"}>Save</button><span class="media-subtext">Current loaded rows only · maximum ${MAX_BATCH_SELECTION}</span><div data-bulk-message>${state.batchMessage ? message(state.batchMessage.text, state.batchMessage.kind) : ""}</div></div>`;
+    return `<div class="media-bulk-toolbar"><strong>${count} selected</strong><label class="media-field"><span>Change Article Status to</span><select data-bulk-status ${count ? "" : "disabled"}>${bulkStatusOptions()}</select></label>${socialSelectionHtml("bulk", unavailableSocialOptions("Choose Approved to select social destinations."), true)}<button type="button" class="media-button media-button--primary" data-save-bulk ${count ? "" : "disabled"}>Save</button><button type="button" class="media-button" data-check-image-repair ${count && count <= MAX_IMAGE_REPAIR_BATCH ? "" : "disabled"}>Check image repair</button><span class="media-subtext">Current loaded rows only · maximum ${MAX_BATCH_SELECTION}; image repair batches up to ${MAX_IMAGE_REPAIR_BATCH}</span><div data-bulk-message>${state.batchMessage ? message(state.batchMessage.text, state.batchMessage.kind) : ""}</div><div data-image-repair-panel>${imageRepairPanelHtml()}</div></div>`;
   }
 
   function articleTableHtml(error = "") {
@@ -1484,6 +1546,15 @@
 
   function bindArticleTableEvents() {
     bindSyndicationGroupRows();
+    const articleTable = state.root.querySelector("[data-article-table]");
+    articleTable?.querySelector("[data-check-image-repair]")?.addEventListener("click", () => void previewBulkImageRepair());
+    if (articleTable && !articleTable.dataset.imageRepairBound) {
+      articleTable.dataset.imageRepairBound = "true";
+      articleTable.addEventListener("click", event => {
+        const target = event.target instanceof Element ? event.target : null;
+        if (target?.closest("[data-queue-image-repair]")) void queueBulkImageRepair();
+      });
+    }
     state.root.querySelector("[data-load-more-articles]")?.addEventListener("click", () => void refreshArticleTable(true));
     state.root.querySelector("[data-select-all]")?.addEventListener("change", event => {
       const ids = state.articles.map(article => String(article.id));
@@ -1535,12 +1606,14 @@
     refreshSelectionControls();
   }
 
-  function clearArticleSelection() { state.selectedArticleIds.clear(); state.batchMessage = ""; }
+  function clearArticleSelection() { state.selectedArticleIds.clear(); state.batchMessage = ""; state.imageRepairPreview = null; }
 
   function refreshSelectionControls() {
     const table = state.root.querySelector("[data-article-table]");
     if (!table) return;
     const count = state.selectedArticleIds.size;
+    const repairKey = selectedArticles().map(article => String(article.id)).sort().join(",");
+    if (state.imageRepairPreview && state.imageRepairPreview.selectionKey !== repairKey) state.imageRepairPreview = null;
     const selectedLoaded = state.articles.filter(article => state.selectedArticleIds.has(String(article.id))).length;
     const all = table.querySelector("[data-select-all]");
     if (all) { all.checked = state.articles.length > 0 && selectedLoaded === state.articles.length; all.indeterminate = selectedLoaded > 0 && selectedLoaded < state.articles.length; }
@@ -1575,6 +1648,69 @@
     if (save) save.disabled = count === 0 || count > MAX_BATCH_SELECTION || !target?.value
       || (directPublishMode && !socialSelected);
     const output = table.querySelector("[data-bulk-message]"); if (output) output.innerHTML = state.batchMessage ? message(state.batchMessage.text, state.batchMessage.kind) : "";
+    const checkRepair = table.querySelector("[data-check-image-repair]");
+    if (checkRepair) checkRepair.disabled = count === 0 || count > MAX_IMAGE_REPAIR_BATCH;
+    const repairPanel = table.querySelector("[data-image-repair-panel]");
+    if (repairPanel) repairPanel.innerHTML = imageRepairPanelHtml();
+  }
+
+  async function previewBulkImageRepair() {
+    const selected = selectedArticles();
+    const ids = selected.map(article => Number(article.id));
+    const selectionKey = ids.map(String).sort().join(",");
+    if (!ids.length) return;
+    if (ids.length > MAX_IMAGE_REPAIR_BATCH) {
+      state.imageRepairPreview = { selectionKey, phase: "error", rows: [], error: `Select at most ${MAX_IMAGE_REPAIR_BATCH} articles for one bounded image-only batch.` };
+      refreshSelectionControls();
+      return;
+    }
+    state.imageRepairPreview = { selectionKey, phase: "loading", rows: [], error: "" };
+    refreshSelectionControls();
+    try {
+      const params = new URLSearchParams({ ids: ids.join(","), scope: "image" });
+      const data = await request("articles/metadata-repair", { params });
+      const currentKey = selectedArticles().map(article => String(article.id)).sort().join(",");
+      if (currentKey !== selectionKey) return;
+      state.imageRepairPreview = { selectionKey, phase: "ready", rows: Array.isArray(data.articles) ? data.articles : [], error: "" };
+    } catch (error) {
+      state.imageRepairPreview = { selectionKey, phase: "error", rows: [], error: error.message || "Image repair eligibility is unavailable." };
+    }
+    refreshSelectionControls();
+  }
+
+  async function queueBulkImageRepair() {
+    const preview = state.imageRepairPreview;
+    if (!preview || preview.phase !== "ready") return;
+    const selected = selectedArticles();
+    const currentKey = selected.map(article => String(article.id)).sort().join(",");
+    if (currentKey !== preview.selectionKey) {
+      state.imageRepairPreview = null;
+      refreshSelectionControls();
+      return;
+    }
+    const eligible = preview.rows.filter(row => row.state === "eligible");
+    if (!eligible.length) return;
+    const excluded = preview.rows.length - eligible.length;
+    const eligibleIds = new Set(eligible.map(row => Number(row.id)));
+    const titleLines = selected.filter(article => eligibleIds.has(Number(article.id)))
+      .map(article => `• #${article.id} ${(article.display_title || article.title).replace(/\s+/g, " ").trim()}`)
+      .slice(0, MAX_IMAGE_REPAIR_BATCH).join("\n");
+    if (!window.confirm(`Queue image-only repair for ${eligible.length} eligible selected article${eligible.length === 1 ? "" : "s"}? ${excluded} selected article${excluded === 1 ? " is" : "s are"} excluded.\n\nEligible articles:\n${titleLines}\n\nQueueing does not confirm image recovery.`)) return;
+    state.imageRepairPreview = { ...preview, phase: "queueing" };
+    refreshSelectionControls();
+    try {
+      const queued = await request("articles/metadata-repair", {
+        method: "PUT", body: { ids: eligible.map(row => Number(row.id)), scope: "image" },
+      });
+      const returned = new Map((Array.isArray(queued.articles) ? queued.articles : []).map(row => [Number(row.id), row]));
+      const rows = preview.rows.map(row => returned.get(Number(row.id)) || row);
+      state.imageRepairPreview = { selectionKey: preview.selectionKey, phase: "queued", rows, error: "" };
+      await refreshArticleTable(false);
+      void renderImageDiagnostics(true);
+    } catch (error) {
+      state.imageRepairPreview = { ...preview, phase: "error", error: error.message || "The image repair queue request failed." };
+      refreshSelectionControls();
+    }
   }
 
   async function saveBulkStatus() {

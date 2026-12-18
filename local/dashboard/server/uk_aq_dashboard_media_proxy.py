@@ -48,6 +48,7 @@ _ROUTES = (
     (re.compile(r"^/api/media/articles/[1-9]\d*/guardian-image-refresh/(?:preview|apply)$"), {"POST"}),
     (re.compile(r"^/api/media/articles/[1-9]\d*/metadata/preview$"), {"POST"}),
     (re.compile(r"^/api/media/articles/[1-9]\d*/metadata/apply$"), {"PUT"}),
+    (re.compile(r"^/api/media/articles/metadata-repair$"), {"GET", "PUT"}),
     (re.compile(r"^/api/media/articles/metadata-diagnostics$"), {"GET"}),
     (re.compile(r"^/api/media/(?:ai-titles|ai-usage|runs|health)$"), {"GET"}),
     (re.compile(r"^/api/media/runs/gdelt$"), {"GET"}),
@@ -190,7 +191,7 @@ def proxy_media_request(handler: Any, method: str) -> None:
 
     try:
         handler.send_response(upstream.status_code)
-        for name in ("Content-Type", "Content-Length", "ETag", "Last-Modified", "Cache-Control",
+        for name in ("Content-Type", "Content-Length", "ETag", "Last-Modified",
                      "Content-Security-Policy", "Content-Disposition", "X-Content-Type-Options",
                      "X-Media-Article-Revision",
                      "X-Media-Image-Validated-Host", "X-Media-Image-Validation"):
