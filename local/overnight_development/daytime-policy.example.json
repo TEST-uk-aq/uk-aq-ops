@@ -24,8 +24,11 @@
     "standard"
   ],
   "efforts": [
-    "high"
+    "medium",
+    "high",
+    "xhigh"
   ],
+  "default_reasoning_effort": "high",
   "five_hour_reserve": 5,
   "five_hour_buffer": 5,
   "weekly_reserve": 10,

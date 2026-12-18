@@ -14,6 +14,7 @@ import subprocess
 import time
 
 from overnight_delegation_baseline import compare, observe, verify_recorded_observation
+from overnight_installation import local_repository_config
 from overnight_policy import PolicyError, fingerprint, registered_repository
 from overnight_preparation import read_object
 
@@ -265,5 +266,5 @@ class DelegationClient:
         resolved = catalogue.get("toolbox", {}).get("resolved_catalogue", {})
         registry = resolved.get("repositories", {})
         task["repo"] = registered_repository(task["repo"], registry,
-                                             self.operator.controller_config()["test_owner"])
+                                             local_repository_config(self.operator, __file__)["test_owner"])
         return selected

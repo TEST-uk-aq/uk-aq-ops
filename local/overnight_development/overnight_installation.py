@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import stat
 
-from overnight_policy import PolicyError
+from overnight_policy import PolicyError, validate_test_owner
 
 
 def profile_for(source_file):
@@ -21,3 +21,11 @@ def profile_for(source_file):
     if value.get("schema") != "uk-aq-luna-installation.v1" or value.get("profile") not in ("full-controller", "toolbox-client"):
         raise PolicyError("Installed Luna profile is unsupported")
     return value["profile"]
+
+
+def local_repository_config(operator, source_file):
+    """Select the installed profile's existing local TEST repository identity."""
+    config = ({"test_owner": "TEST-uk-aq", "docs_repo": "uk-aq-system-docs"}
+              if profile_for(source_file) == "toolbox-client" else operator.controller_config())
+    validate_test_owner(config["test_owner"])
+    return config

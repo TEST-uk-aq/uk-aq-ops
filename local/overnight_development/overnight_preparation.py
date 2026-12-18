@@ -549,6 +549,27 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                     pass
         config, catalogue, repository_aliases = resolve_catalogue(
             store, config, catalogue, cache=needs_git or daytime, return_aliases=True)
+        standing = boundary = limits = None
+        if daytime and manager_client is not None and not queries:
+            from overnight_daytime_policy import current, execution_limits, inherit_execution
+
+            _, standing, boundary = current(store, operator)
+            if (standing is not None and manager_client in standing["clients"]
+                    and (standing["version"] < 3 or standing["bindings"][manager_client] == manager_transport)):
+                selections = request.get("objectives", [])
+                if isinstance(selections, list) and len(selections) == 1:
+                    selection = selections[0]
+                    reviewed = selection.get("free_form") or reviewed_objectives(catalogue).get(selection.get("template"))
+                    if reviewed is not None:
+                        requested_repo = registered_repository(reviewed["task"]["repo"], catalogue["repositories"],
+                                                               config["test_owner"], aliases=repository_aliases)
+                        if requested_repo in standing["repositories"]:
+                            limits = execution_limits(standing, catalogue)
+                            request = inherit_execution(request, catalogue, limits)
+        if daytime and "deadline" not in request:
+            raise PolicyError("Supply request.deadline for manual daytime preparation or use active standing defaults")
+        if daytime and "turns_per_task" in request:
+            raise PolicyError("request.turns_per_task override requires applicable active standing daytime authority")
         ident = uuid4().hex
         log["stage"] = "validating_request"
         compiled = compile_request(catalogue, request, ident, test_owner=config["test_owner"],
@@ -604,8 +625,7 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                 raise PolicyError("A local manager may prepare only daytime work")
             options["manager_client"] = slug(manager_client)
             if not compiled["operations"]:
-                from overnight_daytime_policy import capabilities_for, current, installed_runtime_pin
-                _, standing, boundary = current(store, operator)
+                from overnight_daytime_policy import capabilities_for, installed_runtime_pin
                 if (boundary is not None and repo in standing["repositories"]
                         and standing["bindings"].get(manager_client) == manager_transport):
                     options["daytime_boundary_sha256"] = fingerprint(boundary)
@@ -663,6 +683,10 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
         manifest = compile_manifest(config, catalogue, compiled, store.root, provisional=needs_git,
                                     prepared={**options, "historical_findings": historical},
                                     repository_aliases=repository_aliases)
+        if limits is not None:
+            from overnight_daytime_policy import validate_execution
+
+            validate_execution(limits, manifest, config, preparation=True)
         management_window(operator, manifest, time.time())
         until = deadline(manifest["deadline"])
         if manifest["usage"]["mode"] != "required" or until > time.time() + 7 * 86400:

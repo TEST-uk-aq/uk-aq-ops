@@ -28,7 +28,7 @@ from overnight_state import LockBusy, Store, write_atomic
 from overnight_usage import aggregate_usage, usage_report
 from overnight_toolbox import OPERATIONS, Toolbox
 from overnight_toolbox_args import SCHEMAS
-from oscar_mcp import (Arguments, Effort, FreeFormSelection, Name, Percentage, ProposalId, TemplateSelection,
+from oscar_mcp import (Arguments, FreeFormSelection, Name, Percentage, ProposalId, TemplateSelection,
                        TOOL_OUTPUT_BYTES, Tool, encode_json, london_deadline, serve_tunnel_stdio)
 from oscar_mcp_output import diagnostics, project
 
@@ -38,26 +38,39 @@ Files = Annotated[list[FilePath], Field(max_length=MAX_PATHS)]
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 
 
+DaytimeSetting = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
+
+
 class Reserves(Arguments):
-    five_hour: Percentage | None = None
-    weekly: Percentage | None = None
+    five_hour: Percentage | None = Field(default=None, description="Omit to inherit the effective five-hour minimum.")
+    weekly: Percentage | None = Field(default=None, description="Omit to inherit the effective weekly minimum.")
+
+
+class DaytimeTemplateSelection(TemplateSelection):
+    reasoning_effort: DaytimeSetting | None = Field(default=None, description="Optional objective override within active standing policy; ordinarily inherit the proposal or reviewed template effort.")
+
+
+class DaytimeFreeFormSelection(FreeFormSelection):
+    reasoning_effort: DaytimeSetting | None = Field(default=None, description="Optional objective override within active standing policy; ordinarily inherit the proposal effort.")
 
 
 class DaytimeRequest(Arguments):
-    objectives: Annotated[list[TemplateSelection | FreeFormSelection], Field(min_length=1, max_length=1)]
-    deadline: Annotated[str, StringConstraints(min_length=10, max_length=40), AfterValidator(london_deadline)]
+    objectives: Annotated[list[DaytimeTemplateSelection | DaytimeFreeFormSelection], Field(min_length=1, max_length=1)]
+    deadline: Annotated[str, StringConstraints(min_length=10, max_length=40), AfterValidator(london_deadline)] | None = Field(
+        default=None, description="Optional London deadline under active standing authority; omission inherits the permitted duration. Required for manual preparation.")
     files: Files = Field(default_factory=list)
     read_files: Files = Field(default_factory=list)
     allow_dirty: Files = Field(default_factory=list)
     contracts: Annotated[list[FilePath], Field(max_length=8)] = Field(default_factory=list)
     baseline_revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{40}$")] | None = None
     docs_revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{40}$")] | None = None
-    model: Name | None = None
-    reasoning_effort: Effort | None = None
-    speed: Literal["standard", "fast"] = "standard"
+    model: Name | None = Field(default=None, description="Omit to inherit the active standing policy model.")
+    reasoning_effort: DaytimeSetting | None = Field(default=None, description="Omit to inherit the active policy default (normally high). Medium or xhigh may be selected if permitted by standing policy.")
+    speed: DaytimeSetting | None = Field(default=None, description="Omit to inherit the standing policy speed.")
+    turns_per_task: Annotated[int, Field(ge=1, le=100)] | None = Field(default=None, description="Omit to inherit the reviewed default turn budget; explicit values must fit the standing ceiling.")
     usage_phase: Literal["implementation", "rework"] = "implementation"
-    reserves: Reserves = Field(default_factory=Reserves)
-    buffers: Reserves = Field(default_factory=Reserves)
+    reserves: Reserves = Field(default_factory=Reserves, description="Normally omit; explicit reserve values must meet effective standing minima.")
+    buffers: Reserves = Field(default_factory=Reserves, description="Normally omit; explicit buffer values must meet effective standing minima.")
     evidence_queries: Annotated[dict[Name, Annotated[list[dict[str, JsonValue]], Field(min_length=1, max_length=8)]],
                                 Field(max_length=8)] | None = None
 
@@ -110,9 +123,9 @@ class JobReport(Job):
 
 
 TOOLS = {
-    "prepare_daytime": Tool(Prepare, "Turn the current task into one exact, inert TEST objective for Luna. Sol manages preparation and admission under active standing authority.", write=True),
-    "automatic_admit": Tool(Admit, "Admit one exact eligible daytime proposal. On successful launch immediately call job_wait with that job and up to 1800 seconds. A busy executor can be tried later explicitly.", write=True),
-    "daytime_policy_status": Tool(CapabilitySelection, "Read standing admission availability and, for a named TEST repository, discover standing provider reads and reviewed local execution.", idempotent=True),
+    "prepare_daytime": Tool(Prepare, "Prepare one exact inert TEST objective for Luna. Normally omit routine execution parameters to inherit active standing defaults and limits (normally High reasoning). Explicit proposal and objective overrides must comply; Medium or Extra High may be selected when permitted. Preparation validates policy compatibility; admission independently verifies current eligibility.", write=True),
+    "automatic_admit": Tool(Admit, "Independently check current standing authority, allowance and execution eligibility for one exact prepared daytime proposal. Preparation does not guarantee admission. On successful launch immediately call job_wait with that job and up to 1800 seconds. A busy executor can be tried later explicitly.", write=True),
+    "daytime_policy_status": Tool(CapabilitySelection, "Read effective standing daytime authority: active status, defaults, permitted execution values, limits, reserve/buffer minima and included allowance monitoring. For a named TEST repository discover standing provider reads and reviewed local execution.", idempotent=True),
     "prepare_receipt": Tool(Receipt, "Look up one exact Air preparation identity after an uncertain response.", idempotent=True),
     "job_handover": Tool(Handover, "Review the exact completed TEST checkout baseline and handover.", idempotent=True),
     "registration_status": Tool(RegistrationSelection, "Inspect targeted durable TEST registration and current committed authority.", idempotent=True),
@@ -486,7 +499,9 @@ async def serve(binding):
                                  "tools first. Delegate suitable implementation, investigation, authorised validation, "
                                  "diagnosis and corrective work to Luna when reliable and efficient. Supply an objective "
                                  "and acceptance criteria, without duplicating the implementation. If working directly, "
-                                 "record the concise reason. Manage ordinary standing admission yourself. "
+                                 "record the concise reason. Manage ordinary standing admission yourself. Inherit execution defaults; "
+                                 "use Medium for suitable bounded tasks, High for normal substantive work and Extra High for complex tasks when permitted. "
+                                 "Correct incompatible explicit overrides from field diagnostics; do not retry genuine authority or allowance blocks. "
                                  "Discover standing TEST reads and isolated local execution by repository. Delegate investigation "
                                  "with acceptance criteria and let Luna select authorised queries and checks. "
                                  "Only use the exact operator-approved path for exceptional authority. "

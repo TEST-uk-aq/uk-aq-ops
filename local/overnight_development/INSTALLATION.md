@@ -163,9 +163,17 @@ luna activate AIR_PREPARED_VERSION
 luna version
 ```
 
-Use the exact digest from each inspection report and version from each preparation report. If the current Pro SSH forced command references a specific prior version directory, repoint its existing restricted entry to the reviewed new version's interpreter and `overnight_delegation_server.py`. Keep the same settings path, instance, key restrictions and host-key pins. Verify both applications use the existing `luna mcp` entry with `tool_timeout_sec = 3900` on each Mac. Restart Codex desktop and the VS Code Codex extension to reload the server. The ordinary blocking wait requests 1800 seconds. The controller still accepts up to 3600 seconds and leaves 300 seconds of headroom at the maximum on the restricted SSH route and Codex client.
+Use the exact digest from each inspection report and version from each preparation report. If the current Pro SSH forced command references a specific prior version directory, repoint its existing restricted entry to the reviewed new version's interpreter and `overnight_delegation_server.py`. Keep the same settings path, instance, key restrictions and host-key pins. Verify the command using the new Pro version and the existing settings file:
 
-On the Pro, preserve a copy of the existing private daytime policy. Use [the version-3 template](daytime-policy.example.json) at the existing operator setting's absolute `daytime_policy` path, with mode `0600` in its private `0700` directory. Copy only the intended existing repositories, effective reserve/buffer settings, finite per-job limits and client IDs. A local client uses `{"transport":"local"}`. For Air use `{"transport":"ssh","instance":"REVIEWED_PRO_INSTANCE"}` with the instance from the existing Pro restricted delegation binding. Set `mode` to `automatic_bounded` for review. Configure any intended standing TEST reads and local execution using the next section. Leave the three aggregate and expiry fields at JSON null for the approved unlimited standing capacity. Policy creation alone leaves automatic admission inactive.
+```sh
+"$HOME/.local/share/uk-aq-overnight/versions/PRO_PREPARED_VERSION/venv/bin/python" -E -s -B \
+  "$HOME/.local/share/uk-aq-overnight/versions/PRO_PREPARED_VERSION/overnight_delegation_server.py" \
+  --settings "$luna_delegation_server_settings" --check-config
+```
+
+Set `luna_delegation_server_settings` to the exact existing private Pro server settings path. Expect `restricted_pro_binding_ready`. Verify both applications use the existing `luna mcp` entry with `tool_timeout_sec = 3900` on each Mac. Restart Codex desktop and the VS Code Codex extension to reload the server. The ordinary blocking wait requests 1800 seconds. The controller still accepts up to 3600 seconds and leaves 300 seconds of headroom at the maximum on the restricted SSH route and Codex client.
+
+For an already activated version-3 policy, use the [in-place reasoning update](#update-an-existing-standing-daytime-reasoning-policy) below. Preserve the existing file and every unrelated field. For a new persistent policy, use [the version-3 template](daytime-policy.example.json) at the existing operator setting's absolute `daytime_policy` path, with mode `0600` in its private `0700` directory. Copy only the intended existing repositories, effective reserve/buffer settings, finite per-job limits and client IDs. A local client uses `{"transport":"local"}`. For Air use `{"transport":"ssh","instance":"REVIEWED_PRO_INSTANCE"}` with the instance from the existing Pro restricted delegation binding. Set `mode` to `automatic_bounded` for review. Configure any intended standing TEST reads and local execution using the next section. Leave the three aggregate and expiry fields at JSON null for the approved unlimited standing capacity. Policy creation alone leaves automatic admission inactive.
 
 In the Pro's interactive Terminal, using the exact state and operator paths from the existing manager binding:
 
@@ -176,6 +184,57 @@ luna --root "$luna_state" --operator "$luna_operator" daytime-policy-status
 ```
 
 Use the combined `review_sha256` returned by the review command and accept the macOS dialog when the displayed TEST boundary is correct. When script execution is selected, activation first checks containment on the Pro for the selected backend. The persistent status should report `automatic_bounded` and `capability_approval: persistent`. There is no proposal or executor invocation during setup. Use `daytime-policy-disable` with the same parameters and local confirmation to revoke new automatic admission. Existing jobs keep their exact scope; use the existing pause/stop controls when needed. After a reviewed runtime upgrade or ordinary committed source/contract advance, verify status and prepare new jobs against the current pins. A changed boundary or incompatible format requires a fresh review. Changes to code-level isolation, path or broker semantics require incrementing the daytime security boundary version when the canonical inputs do not already reflect them.
+
+### Update an existing standing daytime reasoning policy
+
+After reviewing and installing the same new source revision on both Macs as above, update the existing Pro-local version-3 policy in place through the operator review and activation procedure. Existing policies without `default_reasoning_effort` remain readable with their existing permitted efforts. The legacy High preference is used when permitted. Installing the runtime alone does not grant Medium. Preserve the existing policy ID, bindings, repositories, limits, reserves, buffers, allowance settings and other capabilities.
+
+In the Pro Terminal, set `luna_policy` to the existing absolute private `daytime_policy` file identified by the operator binding. The following command is intended for the current automatic version-3 policy with High and Extra High authorised. It refuses a different starting policy and preserves the exact prior bytes in a new private sibling backup.
+
+```sh
+python3.14 - "$luna_policy" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+path = Path(sys.argv[1])
+if not path.is_absolute() or path.is_symlink() or not path.is_file():
+    raise SystemExit("Select the existing private policy file")
+if (path.stat().st_mode & 0o077 or path.parent.stat().st_mode & 0o077
+        or path.stat().st_uid != os.getuid() or path.parent.stat().st_uid != os.getuid()):
+    raise SystemExit("Policy and directory must be private")
+original = path.read_bytes()
+policy = json.loads(original)
+if (policy.get("version") != 3 or policy.get("mode") != "automatic_bounded"
+        or set(policy.get("efforts", [])) != {"high", "xhigh"}
+        or "default_reasoning_effort" in policy):
+    raise SystemExit("Review the existing policy explicitly before updating")
+backup = path.with_name(path.name + ".before-daytime-reasoning")
+with open(backup, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+    handle.write(original)
+policy["efforts"] = ["medium", "high", "xhigh"]
+policy["default_reasoning_effort"] = "high"
+with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+    json.dump(policy, handle, indent=2)
+    handle.write("\n")
+    temporary = handle.name
+os.replace(temporary, path)
+PY
+luna --root "$luna_state" --operator "$luna_operator" daytime-policy-review
+luna --root "$luna_state" --operator "$luna_operator" daytime-policy-activate --sha256 REVIEW_SHA256
+luna --root "$luna_state" --operator "$luna_operator" daytime-policy-status
+codex mcp list
+```
+
+Review the combined digest and confirm the exact change locally. A modified policy remains inactive until its new digest is activated. Use the returned `review_sha256` as `REVIEW_SHA256`. Verify the effective status reports High as the default and Medium, High and Extra High as permitted, alongside the previously reviewed limits and capability scope. On both Macs refresh Codex desktop and VS Code to reload `luna mcp`. Call `daytime_policy_status` in the refreshed MCP interface. If the Pro forced SSH command pins a version, update that command as described above before refreshing the Air client. The supported rollback restores the byte-exact prior private policy and reviews and activates it using the appropriate installed version. No overnight policy migration is required.
+
+#### Real acceptance of Air delegation and revised policy
+
+The Air correction removes the accidental executor-configuration requirement from proposal canonicalisation and baseline evidence, using the same installed-profile TEST identity selection as the local toolbox. Keep the Air's existing client-only configuration. The Pro retains its dedicated account pin, authenticated executor, registered checkout, independent admission and allowance checks.
+
+Once both runtimes and the reviewed policy are active, start a bounded representative TEST daytime task from the Air. Confirm `daytime_policy_status` reports the revised default, permitted reasoning levels and the unchanged limits. Prepare with the routine execution settings omitted and observe High in the exact proposal; prepare a separate compatible Medium objective and confirm its exact settings. An explicit Low or an out-of-policy budget must be rejected during preparation with its field-specific diagnostic. Use exact inert proposals and admit only the representative task that should actually run. Demonstrate actual Air-to-Pro admission, `job_wait` invocation exit, the actual requested and reported effort, successful criterion dispositions and verified `job_handover` after Dropbox sync. Independently review changed source, first-copy evidence, named structural checks and the unstaged working-tree state. Prepare an Extra High override on a representative need only when permitted; preparation acceptance alone does not establish execution acceptance. Record any real allowance or authority block separately. No Air executor credentials or installation profile change is required.
 
 For rollback, disable new standing admission, resolve and hand over active work, then run `luna rollback` on each Mac. Restore the previous SSH command if it was version-pinned. If restoring a legacy private policy, use its retained explicit activation process. Keep archived source, job evidence and prior runtime directories.
 

@@ -14,10 +14,9 @@ from threading import Lock as ThreadLock
 import time
 
 from overnight_checkout import checkout_lock, read_at
-from overnight_installation import profile_for
+from overnight_installation import local_repository_config
 from overnight_policy import (LONDON, WINDOWS, PolicyError, canonical, clean, contains_secret, fingerprint, keys, relative,
-                              registered_repository, slug, utc, validate_check_rules, validate_test_owner,
-                              validate_tool_profiles)
+                              registered_repository, slug, utc, validate_check_rules, validate_tool_profiles)
 from oscar_mcp_output import RUN
 from overnight_preparation import archive_operation, private_file, private_path, private_parent, unique_fields
 from overnight_state import SHARED_OMISSION, LockBusy, shared_prose
@@ -194,9 +193,7 @@ class Toolbox:
     def __init__(self, store, operator, *, job_resolver=None):
         self.store, self.operator, self.job_resolver = store, operator, job_resolver
         self.catalogue = operator.catalogue()
-        self.config = ({"test_owner": "TEST-uk-aq", "docs_repo": "uk-aq-system-docs"}
-                       if profile_for(__file__) == "toolbox-client" else operator.controller_config())
-        validate_test_owner(self.config["test_owner"])
+        self.config = local_repository_config(operator, __file__)
         self.settings = self.catalogue.get("toolbox", {})
         keys(self.settings, (), ("repositories", "live_sources", "contract_areas", "logs", "promotion_reviews",
                                  "resolved_catalogue", "live_source_map"))

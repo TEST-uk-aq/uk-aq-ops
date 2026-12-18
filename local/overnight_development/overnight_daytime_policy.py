@@ -5,15 +5,17 @@ MCP clients can inspect status and submit an exact eligible proposal, never
 write policy or approval records.
 """
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import time
 
-from overnight_policy import (PolicyError, canonical, contains_secret, evidence_profile, file_hash, fingerprint,
+from overnight_policy import (LONDON, WINDOWS, PolicyError, canonical, clean, contains_secret, deadline, evidence_profile, file_hash, fingerprint,
                               integer, is_within, keys, overnight_auth_home, private_dir, private_file, relative, slug,
                               text, validate_check_rules, validate_config)
 from overnight_state import lock, unique_fields, write_atomic
@@ -57,8 +59,9 @@ def validate(policy):
     }
     version = policy.get("version") if isinstance(policy, dict) else None
     extended = type(version) is int and version == 3 and bool(EXTENSIONS.intersection(policy))
+    defaults = {"default_reasoning_effort"} if version == 3 and "default_reasoning_effort" in policy else set()
     if (type(version) is not int or version not in fields
-            or set(policy) != shared | fields[version] | (EXTENSIONS if extended else set())):
+            or set(policy) != shared | fields[version] | (EXTENSIONS if extended else set()) | defaults):
         raise PolicyError("Use the exact standing daytime policy schema")
     slug(policy["id"])
     if policy["mode"] not in ("manual", "automatic_bounded"):
@@ -78,10 +81,14 @@ def validate(policy):
                     raise PolicyError("Standing policy source ceiling is not canonical")
             elif key in ("clients", "repositories", "checks", "models"):
                 slug(value)
+                if contains_secret(value):
+                    raise PolicyError("Standing policy selectors must be non-sensitive identifiers")
         if len(set(values)) != len(values):
             raise PolicyError("Standing policy lists must be distinct")
-    if not set(policy["speeds"]) <= {"standard", "fast"} or not set(policy["efforts"]) <= {"low", "medium", "high", "xhigh"}:
-        raise PolicyError("Standing policy model settings are unsupported")
+    if not set(policy["speeds"]) <= {"standard", "fast"} or not set(policy["efforts"]) <= {"medium", "high", "xhigh"}:
+        raise PolicyError("Standing daytime speeds must be standard or fast and efforts must be medium, high or xhigh")
+    if defaults and policy["default_reasoning_effort"] not in policy["efforts"]:
+        raise PolicyError("default_reasoning_effort must be one of the permitted efforts")
     for key, ceiling in (("five_hour_reserve", 100), ("five_hour_buffer", 100),
                          ("weekly_reserve", 100), ("weekly_buffer", 100),
                          *((("max_files", 40), ("max_read_files", 40)) if policy["version"] == 1 else ()),
@@ -321,7 +328,8 @@ def security_boundary(store, operator, policy):
         "isolation": {"system_files": SYSTEM_FILES, "system_reads": SYSTEM_READS},
         "source_protections": {"directories": sorted(PROTECTED), "sensitive_files": sorted(SENSITIVE_FILES),
                                "operational_settings": sorted(OPERATIONAL_SETTINGS)},
-        "bindings": policy["bindings"], "execution_policy": {key: policy[key] for key in ("models", "speeds", "efforts")},
+        "bindings": policy["bindings"], "execution_policy": {key: policy[key] for key in
+            ("models", "speeds", "efforts", "default_reasoning_effort") if key in policy},
         "broker": {"source": True, "archives": True, "named_checks": True, "operations": [],
                    "git": [], "live": False, "shell": False},
     }
@@ -391,8 +399,132 @@ def current(store, operator):
             "max_reserved_turns": policy["max_reserved_turns"]}, policy, boundary
 
 
+def preferred(permitted, legacy_default):
+    return legacy_default if legacy_default in permitted else permitted[0]
+
+
+def execution_limits(policy, catalogue):
+    """One effective projection of standing and reviewed catalogue constraints."""
+    from overnight_codex import DEFAULT_MODEL
+
+    base = catalogue["defaults"]
+    usage = base["usage"]
+    profile = catalogue.get("usage_profiles", {}).get("daytime", {})
+    standing_minima = {window: {key: policy[f"{window}_{key}"] for key in ("reserve", "buffer")}
+                       for window in WINDOWS}
+    minima = {window: {key: max(floor, usage[window][key], profile.get(window, {}).get(key, 0))
+                       for key, floor in rules.items()} for window, rules in standing_minima.items()}
+    maximum_seconds = min(policy["max_seconds"], 86400)
+    return {
+        "models": policy["models"], "default_model": preferred(policy["models"], DEFAULT_MODEL),
+        "efforts": policy["efforts"], "default_reasoning_effort": policy.get(
+            "default_reasoning_effort", preferred(policy["efforts"], "high")),
+        "speeds": policy["speeds"], "default_speed": preferred(policy["speeds"], "standard"),
+        "max_turns": policy["max_turns"], "default_turns": min(base["turns_per_task"], policy["max_turns"]),
+        "max_seconds": maximum_seconds, "default_duration_seconds": maximum_seconds,
+        "expires_at_epoch": policy["expires_at_epoch"], "standing_minimums": standing_minima, "minimums": minima,
+        "allowance": {"mode": "included_only", "paid_fallback": False, "monitoring": "required",
+                      "poll_seconds": usage["poll_seconds"], "max_age_seconds": usage["max_age_seconds"],
+                      "absent_window": profile.get("window_plan", usage.get("window_plan", {})).get("absent_window")},
+        "repositories": policy["repositories"], "checks": policy["checks"], "archives": policy["archives"],
+        "max_jobs": policy["max_jobs"], "max_reserved_turns": policy["max_reserved_turns"],
+        "immediate_only": True, "max_objectives": 1, "max_experiments_per_objective": 1,
+        "source_mode": "exact_files" if policy["version"] == 1 else "repository",
+        "checks_mode": "selected" if policy["checks"] else "all_reviewed", "git_publication": False,
+        "remote_mutation": False, "live": False,
+        **({key: policy[key] for key in ("max_files", "max_read_files")} if policy["version"] == 1 else {}),
+    }
+
+
+def policy_conflict(field, value, permitted, default=None, *, omit=True):
+    # Never include unscreened arbitrary user text in preparation/admission errors.
+    requested = clean(repr(value), 100)
+    message = f"{field}: requested {requested}; permitted {permitted}"
+    if default is not None:
+        message += f"; default {default!r}"
+    message += "; omit the override to inherit the default in a fresh proposal" if omit else "; omission cannot resolve this restriction"
+    raise PolicyError(message)
+
+
+def validate_execution(limits, manifest, config, *, preparation=False, now=None, objective_defaults=None):
+    """Check effective settings at both preparation and exact admission."""
+    now = time.time() if now is None else now
+    prefix = "request" if preparation else "manifest"
+    for key, value, allowed, default in (
+        ("model", config["codex_model"], "models", "default_model"),
+        ("reasoning_effort", manifest["reasoning_effort"], "efforts", "default_reasoning_effort"),
+        ("speed", config["codex_speed"], "speeds", "default_speed"),
+    ):
+        if value not in limits[allowed]:
+            field = f"{prefix}.{key}" if preparation or key == "reasoning_effort" else f"config.codex_{key}"
+            policy_conflict(field, value, limits[allowed], limits[default])
+    for index, task in enumerate(manifest["tasks"]):
+        default = objective_defaults[index] if objective_defaults is not None else manifest["reasoning_effort"]
+        effort = task.get("reasoning_effort", default)
+        if effort not in limits["efforts"]:
+            location = "objectives" if preparation else "tasks"
+            can_inherit = default in limits["efforts"]
+            policy_conflict(f"{prefix}.{location}[{index}].reasoning_effort", effort,
+                            limits["efforts"], default if can_inherit else None, omit=can_inherit)
+    turns = manifest["turns_per_task"]
+    if type(turns) is not int or not 1 <= turns <= limits["max_turns"]:
+        policy_conflict(f"{prefix}.turns_per_task", turns, f"1 to {limits['max_turns']}", limits["default_turns"])
+    until = deadline(manifest["deadline"])
+    if not now < until <= now + limits["max_seconds"]:
+        policy_conflict(f"{prefix}.deadline", manifest["deadline"],
+                        f"future deadline within {limits['max_seconds']} seconds", limits["default_duration_seconds"])
+    expiry = limits["expires_at_epoch"]
+    if expiry is not None and until > expiry:
+        policy_conflict(f"{prefix}.deadline", manifest["deadline"],
+                        f"no later than {datetime.fromtimestamp(expiry, LONDON).isoformat()}",
+                        "remaining standing authority duration")
+    usage = manifest["usage"]
+    if usage["mode"] != "required":
+        policy_conflict("manifest.usage.mode", usage["mode"], "required included-only monitoring", "required", omit=False)
+    for window, minima in limits["minimums"].items():
+        for key, floor in minima.items():
+            value = usage[window][key]
+            if type(value) not in (int, float) or not math.isfinite(value) or not floor <= value <= 100:
+                field = f"request.{key}s.{window}" if preparation else f"manifest.usage.{window}.{key}"
+                policy_conflict(field, value, f"{floor} to 100 percent", floor)
+        if sum(usage[window].values()) > 100:
+            field = f"request.reserves.{window} + request.buffers.{window}" if preparation else f"manifest.usage.{window}"
+            policy_conflict(field, usage[window], "reserve plus buffer at most 100 percent", minima,
+                            omit=sum(minima.values()) <= 100)
+
+
+def inherit_execution(request, catalogue, limits, *, now=None):
+    """Resolve omissions only; reject incompatible explicit settings before model discovery."""
+    now = time.time() if now is None else now
+    resolved = deepcopy(request)
+    for field, default in (("model", "default_model"), ("reasoning_effort", "default_reasoning_effort"),
+                           ("speed", "default_speed")):
+        resolved.setdefault(field, limits[default])
+    turns = resolved.pop("turns_per_task", limits["default_turns"])
+    until = now + limits["default_duration_seconds"]
+    if limits["expires_at_epoch"] is not None:
+        until = min(until, limits["expires_at_epoch"])
+    resolved.setdefault("deadline", datetime.fromtimestamp(math.floor(until), LONDON).isoformat())
+    usage = {"mode": catalogue["defaults"]["usage"]["mode"]}
+    for window, minima in limits["minimums"].items():
+        usage[window] = {}
+        for key, floor in minima.items():
+            values = resolved.setdefault(key + "s", {})
+            usage[window][key] = values.setdefault(window, floor)
+    objective_defaults = [catalogue.get("objectives", {}).get(task.get("template"), {}).get("task", {}).get(
+        "reasoning_effort", resolved["reasoning_effort"]) for task in resolved["objectives"]]
+    validate_execution(limits, {"reasoning_effort": resolved["reasoning_effort"], "tasks": resolved["objectives"],
+                                "turns_per_task": turns, "deadline": resolved["deadline"], "usage": usage},
+                       {"codex_model": resolved["model"], "codex_speed": resolved["speed"]},
+                       preparation=True, now=now, objective_defaults=objective_defaults)
+    catalogue["defaults"]["turns_per_task"] = turns
+    return resolved
+
+
 def status(store, operator, *, client=None, transport=None, repository=None):
     state, policy, boundary = current(store, operator)
+    if policy is not None:
+        state["execution_policy"] = execution_limits(policy, operator.catalogue())
     if policy is not None and client is not None:
         state["client_eligible"] = (client in policy["clients"] and
                                     (policy["version"] < 3 or policy["bindings"][client] == transport))
@@ -493,7 +625,8 @@ def eligible(store, operator, policy, boundary, row, manifest, client, transport
     files = direct["files"]
     writes = manifest["repos"][repo]["write"]
     reads = manifest["repos"][repo]["read"]
-    catalogue_repo = operator.catalogue().get("repositories", {}).get(repo)
+    catalogue = operator.catalogue()
+    catalogue_repo = catalogue.get("repositories", {}).get(repo)
     if catalogue_repo is None:
         raise PolicyError("Repository is no longer in the reviewed controller catalogue")
     reviewed_checks = catalogue_repo.get("daytime_checks", {}) if policy["version"] >= 2 else {}
@@ -513,18 +646,8 @@ def eligible(store, operator, policy, boundary, row, manifest, client, transport
         raise PolicyError("Source scope or named checks exceed standing authority")
     if not policy["archives"] or not catalogue_repo["local_checkout"]["archive_writes"]:
         raise PolicyError("First-copy TEST archives are outside standing authority")
-    if (manifest["turns_per_task"] > policy["max_turns"]
-            or datetime.fromisoformat(manifest["deadline"].replace("Z", "+00:00")).timestamp() - time.time() > policy["max_seconds"]
-            or (policy["expires_at_epoch"] is not None and
-                datetime.fromisoformat(manifest["deadline"].replace("Z", "+00:00")).timestamp() > policy["expires_at_epoch"])
-            or manifest["usage"]["mode"] != "required"
-            or manifest["usage"]["five_hour"]["reserve"] < policy["five_hour_reserve"]
-            or manifest["usage"]["five_hour"]["buffer"] < policy["five_hour_buffer"]
-            or manifest["usage"]["weekly"]["reserve"] < policy["weekly_reserve"]
-            or manifest["usage"]["weekly"]["buffer"] < policy["weekly_buffer"]
-            or manifest["reasoning_effort"] not in policy["efforts"]):
-        raise PolicyError("Budget or included allowance differs from standing authority")
     selected = json.loads(row["config"])
+    validate_execution(execution_limits(policy, catalogue), manifest, selected)
     if boundary is not None:
         executor = boundary["executor"]
         if (any(selected.get(key) != executor[key] for key in
@@ -534,11 +657,8 @@ def eligible(store, operator, policy, boundary, row, manifest, client, transport
                 or [selected["docs_repo"], direct["docs_root"], direct["docs_identity"]] != boundary["system_docs"]
                 or any(selected.get("tool_profiles", {}).get(name) != profile
                        for name, profile in boundary["tool_profiles"].items())
-                or admitted_checks != boundary["repositories"][repo]["checks"]
-                or manifest["tasks"][0].get("reasoning_effort", manifest["reasoning_effort"]) not in policy["efforts"]):
+                or admitted_checks != boundary["repositories"][repo]["checks"]):
             raise PolicyError("Exact proposal exceeds the reviewed daytime security boundary")
-    if selected.get("codex_model") not in policy["models"] or selected.get("codex_speed") not in policy["speeds"]:
-        raise PolicyError("Model or speed is outside standing authority")
     count = store.one("""SELECT COUNT(*) AS n FROM events WHERE kind='automatic_daytime_admission'
                        AND json_extract(message,'$.policy_id')=?""", policy["id"])["n"]
     if policy["max_jobs"] is not None and count >= policy["max_jobs"]:

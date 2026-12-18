@@ -15,6 +15,7 @@ from overnight_checkout import (archive_relative, baseline_files, checkout_heade
                                 checkout_identity, git, instructions, read_at,
                                 repository_baseline, source_paths, validate_checkout, verify_docs_pin,
                                 website_archive_workflow)
+from overnight_installation import local_repository_config
 from overnight_policy import PolicyError, content_digest, fingerprint, registered_repository
 from overnight_workspace import archive_eligible
 from overnight_workspace import permitted
@@ -65,7 +66,7 @@ def _roots(operator, repo):
     catalogue = operator.catalogue()
     resolved = catalogue.get("toolbox", {}).get("resolved_catalogue", {})
     registry = resolved.get("repositories", {})
-    test_owner = operator.controller_config()["test_owner"]
+    test_owner = local_repository_config(operator, __file__)["test_owner"]
     repo = registered_repository(repo, registry, test_owner)
     entry = registry.get(repo)
     docs = resolved.get("system_docs")
