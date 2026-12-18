@@ -32,7 +32,12 @@ DENIED = {'archive','archives','node_modules','vendor','dist','build','coverage'
           'artifacts','logs','log','backups','backup','private','secrets','credentials',
           'cache','caches','reports','reviews','promotion_candidates','.git','.venv','venv',
           '.vscode','.idea','.wrangler','.terraform','_codex_context','fixtures','testdata'}
-DENIED_NAME = re.compile(r'(^|[._-])(secret|secrets|credential|credentials|token|tokens|password|passwords|keyring|auth|oauth|cookie|cookies|private|local|backup|dump|trace|transcript|session)([._-]|$)', re.I)
+# Strong indicators remain excluded even in tracked source. Ordinary source
+# names such as *_backup.mjs or *_auth.py are not themselves secret evidence.
+DENIED_NAME = re.compile(r'(^|[._-])(secret|secrets|credential|credentials|password|passwords|keyring|cookie|cookies|private|dump|trace|transcript)([._-]|$)', re.I)
+AMBIGUOUS_NAME = re.compile(r'(^|[._-])(token|tokens|auth|oauth|local|backup|session)([._-]|$)', re.I)
+# Preserve exclusions for common local/backup variants of source files.
+LOCAL_COPY_NAME = re.compile(r'\.(?:local|backup|bak|old|orig|save|copy)(?:\.|$)', re.I)
 # Conservative indicators only. The operator must still review the report locally.
 SECRET = re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16}|sk-[A-Za-z0-9_-]{24,}|AIza[A-Za-z0-9_-]{30,})\b|https?://[^\s/:@]+:[^\s/@]+@|(?im:^\s*["\']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|authorization|aws_secret_access_key)["\']?\s*[:=]\s*["\'][^"\'\r\n]{12,}["\'])')
 MAX_FILE = 512 * 1024
@@ -53,22 +58,39 @@ def git(repo, *args, allowed=(0,)):
         raise ReviewError('A local Git inspection failed; no complete report produced.')
     return p.stdout
 
-def path_eligible(path):
+def exclusion_reason(path, *, tracked):
     p = PurePosixPath(path)
     if p.is_absolute() or '..' in p.parts or not p.parts or any(ord(c)<32 or ord(c)==127 for c in path):
-        return False
+        return 'Unsafe path'
     if any(x.lower() in DENIED or x.startswith('.') and x != '.github' for x in p.parts):
-        return False
-    if DENIED_NAME.search(p.name) or p.name.lower() in {'package-lock.json','deno.lock','ops_vars.txt','env-vars-master.csv'}:
-        return False
+        return 'Excluded directory or hidden path'
+    if DENIED_NAME.search(p.name) or LOCAL_COPY_NAME.search(p.name) or p.name.lower() in {'package-lock.json','deno.lock','ops_vars.txt','env-vars-master.csv'}:
+        return 'Sensitive, local-copy or generated filename'
+    source = p.suffix.lower() in CODE_EXT or p.name in {'Dockerfile','Makefile'}
+    # Allow ambiguous terms only in Git-tracked source; content checks still
+    # inspect both the committed and working versions before exporting.
+    if AMBIGUOUS_NAME.search(p.name) and not (tracked and source):
+        return 'Ambiguous filename in untracked source or non-code content'
     # Config/data JSON is not source by default, except common package/TS manifests.
     if p.suffix.lower() == '.json' and p.name not in {'package.json','tsconfig.json'} and not p.name.startswith('tsconfig.'):
-        return False
+        return 'JSON data or configuration outside recognised templates'
     if p.suffix.lower() in {'.yaml','.yml','.toml','.jsonc'} and not path.startswith('.github/workflows/'):
-        # Only specifically recognised source templates; no general local config.
         if p.name not in {'wrangler.toml','wrangler.jsonc','pyproject.toml'}:
-            return False
-    return p.suffix.lower() in TEXT_EXT or p.name in {'Dockerfile','Makefile'}
+            return 'Configuration outside recognised templates'
+    if p.suffix.lower() not in TEXT_EXT and not source:
+        return 'Unsupported file type'
+    return None
+
+def select_paths(statuses, requested=None):
+    selected, excluded = [], []
+    for path, status in sorted(statuses.items()):
+        reason = ('Outside requested scope' if requested is not None and path not in requested
+                  else exclusion_reason(path, tracked=status != '??'))
+        if reason:
+            excluded.append((path, status, reason))
+        else:
+            selected.append((path, status))
+    return selected, excluded
 
 def paths_from_status(repo):
     raw = git(repo,'status','--porcelain=v1','-z','--untracked-files=all','--no-renames','--ignore-submodules=all')
@@ -152,6 +174,8 @@ def snapshot(repo, head, selected, archive_day):
             new_mode=None if new is None else ('100755' if (repo/path).stat().st_mode & stat.S_IXUSR else '100644')
             diff=emit_diff(old,new,path)
             if old is None: archive='New file: no original archive required'
+            elif any(part.lower() in {'test','tests','__tests__'} for part in PurePosixPath(path).parts[:-1]) or re.search(r'\.(?:test|spec)\.[^.]+$', PurePosixPath(path).name, re.I):
+                archive='Not checked: test source (archive exempt)'
             elif PurePosixPath(path).suffix.lower() not in CODE_EXT and PurePosixPath(path).name not in {'Dockerfile','Makefile'}:
                 archive='Not checked: non-code file or template'
             else:
@@ -184,7 +208,7 @@ def main():
     filters={}
     for value in args.path:
         key,sep,path=value.partition(':')
-        if not sep or key not in names or not path_eligible(path): p.error('Each --path must name an eligible exact path in a selected TEST repository.')
+        if not sep or key not in names or not path: p.error('Each --path must name an eligible exact path in a selected TEST repository.')
         filters.setdefault(key,set()).add(path)
     batches=[]
     for key in names:
@@ -199,28 +223,32 @@ def main():
         if not re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)'+re.escape(expected)+r'(?:\.git)?/?',origin,re.I):
             raise ReviewError(f'{key}: origin identity not verified as the expected TEST GitHub repository.')
         head,branch=identity(repo); statuses=paths_from_status(repo)
-        selected=[(x,s) for x,s in sorted(statuses.items()) if path_eligible(x) and (key not in filters or x in filters[key])]
+        selected,excluded=select_paths(statuses, filters.get(key))
         if key in filters and not filters[key].issubset({x for x,_ in selected}):
             raise ReviewError(f'{key}: one or more requested paths are not eligible changed files.')
-        print(f'\n{key}: {len(selected)} selected, {len(statuses)-len(selected)} excluded or outside scope')
+        print(f'\n{key}: {len(selected)} selected, {len(excluded)} excluded or outside scope')
         for path,status in selected: print(f'  {status} {path}')
-        batches.append((key,repo,head,branch,statuses,selected))
-    if sum(len(b[-1]) for b in batches)>MAX_FILES: raise ReviewError('Too many changed source files; narrow with --path or fewer repositories.')
+        for path,status,reason in excluded: print(f'  EXCLUDED {status} {ascii(path)}: {reason}')
+        batches.append((key,repo,head,branch,statuses,selected,excluded))
+    if sum(len(b[-2]) for b in batches)>MAX_FILES: raise ReviewError('Too many changed source files; narrow with --path or fewer repositories.')
     if args.list: return
-    if not any(b[-1] for b in batches): print('\nNo eligible changes to export.'); return
+    if not any(b[-2] for b in batches): print('\nNo eligible changes to export.'); return
     print('\nThe report may contain sensitive source; review it locally before uploading. Stop active writers if the export detects changes.')
     lines=['UK AQ local TEST implementation review',dt.datetime.now(ZoneInfo('Europe/London')).isoformat(),f'Archive date: {args.archive_date}',
            'Scope: selected eligible text source only; working tree versus observed HEAD (includes staged and unstaged net changes).',
            'Not an agent attribution report. Review locally before sharing.',
-           'Excluded paths and omitted files are not reviewed. Index-only differences are shown in status, not as separate patches.']
+           'Excluded paths and omitted files are not reviewed. Index-only differences are shown in status, not as separate patches.',
+           'Archive checks apply to the selected date only; an earlier valid first copy is not disproved by a missing or differing result.']
     total=0
-    for key,repo,head,branch,statuses,selected in batches:
+    for key,repo,head,branch,statuses,selected,excluded in batches:
         first=snapshot(repo,head,selected,args.archive_date)
         second=snapshot(repo,head,selected,args.archive_date)
         if first!=second or identity(repo)!=(head,branch) or paths_from_status(repo)!=statuses:
             raise ReviewError(f'{key}: working tree changed during export; stop active writers and rerun.')
-        lines += ['',f'===== {key} =====',f'Branch: {branch}',f'HEAD: {head}',f'Eligible selected: {len(selected)}; excluded/outside scope: {len(statuses)-len(selected)}', '===== FILE STATUS =====']
+        lines += ['',f'===== {key} =====',f'Branch: {branch}',f'HEAD: {head}',f'Eligible selected: {len(selected)}; excluded/outside scope: {len(excluded)}', '===== FILE STATUS =====']
         lines += [f'{s} {path}' for path,s in selected]
+        lines += ['===== EXCLUDED PATHS (NO CONTENT READ) =====']
+        lines += [f'{status} {ascii(path)}: {reason}' for path,status,reason in excluded] or ['(None)']
         lines += ['===== DIFF AND ARCHIVE CHECK =====']
         for path,status,old,new,om,nm,diff,archive in first:
             lines += ['',f'FILE: {path} [{status}]',f'Archive: {archive}']
@@ -228,7 +256,7 @@ def main():
             lines += [f'Baseline SHA256: {old}',f'Working SHA256: {new}',f'Mode: {om or "absent"} -> {nm or "absent"}',diff or '(No net text difference from HEAD.)']
             total+=len(diff.encode('utf-8'))
             if total>MAX_TOTAL: raise ReviewError('Report exceeds size limit; narrow selection.')
-    for key,repo,head,branch,statuses,selected in batches:
+    for key,repo,head,branch,statuses,selected,excluded in batches:
         if identity(repo)!=(head,branch) or paths_from_status(repo)!=statuses:
             raise ReviewError(f'{key}: repository status changed during multi-repository export; rerun.')
     lines += ['', '===== END OF REVIEW =====','']
