@@ -30,6 +30,16 @@ SECRET_LITERAL = re.compile(
          (?: (?P<quote>['"])(?P<quoted>[^'"\r\n]+)(?P=quote)(?!['"])
              | (?P<bare>[^\s'",;]+))"""
 )
+FETCH_CREDENTIALS_MODE = re.compile(
+    r"""(?x)(?:(?<=\{)|(?<=,))[ \t\r\n]*
+       (?P<key>credentials)
+       [ \t\r\n]*:[ \t\r\n]*(?P<quote>['"])(?:omit|same-origin|include)(?P=quote)
+       (?=[ \t\r\n]*[,}])"""
+)
+CREDENTIAL_SCREENING_DIAGNOSTIC = (
+    "Source matched credential screening; archive eligibility was not determined. "
+    "Source content and fingerprint withheld."
+)
 PLACEHOLDER = re.compile(
     r"(?i)^(?:<[^>]+>|\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*|"
     r"(?:your|example|sample|dummy|placeholder|replace[-_]?me|change[-_]?me|redacted|test|fake)(?:[-_].*)?|"
@@ -63,6 +73,13 @@ LIST_ASSIGNMENT = re.compile(rf'(?m)^[ \t]*({ENV_NAME})="([^"\r\n]*)"[ \t]*\r?$'
 
 class PolicyError(ValueError):
     """A rejected configuration or scoped request."""
+
+
+class CredentialScreeningError(PolicyError):
+    """Source content was withheld after matching credential screening."""
+
+    def __init__(self):
+        super().__init__(CREDENTIAL_SCREENING_DIAGNOSTIC)
 
 
 def shell_context(text, indent=0):
@@ -178,17 +195,24 @@ def redact(value):
                 return match[0]
         return "[redacted]"
 
+    def redact_literals(text):
+        fetch_modes = {(match.start("key"), match.end())
+                       for match in FETCH_CREDENTIALS_MODE.finditer(text)}
+        return SECRET_LITERAL.sub(
+            lambda match: match[0] if match.span() in fetch_modes else literal(match), text
+        )
+
     parts = []
     position = 0
     for start, end in sorted(set(cloud_run_binding_lists(value))):
-        parts.append(SECRET_LITERAL.sub(literal, value[position:start]))
+        parts.append(redact_literals(value[position:start]))
         expands_variables = value[start - 1] != "'"
         parts.append(",".join(
             item if NAMED_BINDING.fullmatch(item) and (expands_variables or "$" not in item) else "[redacted]"
             for item in value[start:end].split(",")
         ))
         position = end
-    parts.append(SECRET_LITERAL.sub(literal, value[position:]))
+    parts.append(redact_literals(value[position:]))
     return "".join(parts)
 
 

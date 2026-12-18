@@ -125,12 +125,20 @@ class Blob:
     digest: str | None = None
     data: bytes | None = None
     proof: object = None
+    withheld_reason: str | None = None
 
     @classmethod
     def measured(cls, data, mode):
         size = len(data)
         if b"\x00" in data:
             return cls("binary", mode, size, proof=content_digest(data))
+        try:
+            text = data.decode("utf-8")
+        except UnicodeError:
+            return cls("withheld", mode, None, proof=content_digest(data))
+        if contains_secret(text):
+            return cls("withheld", mode, None, proof=content_digest(data),
+                       withheld_reason="credential_screening")
         if safe_text(data) is None:
             return cls("withheld", mode, None, proof=content_digest(data))
         digest = content_digest(data)

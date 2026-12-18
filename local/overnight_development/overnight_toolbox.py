@@ -15,7 +15,8 @@ import time
 
 from overnight_checkout import checkout_lock, read_at
 from overnight_installation import local_repository_config
-from overnight_policy import (LONDON, WINDOWS, PolicyError, canonical, clean, contains_secret, fingerprint, keys, relative,
+from overnight_policy import (CREDENTIAL_SCREENING_DIAGNOSTIC, LONDON, WINDOWS, CredentialScreeningError,
+                              PolicyError, canonical, clean, contains_secret, fingerprint, keys, relative,
                               registered_repository, slug, utc, validate_check_rules, validate_tool_profiles)
 from oscar_mcp_output import RUN
 from overnight_preparation import archive_operation, private_file, private_path, private_parent, unique_fields
@@ -67,6 +68,8 @@ def evidence_rows(rows, page, *, coverage=None, size=10):
 
 
 def identity_digest(source):
+    if any(file.state == "withheld" for file in source.working.values()):
+        return None
     return fingerprint({"head": source.header["head"], "index": source.header["index"],
                         "files": {name: file.public() for name, file in sorted(source.working.items())}})
 
@@ -163,6 +166,8 @@ class RequestMetrics:
 
 def archive_failure_reason(exc):
     """Classify archive failures without returning private paths or raw diagnostics."""
+    if isinstance(exc, CredentialScreeningError):
+        return CREDENTIAL_SCREENING_DIAGNOSTIC
     if isinstance(exc, LockBusy):
         return "local_checkout_busy"
     if isinstance(exc, Drift):

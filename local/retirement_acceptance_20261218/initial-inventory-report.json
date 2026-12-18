@@ -1,0 +1,229 @@
+{
+  "ok": true,
+  "observation_generation": "v3",
+  "started_at": "2026-12-18T15:57:12.704Z",
+  "completed_at": "2026-12-18T15:57:49.804Z",
+  "inventory_mode": "hierarchical",
+  "observation_history_index_authority": "v3",
+  "source_root": "uk_aq_r2:uk-aq-history-cic-test-v3-accept-20261014",
+  "observations_prefix": "history/v3/observations",
+  "core_prefix": "history/v3/core",
+  "observations_root_manifest_key": "history/v3/observations/_manifests/manifest.json",
+  "observations_source_root_hash": "729bb55ad632857317f59780c2a5e0457f09efe6b5135a41fd5391c990f31b32",
+  "previous_source_root_hash": null,
+  "source_root_unchanged": false,
+  "inventory_root_key": "history/_index_v3/backup_inventory_v2/root.json",
+  "inventory_root_changed": true,
+  "inventory_root_written": true,
+  "dry_run": false,
+  "timeseries_binding_backup_mode": "individual",
+  "first_build": true,
+  "years_total": 2,
+  "years_inspected": 2,
+  "years_skipped_by_hash": 0,
+  "months_total": 2,
+  "months_inspected": 2,
+  "months_skipped_by_hash": 0,
+  "month_shards_changed": 2,
+  "month_shards_written": 2,
+  "month_shards": [
+    {
+      "year": "2026",
+      "month": "07",
+      "shard_key": "history/_index_v3/backup_inventory_v2/observations/year=2026/month=07.json",
+      "changed": true,
+      "written": true,
+      "day_count": 3
+    },
+    {
+      "year": "2099",
+      "month": "01",
+      "shard_key": "history/_index_v3/backup_inventory_v2/observations/year=2099/month=01.json",
+      "changed": true,
+      "written": true,
+      "day_count": 2
+    }
+  ],
+  "full_scan_day_count": null,
+  "full_scan_hierarchy_agreed": null,
+  "timeseries_binding": {
+    "source_prefix": "history/_index_v3/timeseries_binding",
+    "range_size": 1000,
+    "previous_unit_source": null,
+    "physical_listing_performed": false,
+    "physical_listing_skipped": true,
+    "physical_bindings_listed": 0,
+    "listed": 515,
+    "reused_by_metadata": 0,
+    "read_and_hashed": 0,
+    "source_manifest_root_key": "history/_index_v3/timeseries_binding/_manifests/root.json",
+    "source_manifest_root_hash": "1c884f4a2baadd3318c033f14b19ec161e3145aa3149af97971fe9081183f678",
+    "source_ranges_inspected": 12,
+    "source_ranges_skipped_by_hash": 0,
+    "range_count": 12,
+    "range_shards_changed": 12,
+    "range_shards_written": 12,
+    "ranges": [
+      {
+        "range_start": 47000,
+        "range_end": 47999,
+        "source_range_hash": "8332031715f1d3e970be091747226363df74ac21a6ecd2e643f50f5354498b77",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=047000-047999.json",
+        "unit_count": 76,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 48000,
+        "range_end": 48999,
+        "source_range_hash": "2ebb89617c8c924a32c73ed33aef2a09740eefcb0486fa70a3c341d838ce4ccb",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=048000-048999.json",
+        "unit_count": 150,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 3022000,
+        "range_end": 3022999,
+        "source_range_hash": "12445a06acdd0e8ea51cd28efedfeecffdf04079d087a70771933bfbebb3e15e",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=3022000-3022999.json",
+        "unit_count": 2,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 3061000,
+        "range_end": 3061999,
+        "source_range_hash": "34599e8717d7b3f2e6ac85ad23dcee07385270e479be51abca275956a490eca8",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=3061000-3061999.json",
+        "unit_count": 2,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 7225000,
+        "range_end": 7225999,
+        "source_range_hash": "87bdbcb954aa55524344adb9cfd5a8d109a715d86c71119b8a7b1255bbb4367e",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=7225000-7225999.json",
+        "unit_count": 8,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 7647000,
+        "range_end": 7647999,
+        "source_range_hash": "e9903e228ec6625efbe6f7561794def4922b19dceddb6330eecaf1058efc5c20",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=7647000-7647999.json",
+        "unit_count": 4,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 8317000,
+        "range_end": 8317999,
+        "source_range_hash": "c072cc068dc31d4a026fbca1723322ecfb5770fca3e4f8b974da7e91fe318af1",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=8317000-8317999.json",
+        "unit_count": 249,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 8951000,
+        "range_end": 8951999,
+        "source_range_hash": "37135e282a601a526ef22be7016e73e2f65c96e15f51e25a65c317439acb999f",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=8951000-8951999.json",
+        "unit_count": 4,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 14581000,
+        "range_end": 14581999,
+        "source_range_hash": "bbf6721fa7530fa2d9d12c92326fde05975521561955dd5fb1be23771748004e",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=14581000-14581999.json",
+        "unit_count": 2,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 16143000,
+        "range_end": 16143999,
+        "source_range_hash": "9575c719a27a249c2e9e05523a78bff50fd087bb73a1d43e2ec838f2c3f79b3c",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=16143000-16143999.json",
+        "unit_count": 12,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 17895000,
+        "range_end": 17895999,
+        "source_range_hash": "8c6c73cac703d4861be2ea45ca7925d0b1b4699dc74484ee9ab316015d79124e",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=17895000-17895999.json",
+        "unit_count": 2,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      },
+      {
+        "range_start": 19951000,
+        "range_end": 19951999,
+        "source_range_hash": "1d2c58f9723aa533d828ca57eff24189a7e7a9367f35fb91db43ce89d1528303",
+        "inventory_shard_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/range=19951000-19951999.json",
+        "unit_count": 4,
+        "changed": true,
+        "written": true,
+        "skipped_by_source_hash": false
+      }
+    ],
+    "inventory_root_key": "history/_index_v3/backup_inventory_v2/timeseries_binding/root.json",
+    "source_root_hash": "968eec8885f2c83596294096e2127df7b2af6062d7120033d3358b57ae9bf7b7",
+    "inventory_root_changed": true,
+    "inventory_root_written": true
+  },
+  "timeseries_binding_packs": {
+    "available": false,
+    "required": false,
+    "error": "Invalid JSON at history/_backup_packs_v1/timeseries_binding/generation=v3/root.json: Unexpected end of JSON input"
+  },
+  "core": {
+    "source_prefix": "history/v3/core",
+    "previous_unit_source": null,
+    "listed": 0,
+    "reused_by_metadata": 0,
+    "read_and_hashed": 0,
+    "inventory_shard_key": "history/_index_v3/backup_inventory_v2/global/core.json",
+    "source_hash": "68c56a503103699eadc81178be347880ec3114e401a4c8a8ae48846e78158856",
+    "inventory_shard_changed": true,
+    "inventory_shard_written": true
+  },
+  "run_manifests": {
+    "listed": 0,
+    "reused_by_metadata": 0,
+    "read_and_hashed": 0,
+    "inventory_shard_key": "history/_index_v3/backup_inventory_v2/global/observation_run_manifests.json",
+    "inventory_shard_changed": true,
+    "inventory_shard_written": true
+  },
+  "latest_timeseries": {
+    "source_path": "history/_index_v3/observations_timeseries_latest.json",
+    "sha256": "5a1dc8171d59a7280df340e2fae035f27cb79449580b0d5fe020e0ad4aa186ab",
+    "byte_size": 22881,
+    "inventory_identity_reused": false
+  },
+  "verification": {
+    "active": false,
+    "latest_present": false,
+    "connector_manifests": 0,
+    "source_root_hash": null
+  }
+}

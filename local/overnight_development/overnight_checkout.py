@@ -13,8 +13,9 @@ import subprocess
 import time
 from uuid import uuid4
 
-from overnight_policy import (LONDON, REVISION, PolicyError, canonical, clean, contains_secret, content_digest,
-                              fingerprint, integer, keys, private_dir, relative, slug)
+from overnight_policy import (CREDENTIAL_SCREENING_DIAGNOSTIC, LONDON, REVISION, CredentialScreeningError,
+                              PolicyError, canonical, clean, contains_secret, content_digest, fingerprint, integer,
+                              keys, private_dir, relative, slug)
 from overnight_isolation import daytime_container, native_command
 from overnight_remote import AUTHORITY_MARKER
 from overnight_state import lock
@@ -138,7 +139,7 @@ def read_checkout_file(root, path, identity):
 
 def screened_source(data):
     if data is not None and contains_secret(data.decode("utf-8")):
-        raise PolicyError("Probable credential in scoped source")
+        raise CredentialScreeningError()
     return data
 
 
@@ -724,6 +725,8 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                     source.instructions([name])
                     if needed:
                         head, index, work = (source.file(endpoint, name) for endpoint in ("head", "index", "worktree"))
+                        if work.state == "withheld" and work.withheld_reason == "credential_screening":
+                            raise CredentialScreeningError()
                         if work.state not in ("present", "missing"):
                             raise PolicyError("Archive requires reviewed regular TEST source")
                         clean_baseline = head == index == work
@@ -736,7 +739,9 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                                         repository=repo))
             except (PolicyError, OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
                 rows.append({"path": name, "status": "blocked",
-                             "reason": str(exc) if isinstance(exc, PolicyError) else "unsafe_or_unreadable_file"})
+                             "reason": CREDENTIAL_SCREENING_DIAGNOSTIC
+                             if isinstance(exc, CredentialScreeningError) else
+                             str(exc) if isinstance(exc, PolicyError) else "unsafe_or_unreadable_file"})
         if source is not None:
             source.validate()
     return {"repository": repo, "operation": f"archive_{action}", "files": rows}
