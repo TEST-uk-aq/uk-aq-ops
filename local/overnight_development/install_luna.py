@@ -23,6 +23,7 @@ BIN = Path.home() / ".local/bin/luna"
 ENTRYPOINT = "install_luna.sh"
 MANAGER_SETTINGS = Path.home() / ".config/uk-aq-overnight/manager.json"
 DELEGATION_SERVER = "overnight_delegation_server.py"
+HOMEBREW_CELLARS = (Path("/opt/homebrew/Cellar"), Path("/usr/local/Cellar"))
 LOCAL_CAPABILITIES = {
     "archive_ensure", "archive_prepare", "archive_status", "archive_verify",
     "repo_status", "repo_changes", "file_compare", "repo_compare", "promotion_check",
@@ -970,38 +971,97 @@ def _silent(argv, *, timeout=30, input_data=None, capture=False, target=None):
     return result.stdout if capture else True
 
 
+def _approved_homebrew_cellar(path, info):
+    if (path not in HOMEBREW_CELLARS or not stat.S_ISDIR(info.st_mode) or
+            info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o775):
+        return False
+    try:
+        prefix = path.parent
+        prefix_info = prefix.lstat()
+        if (not stat.S_ISDIR(prefix_info.st_mode) or prefix.resolve(strict=True) != prefix or
+                prefix_info.st_mode & 0o022):
+            return False
+    except OSError:
+        return False
+    group = _silent(["/usr/bin/stat", "-f", "%Sg", str(path)], timeout=3, capture=True)
+    return group is not None and group.strip() == b"admin"
+
+
+def _check_interpreter_ancestor(path, info):
+    if not stat.S_ISDIR(info.st_mode):
+        raise InstallError("Resolved interpreter ancestor is not a directory")
+    if info.st_mode & stat.S_IWOTH:
+        raise InstallError("Resolved interpreter ancestor is world-writable")
+    if info.st_mode & stat.S_IWGRP:
+        if path in HOMEBREW_CELLARS:
+            if not _approved_homebrew_cellar(path, info):
+                raise InstallError(
+                    "Homebrew Cellar group-write permissions do not match the reviewed operator/admin 0775 layout")
+        else:
+            raise InstallError("Resolved interpreter ancestor is group-writable outside a standard Homebrew Cellar")
+
+
 def runtime_python(target):
     target = Path(target)
     venv = target / "venv"
     bindir = venv / "bin"
     interpreter = bindir / "python"
-    try:
-        for directory in (venv, bindir):
+    for label, directory in (("virtual environment", venv), ("virtual environment bin", bindir)):
+        try:
             info = directory.lstat()
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or
-                    info.st_mode & 0o022 or directory.resolve(strict=True) != directory):
-                raise InstallError("Prepared runtime Python executable is missing or unsafe")
+        except OSError:
+            raise InstallError(f"Prepared runtime {label} directory is missing or cannot be inspected") from None
+        if not stat.S_ISDIR(info.st_mode):
+            raise InstallError(f"Prepared runtime {label} path is not a real directory")
+        if info.st_uid != os.getuid():
+            raise InstallError(f"Prepared runtime {label} directory is not owned by the current operator")
+        if info.st_mode & stat.S_IWOTH:
+            raise InstallError(f"Prepared runtime {label} directory is world-writable")
+        if info.st_mode & stat.S_IWGRP:
+            raise InstallError(f"Prepared runtime {label} directory is group-writable")
+        try:
+            if directory.resolve(strict=True) != directory:
+                raise InstallError(f"Prepared runtime {label} directory is not canonical")
+        except OSError:
+            raise InstallError(f"Prepared runtime {label} directory cannot be resolved") from None
+    try:
         link = interpreter.lstat()
-        if stat.S_ISLNK(link.st_mode):
-            if link.st_uid != os.getuid():
-                raise InstallError("Prepared runtime Python executable is missing or unsafe")
-        elif (not stat.S_ISREG(link.st_mode) or link.st_uid != os.getuid() or link.st_mode & 0o022):
-            raise InstallError("Prepared runtime Python executable is missing or unsafe")
+    except OSError:
+        raise InstallError("Prepared runtime Python link is missing or cannot be inspected") from None
+    if stat.S_ISLNK(link.st_mode):
+        if link.st_uid != os.getuid():
+            raise InstallError("Prepared runtime Python link is not owned by the current operator")
+    elif not stat.S_ISREG(link.st_mode):
+        raise InstallError("Prepared runtime Python path is neither a regular file nor a symbolic link")
+    elif link.st_uid != os.getuid():
+        raise InstallError("Prepared runtime Python file is not owned by the current operator")
+    elif link.st_mode & stat.S_IWOTH:
+        raise InstallError("Prepared runtime Python file is world-writable")
+    elif link.st_mode & stat.S_IWGRP:
+        raise InstallError("Prepared runtime Python file is group-writable")
+    try:
         resolved = interpreter.resolve(strict=True)
         executable = resolved.stat()
-        if (not stat.S_ISREG(executable.st_mode) or executable.st_uid not in (0, os.getuid()) or
-                executable.st_mode & 0o022 or not os.access(interpreter, os.X_OK)):
-            raise InstallError("Prepared runtime Python executable is missing or unsafe")
-        for parent in resolved.parents:
-            parent_info = parent.stat()
-            if not stat.S_ISDIR(parent_info.st_mode) or parent_info.st_mode & 0o022:
-                raise InstallError("Prepared runtime Python executable is missing or unsafe")
-            if parent == Path("/"):
-                break
-    except InstallError:
-        raise
     except OSError:
-        raise InstallError("Prepared runtime Python executable is missing or unsafe") from None
+        raise InstallError("Prepared runtime Python link target is missing or cannot be resolved") from None
+    if not stat.S_ISREG(executable.st_mode):
+        raise InstallError("Resolved runtime Python target is not a regular file")
+    if executable.st_uid not in (0, os.getuid()):
+        raise InstallError("Resolved runtime Python target is not owned by root or the current operator")
+    if executable.st_mode & stat.S_IWOTH:
+        raise InstallError("Resolved runtime Python target is world-writable")
+    if executable.st_mode & stat.S_IWGRP:
+        raise InstallError("Resolved runtime Python target is group-writable")
+    if not os.access(interpreter, os.X_OK):
+        raise InstallError("Resolved runtime Python target is not executable")
+    for parent in resolved.parents:
+        try:
+            parent_info = parent.stat()
+        except OSError:
+            raise InstallError("Resolved interpreter ancestor cannot be inspected") from None
+        _check_interpreter_ancestor(parent, parent_info)
+        if parent == Path("/"):
+            break
     probe = _silent([str(interpreter), "-E", "-s", "-B", "-c",
                      "import json,sys; print(json.dumps([list(sys.version_info[:2]),sys.prefix,sys.base_prefix]))"],
                     timeout=10, capture=True, target=target)
