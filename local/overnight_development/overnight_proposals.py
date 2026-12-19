@@ -207,7 +207,10 @@ def summary(store, ident):
     public_direct = ({"source_mode": "repository", "head": direct["head"],
                       "inventory_sha256": fingerprint(direct["files"]),
                       "pre_existing_edits": sum(bool(item["dirty"]) for item in direct["files"].values())}
-                     if direct and direct.get("source_mode") == "repository" else direct)
+                     if direct and direct.get("source_mode") == "repository" else
+                     {key: value for key, value in direct.items()
+                      if key not in ("identity", "git_identity", "docs_identity")}
+                     if direct else None)
     return {"proposal": ident, "sha256": row["sha256"],
             **({"direct_checkout": public_direct} if direct else {}), "capabilities_sha256": row["capabilities"],
             "created_at": utc(row["created"]), "authorised_run": row["run"],

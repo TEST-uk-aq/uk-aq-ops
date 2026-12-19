@@ -237,7 +237,7 @@ class LocalGit:
         for path, identity in ((self.root,self.identity),(self.git_dir,self.git_identity)):
             observed=path.lstat()
             if not stat.S_ISDIR(observed.st_mode) or (observed.st_dev,observed.st_ino)!=identity:
-                raise Drift("Registered local source identity changed during inspection")
+                raise Drift("Local checkout or Git directory changed during the protected operation")
         if self.root.resolve(strict=True)!=self.root:
             raise Drift("Registered local source path changed during inspection")
 

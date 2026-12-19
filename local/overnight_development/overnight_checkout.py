@@ -198,6 +198,36 @@ def checkout_identity(root, owner, repository):
     return path, [info.st_dev, info.st_ino]
 
 
+def git_directory_identity(root):
+    path = Path(root) / ".git"
+    try:
+        observed = path.lstat()
+    except OSError:
+        raise PolicyError("Local Git directory changed during the protected operation") from None
+    if not stat.S_ISDIR(observed.st_mode):
+        raise PolicyError("Local Git directory changed during the protected operation")
+    return [observed.st_dev, observed.st_ino]
+
+
+def valid_directory_identity(value):
+    return (isinstance(value, list) and len(value) == 2
+            and all(type(part) is int and part >= 0 for part in value))
+
+
+def validate_checkout_directories(root, identity, expected_git_identity=None):
+    try:
+        observed_root = Path(root).lstat()
+    except OSError:
+        raise PolicyError("Local checkout root changed during the protected operation") from None
+    if (not stat.S_ISDIR(observed_root.st_mode)
+            or [observed_root.st_dev, observed_root.st_ino] != identity):
+        raise PolicyError("Local checkout root changed during the protected operation")
+    observed_git_identity = git_directory_identity(root)
+    if expected_git_identity is not None and observed_git_identity != expected_git_identity:
+        raise PolicyError("Local Git directory changed during the protected operation")
+    return observed_git_identity
+
+
 def checkout_lock(path, *, shared=False, observer=None):
     directory = private_dir(Path.home() / ".local/state/uk-aq-overnight-checkout-locks")
     return lock(directory / (fingerprint(str(path)) + ".lock"), shared=shared, observer=observer,
@@ -407,12 +437,6 @@ def register(catalogue, config, repo):
                 or registered.get("local_checkout", {}).get("root") != local["root"]):
             raise PolicyError("Registered TEST checkout identity differs from the direct catalogue")
     identity = checkout_identity(local["root"], config["test_owner"], actual)
-    if record:
-        root, root_identity = identity
-        git_info = (root / ".git").stat()
-        if (record.get("root_identity") != root_identity or
-                record.get("git_identity") != [git_info.st_dev, git_info.st_ino]):
-            raise PolicyError("Registered TEST checkout directory identity changed")
     return entry, local, *identity
 
 
@@ -437,6 +461,11 @@ def prepare_checkout(catalogue, config, repo, request, *, timings=None):
             raise PolicyError("Use exact writable paths within the reviewed checkout scope")
     review = entry["review"]
     with checkout_lock(path):
+        observed_path, observed_identity = checkout_identity(str(path), config["test_owner"], actual_repository(repo))
+        if observed_path != path or observed_identity != identity:
+            raise PolicyError("Local checkout root changed before proposal preparation")
+        git_identity = git_directory_identity(path)
+        validate_checkout_directories(path, identity, git_identity)
         header = checkout_header(path, identity)
         if broad:
             baseline, staged_entries = repository_baseline(path, identity, include_staged=True, timings=timings)
@@ -445,6 +474,7 @@ def prepare_checkout(catalogue, config, repo, request, *, timings=None):
         applicable = instructions(path, identity, review, baseline if broad else reads, current=True, timings=timings)
         if checkout_header(path, identity) != header:
             raise PolicyError("Checkout changed during baseline review")
+        validate_checkout_directories(path, identity, git_identity)
         if not broad and {name for name, item in baseline.items() if item["dirty"]} != set(dirty):
             actual = sorted(name for name, item in baseline.items() if item["dirty"])
             raise PolicyError("Explicitly review the exact pre-existing scoped edits: " + ", ".join(actual))
@@ -472,8 +502,12 @@ def prepare_checkout(catalogue, config, repo, request, *, timings=None):
                  for name in sorted(allowed)}
     if git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip() != revision:
         raise PolicyError("System Docs advanced during proposal preparation")
+    with checkout_lock(path, shared=True):
+        if checkout_header(path, identity) != header:
+            raise PolicyError("Checkout changed during proposal preparation")
+        validate_checkout_directories(path, identity, git_identity)
     staged = {name: [mode.decode(), oid.decode()] for name, (mode, oid) in staged_entries.items()}
-    return {"root": str(path), "identity": identity, **header, "staged": staged,
+    return {"root": str(path), "identity": identity, "git_identity": git_identity, **header, "staged": staged,
             **({"source_mode": "repository"} if broad else {}),
             "registered_repository": (catalogue.get("toolbox", {}).get("resolved_catalogue", {})
                                       .get("repositories", {}).get(repo, {}).get("registration", {})
@@ -520,19 +554,31 @@ def verify_docs_pin(root, owner, repository, revision, hashes, *, identity=None,
     return head
 
 
-def validate_checkout(run, *, snapshots=(), initial_admission=False, timings=None):
+def validate_checkout(run, *, snapshots=(), initial_admission=False, timings=None,
+                      operation_git_identity=None):
     manifest, config = run["manifest"], run["config"]
     direct = manifest["direct_checkout"]
     broad = direct.get("source_mode") == "repository"
     repo = manifest["tasks"][0]["repo"]
     root, identity = checkout_identity(direct["root"], config["test_owner"],
                                        direct.get("registered_repository", actual_repository(repo)))
+    if identity != direct["identity"]:
+        raise PolicyError("Approved checkout root directory changed")
+    if operation_git_identity is None:
+        operation_git_identity = git_directory_identity(root)
+    elif not valid_directory_identity(operation_git_identity):
+        raise PolicyError("Current operation Git-directory identity is invalid")
+    validate_checkout_directories(root, identity, operation_git_identity)
+    if "git_identity" in direct:
+        if (not valid_directory_identity(direct["git_identity"])
+                or direct["git_identity"] != operation_git_identity):
+            raise PolicyError("Approved checkout Git directory changed")
     with _timed(timings, "checkout_identity_and_header_seconds"):
         header = checkout_header(root, identity)
     changed = (header != {key: direct[key] for key in ("head", "head_ref", "index")}
                if "staged" not in direct else
                any(header[key] != direct[key] for key in (("head", "head_ref", "index") if broad else ("head", "head_ref"))))
-    if identity != direct["identity"] or changed:
+    if changed:
         raise PolicyError("Approved checkout HEAD or index drifted")
     if "staged" in direct and not broad:
         current_staged = staged_index(root, direct["files"], timings=timings)
@@ -587,6 +633,7 @@ def validate_checkout(run, *, snapshots=(), initial_admission=False, timings=Non
                     raise PolicyError(f"Unexpected outside change in scope: {name}")
         if checkout_header(root, identity) != header:
             raise PolicyError("Checkout metadata changed during repository verification")
+    validate_checkout_directories(root, identity, operation_git_identity)
     return root
 
 
@@ -613,9 +660,11 @@ def archive_one(store, root, identity, name, *, action, exempt, required=(), pro
         archived_hash = content_digest(archived)
         if known and known["sha256"] != archived_hash:
             raise PolicyError("Recorded archive bytes have changed")
-        return {**base, "status": "uncertain" if action == "verify" and not known else "reused",
+        missing_receipt = not known and action in ("prepare", "verify")
+        return {**base, "status": "uncertain" if missing_receipt else "reused",
                 "archive_sha256": archived_hash, "matches_current": archived_hash == digest,
-                "first_copy_evidence": "controller_receipt" if known else "unknown"}
+                "first_copy_evidence": "controller_receipt" if known else "unknown",
+                **({"reason": "first_copy_receipt_unavailable"} if missing_receipt else {})}
     if known:
         raise PolicyError("A recorded first copy is missing")
     if data is None:
@@ -684,6 +733,8 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
     with checkout_lock(root, shared=action in ("status", "verify")):
         if source is not None:
             source.validate()
+        operation_git_identity = validate_checkout_directories(
+            root, identity, list(source.git.git_identity) if source is not None else None)
         for name in paths:
             tick()
             try:
@@ -695,6 +746,11 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                     instructions(root, identity, entry["review"], [name], archive=True, current=True)
                     observed = archive_one(store, root, identity, name, action="status", exempt=exempt,
                                            required=required, repository=repo)
+                    if (observed["status"] == "reused"
+                            and observed.get("first_copy_evidence") != "controller_receipt"):
+                        rows.append({**observed, "status": "uncertain",
+                                     "reason": "first_copy_receipt_unavailable"})
+                        continue
                     if observed["status"] in ("reused", "exempt") and (observed["status"] == "reused" or not needed):
                         rows.append(observed)
                         continue
@@ -744,12 +800,14 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                              str(exc) if isinstance(exc, PolicyError) else "unsafe_or_unreadable_file"})
         if source is not None:
             source.validate()
+        validate_checkout_directories(root, identity, operation_git_identity)
     return {"repository": repo, "operation": f"archive_{action}", "files": rows}
 
 
 class DirectWorkspace(Workspace):
     def __init__(self, store, run, task, tick):
         self.direct = run["manifest"]["direct_checkout"]
+        self._operation_git_identity = None
         super().__init__(store, run, task, Path(self.direct["root"]), tick)
 
     def scoped(self, name, *, write=False):
@@ -768,7 +826,42 @@ class DirectWorkspace(Workspace):
                 raise PolicyError("Applicable repository instructions exceed pinned authority")
         return self.path / path
 
-    def verify_search_batch(self, names):
+    def capture_git_identity(self):
+        if self._operation_git_identity is not None:
+            self.verify_git_identity(self._operation_git_identity)
+            return self._operation_git_identity
+        observed = validate_checkout_directories(self.path, self.direct["identity"])
+        if "git_identity" in self.direct:
+            recorded = self.direct["git_identity"]
+            if not valid_directory_identity(recorded) or recorded != observed:
+                raise PolicyError("Approved checkout Git directory changed")
+        return observed
+
+    @contextmanager
+    def protected_git_operation(self):
+        active = self._operation_git_identity
+        if active is not None:
+            self.verify_git_identity(active)
+            yield active
+            self.verify_git_identity(active)
+            return
+        identity = self.capture_git_identity()
+        self._operation_git_identity = identity
+        try:
+            yield identity
+            self.verify_git_identity(identity)
+        finally:
+            self._operation_git_identity = None
+
+    def verify_git_identity(self, expected):
+        observed = validate_checkout_directories(self.path, self.direct["identity"], expected)
+        if "git_identity" in self.direct and observed != self.direct["git_identity"]:
+            raise PolicyError("Approved checkout Git directory changed")
+
+    def verify_search_batch(self, names, operation_git_identity=None):
+        if operation_git_identity is None:
+            operation_git_identity = self.capture_git_identity()
+        self.verify_git_identity(operation_git_identity)
         for name in names:
             source_path(name)
         if git(self.path, "check-ignore", "--", *names, missing=True):
@@ -778,6 +871,7 @@ class DirectWorkspace(Workspace):
                                names, current=True)
         if any(self.direct["instructions"].get(key) != value for key, value in current.items()):
             raise PolicyError("Applicable repository instructions exceed pinned authority")
+        self.verify_git_identity(operation_git_identity)
 
     def file_state(self, name, snapshot):
         return self._verified_file_state(name, snapshot, self.scoped(name))
@@ -960,7 +1054,8 @@ class DirectWorkspace(Workspace):
         snapshots = {row["path"]: row for row in self.rows()}
         for batch in metadata_batches(sorted(set(self.direct["files"]) | set(snapshots))):
             self.tick()
-            self.verify_search_batch(batch)
+            operation_git_identity = self.capture_git_identity()
+            self.verify_search_batch(batch, operation_git_identity)
             for name in batch:
                 self.tick()
                 try:
@@ -985,17 +1080,20 @@ class DirectWorkspace(Workspace):
                     break
             # Recheck shared authority before disclosing this batch, including early results.
             self.tick()
-            self.verify_search_batch(batch)
+            self.verify_search_batch(batch, operation_git_identity)
             if len(matches) == 80:
                 return {"matches": matches, "withheld": withheld[:50], "truncated": True}
         return {"matches": matches, "withheld": withheld[:50], "truncated": False}
 
     def reconcile(self):
-        validate_checkout(self.run, snapshots=self.rows())
+        operation_git_identity = self.capture_git_identity()
+        validate_checkout(self.run, snapshots=self.rows(), operation_git_identity=operation_git_identity)
         super().reconcile()
+        self.verify_git_identity(operation_git_identity)
 
     def archive_for(self, name, action, *, expected=None):
         self.scoped(name, write=True)
+        operation_git_identity = self.capture_git_identity()
         pin = self.direct["files"].get(name, {"sha256": "missing", "dirty": False})
         receipt = archive_one(self.store, self.path, self.direct["identity"], name, action=action,
                               exempt=self.direct["archive_exempt"], required=self.direct["archive_required"],
@@ -1003,6 +1101,7 @@ class DirectWorkspace(Workspace):
                               repository=self.task["repo"])
         if action == "prepare":
             self.store.event(self.run["id"], "direct_archive", canonical(receipt))
+        self.verify_git_identity(operation_git_identity)
         return receipt
 
     def archive(self, path, before, mode):
@@ -1010,16 +1109,20 @@ class DirectWorkspace(Workspace):
             return None
         receipt = self.archive_for(str(path), "prepare", expected=content_digest(before))
         if receipt["status"] == "uncertain":
+            if receipt.get("reason") == "first_copy_receipt_unavailable":
+                raise PolicyError("First-copy archive receipt is unavailable")
             raise PolicyError("Archive the reviewed dirty source before editing it")
         return {"path": receipt.get("archive", str(path)), "status": receipt["status"]}
 
     def save(self, name, content, expected=None, **options):
         target = self.scoped(name, write=True)
         self.reconcile()
+        operation_git_identity = self.capture_git_identity()
         # The existing journal records exact screened pre-change bytes and the intended digest.
         result = super().save(name, content, expected, **options)
         if self.file(target) != content:
             raise PolicyError("Source changed after the broker write")
+        self.verify_git_identity(operation_git_identity)
         return result
 
     def apply(self, target, content, mode):
@@ -1027,7 +1130,9 @@ class DirectWorkspace(Workspace):
         path = self.scoped(name, write=True).relative_to(self.path)
         row = next(row for row in self.rows() if row["path"] == name)
         self.tick()
-        validate_checkout(self.run, snapshots=self.rows())
+        operation_git_identity = self.capture_git_identity()
+        validate_checkout(self.run, snapshots=self.rows(), operation_git_identity=operation_git_identity)
+        self.verify_git_identity(operation_git_identity)
         with parent_fd(self.path, path, create=content is not None, identity=self.direct["identity"]) as fd:
             temporary = f".uk-aq-edit-{uuid4().hex}.tmp"
             try:
@@ -1041,6 +1146,7 @@ class DirectWorkspace(Workspace):
                                 else ("head", "head_ref"))))
                 if changed:
                     raise PolicyError("Approved checkout HEAD or index changed before the broker write")
+                self.verify_git_identity(operation_git_identity)
                 if "staged" in self.direct:
                     staged_entries = staged_index(self.path, self.direct["files"])
                     staged = {entry: [entry_mode.decode(), oid.decode()]
@@ -1057,6 +1163,7 @@ class DirectWorkspace(Workspace):
                 else:
                     os.replace(temporary, path.name, src_dir_fd=fd, dst_dir_fd=fd)
                 os.fsync(fd)
+                self.verify_git_identity(operation_git_identity)
             finally:
                 try:
                     os.unlink(temporary, dir_fd=fd)

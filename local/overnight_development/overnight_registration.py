@@ -462,12 +462,7 @@ def status(local_path, policy_path, state, repository=None, *, inventory=False):
             git = LocalGit(root, state, spec["owner"], spec["repository"], lambda: None,
                            committed_only=ident == "test-system-docs")
             expected = entry if ident == "test-system-docs" else entry["registration"]
-            root_stat, git_stat = git.root.stat(), git.git_dir.stat()
             identity_ok = entry.get("root", entry.get("local_checkout", {}).get("root")) == root
-            if ident != "test-system-docs":
-                identity_ok = (identity_ok
-                               and expected.get("root_identity") == [root_stat.st_dev, root_stat.st_ino]
-                               and expected.get("git_identity") == [git_stat.st_dev, git_stat.st_ino])
             if ident == "test-system-docs":
                 current = approved_revision(git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip())
                 permission_ok = entry.get("owner") == spec["owner"] and entry.get("repository") == spec["repository"]
@@ -477,8 +472,10 @@ def status(local_path, policy_path, state, repository=None, *, inventory=False):
                 permission_ok = (entry["policy"].get("read") == spec["read"]
                                  and entry["policy"].get("write") == expected_write
                                  and entry.get("local_checkout", {}).get("archive_writes") is selection.get("archive_enabled")
+                                 and expected.get("environment") == "TEST"
                                  and expected.get("owner") == spec["owner"]
                                  and expected.get("repository") == spec["repository"])
+            git.validate_root()
             needs_review = not (identity_ok and permission_ok
                                 and resolved.get("policy_digest") == hashlib.sha256(Path(policy_path).read_bytes()).hexdigest())
             rows.append({"id": ident, "status": "observed" if not needs_review else "review_required",

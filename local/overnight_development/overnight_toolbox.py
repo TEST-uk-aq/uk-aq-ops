@@ -431,11 +431,6 @@ class Toolbox:
         with self.phase("git_metadata_inspection"):
             git = LocalGit(root, self.store.root, registration.get("owner", self.config["test_owner"]),
                            registration.get("repository", repo), self.tick, metrics=metrics)
-            if self.resolved_catalogue is not None:
-                root_stat, git_stat = git.root.stat(), git.git_dir.stat()
-                if ([root_stat.st_dev, root_stat.st_ino] != registration.get("root_identity") or
-                        [git_stat.st_dev, git_stat.st_ino] != registration.get("git_identity")):
-                    raise Drift("The registered checkout identity changed; review and refresh registration")
             return RepoSource(git, repo, entry, entry["policy"]["read"], settings, metrics=metrics)
 
     @contextmanager
@@ -527,9 +522,6 @@ class Toolbox:
         with self.phase("git_metadata_inspection"):
             git = LocalGit(entry["local_checkout"]["root"], self.store.root,
                            registration["owner"], registration["repository"], self.tick, metrics=metrics)
-        if (registration.get("root_identity") != list(git.identity) or
-                registration.get("git_identity") != list(git.git_identity)):
-            raise Drift("Registered archive checkout identity changed")
         source = RepoSource(git, repo, entry, entry["policy"]["write"], settings, metrics=metrics)
         return archive_operation(self.store, self.operator, repo, files, action, request.get("expected"),
                                  source=source, tick=self.tick, mirror=self.job_resolver is None)

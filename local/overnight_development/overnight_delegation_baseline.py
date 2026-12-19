@@ -12,9 +12,9 @@ import time
 from zoneinfo import ZoneInfo
 
 from overnight_checkout import (archive_relative, baseline_files, checkout_header, checkout_lock,
-                                checkout_identity, git, instructions, read_at,
+                                checkout_identity, git, git_directory_identity, instructions, read_at,
                                 repository_baseline, source_paths, validate_checkout, verify_docs_pin,
-                                website_archive_workflow)
+                                validate_checkout_directories, website_archive_workflow)
 from overnight_installation import local_repository_config
 from overnight_policy import PolicyError, content_digest, fingerprint, registered_repository
 from overnight_workspace import archive_eligible
@@ -111,10 +111,8 @@ def _observe_locked(operator, repo, writes, read_files, *, recorded_archives=Non
     root_text = entry["local_checkout"]["root"]
     registration = entry["registration"]
     root, identity = checkout_identity(root_text, registration["owner"], registration["repository"])
-    git_info = (root / ".git").stat()
-    if (registration.get("root_identity") != identity or
-            registration.get("git_identity") != [git_info.st_dev, git_info.st_ino]):
-        raise PolicyError("Registered TEST checkout directory identity changed")
+    operation_git_identity = git_directory_identity(root)
+    validate_checkout_directories(root, identity, operation_git_identity)
     with _timed(timings, "checkout_header_capture_seconds"):
         before = checkout_header(root, identity)
     if broad:
@@ -158,6 +156,7 @@ def _observe_locked(operator, repo, writes, read_files, *, recorded_archives=Non
         after = checkout_header(root, identity)
     if after != before:
         raise PolicyError("Shared checkout changed during logical baseline observation")
+    validate_checkout_directories(root, identity, operation_git_identity)
     result = {"repository": repo, "head": before["head"], "head_ref": before["head_ref"],
               "files": files, "staged": {name: [mode.decode(), oid.decode()]
                                             for name, (mode, oid) in staged.items()},

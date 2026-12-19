@@ -1420,6 +1420,13 @@ class Runner:
         return {"steps": results, "unexecuted": unexecuted}
 
     def local_action(self, action):
+        work = self.workspace
+        if isinstance(work, DirectWorkspace) and action.get("action") != "shared_findings":
+            with work.protected_git_operation():
+                return self._local_action(action)
+        return self._local_action(action)
+
+    def _local_action(self, action):
         kind = action["action"]
         work = self.workspace
         if kind == "shared_findings":
@@ -1509,6 +1516,12 @@ class Runner:
         return result
 
     def structural(self, revision=None):
+        if isinstance(self.workspace, DirectWorkspace):
+            with self.workspace.protected_git_operation():
+                return self._structural(revision)
+        return self._structural(revision)
+
+    def _structural(self, revision=None):
         checks = json.loads(self.experiment()["structural"] or "{}")
         changes = self.workspace.changes()
         expected = self.workspace.candidate_hash()
@@ -1613,6 +1626,12 @@ class Runner:
                               canonical(findings), *self.workspace.identity)
 
     def finish_experiment(self, task, outcome, action, description):
+        if isinstance(self.workspace, DirectWorkspace):
+            with self.workspace.protected_git_operation():
+                return self._finish_experiment(task, outcome, action, description)
+        return self._finish_experiment(task, outcome, action, description)
+
+    def _finish_experiment(self, task, outcome, action, description):
         work = self.workspace
         experiment = self.experiment()
         detail = self.experiment_findings(action, experiment)
