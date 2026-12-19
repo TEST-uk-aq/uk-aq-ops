@@ -1,5 +1,5 @@
 """Durable state and operator evidence. SQLite is the run authority."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 from datetime import datetime, timezone
 import fcntl
@@ -516,23 +516,25 @@ class Store:
             raise PolicyError("Stored operator scope failed integrity validation")
         return run
 
-    def prepare(self, config, manifest, *, proposal=None):
+    def prepare(self, config, manifest, *, proposal=None, controller_locked=False):
         if any(key in manifest for key in ("start_at", "exhaustion_policy", "historical_findings", "development_profile")) and (
                 proposal is None or not self.one(
                 "SELECT 1 FROM proposal_preflights WHERE proposal=?", proposal)):
             raise PolicyError("Use exact prepared proposal authorisation for these run settings")
         created = time.time()
         run_id = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(created))}_overnight_{uuid4().hex[:8]}'
-        (self.root / run_id).mkdir(mode=0o700)
-        with self.tx():
-            self.update("INSERT INTO runs (id,created,deadline,config,manifest,scope_hash) VALUES (?,?,?,?,?,?)",
-                        run_id, created, deadline(manifest["deadline"]), canonical(config), canonical(manifest),
-                        fingerprint([config, manifest]))
-            for task in manifest["tasks"]:
-                self.insert_task(run_id, task)
-            if proposal is not None and self.update("UPDATE proposals SET run=? WHERE id=? AND run IS NULL",
-                                                    run_id, proposal) != 1:
-                raise PolicyError("This proposal is no longer awaiting authorisation")
+        reservation = nullcontext() if controller_locked else lock(self.root / "controller.lock")
+        with reservation:
+            (self.root / run_id).mkdir(mode=0o700)
+            with self.tx():
+                self.update("INSERT INTO runs (id,created,deadline,config,manifest,scope_hash) VALUES (?,?,?,?,?,?)",
+                            run_id, created, deadline(manifest["deadline"]), canonical(config), canonical(manifest),
+                            fingerprint([config, manifest]))
+                for task in manifest["tasks"]:
+                    self.insert_task(run_id, task)
+                if proposal is not None and self.update("UPDATE proposals SET run=? WHERE id=? AND run IS NULL",
+                                                        run_id, proposal) != 1:
+                    raise PolicyError("This proposal is no longer awaiting authorisation")
         return run_id
 
     def insert_task(self, run_id, task):

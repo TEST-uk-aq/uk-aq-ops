@@ -1123,7 +1123,8 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 log["allowance"] = verify_included_allowance(store, config, manifest["usage"], manifest)
             if not row["run"]:
                 run_id = authorise(store, ident, digest, review_path, operator_confirmed=daytime,
-                                   daytime_boundary=boundary_pin)["run"]
+                                   daytime_boundary=boundary_pin,
+                                   controller_locked=(daytime or not scheduled))["run"]
             approved = store.run(run_id)
             if manifest["mode"] == "overnight":
                 require_authority(approved)

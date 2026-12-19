@@ -1,4 +1,5 @@
 """Compile Oscar's bounded requests into drafts for explicit operator authorisation."""
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, time as wall_time, timedelta, timezone
 import hashlib
@@ -244,9 +245,11 @@ def summary(store, ident):
                if "daytime_evidence_queries" in manifest else {})}
 
 
-def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=False, daytime_boundary=None):
+def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=False, daytime_boundary=None,
+              controller_locked=False):
     from overnight_remote import evidence_authority, require_authority
-    with lock(store.root / "proposals.lock"):
+    reservation = nullcontext() if controller_locked else lock(store.root / "controller.lock")
+    with reservation, lock(store.root / "proposals.lock"):
         row = store.one("SELECT * FROM proposals WHERE id=?", ident)
         if not row or row["run"] or row["sha256"] != digest:
             raise PolicyError("Review the exact current, unauthorised proposal fingerprint")
@@ -294,5 +297,5 @@ def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=Fa
                 require_authority(run_authority)
             if has_evidence:
                 evidence_authority(run_authority, proposal_sha256=digest)
-        run = store.prepare(config, manifest, proposal=ident)
+        run = store.prepare(config, manifest, proposal=ident, controller_locked=True)
         return {"run": run, "scope_sha256": store.run(run)["scope_hash"], "proposal": ident}

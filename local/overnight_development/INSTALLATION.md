@@ -2,7 +2,38 @@
 
 The versioned installer supplies a machine-local, explicitly reviewed repository catalogue. Stage 2 adds restricted daytime delegation and optional standing admission to the full-controller Pro and the toolbox/client Air. Installation, standing policy activation and real acceptance are separate operator actions. The Air has no executor vault, overnight scheduler or Oscar service.
 
+## Preferred single-command installation and upgrade
+
+Use the same committed, clean TEST Ops revision on both Macs. The repository-root script resolves its checkout from its own location, checks the exact TEST origin and committed runtime inputs, and never fetches or pulls Git changes. It requires reviewed CPython 3.14, Git, uv, and the existing private local manager binding. If first-install private settings are not ready, complete the existing setup below and rerun; the installer does not invent or rewrite authority.
+
+On the MacBook Pro, from the TEST Ops checkout:
+
+    ./install_luna.sh --check --controller
+    ./install_luna.sh --controller
+
+On the MacBook Air, from the same committed TEST Ops revision:
+
+    ./install_luna.sh --check --toolbox-client
+    ./install_luna.sh --toolbox-client
+
+The --check option is read-only. It reports the source and configuration readiness; active work and local-operation reservations are checked again under the trusted locks immediately before activation. A profile mismatch, dirty or untracked installer/runtime input, unsafe private path, active or resumable work, or incomplete local manager binding stops the operation. Ordinary unrelated working-tree changes do not block installation.
+
+The profile command automatically prepares or reuses the exact valid version, verifies dependencies and the local MCP configuration, then verifies the prepared runtime directly before activation. After activation it runs `luna version` and `luna status` through the managed launcher and makes a fresh bounded MCP connection through `luna mcp` to initialise the server and discover its tools. It does not call a tool, model or provider. A healthy same-version install is a no-op. A toolbox-client remains usable without the Pro; unavailable remote delegation is reported separately from local Toolbox readiness. On the Pro, a version-pinned restricted SSH command is inspected but never rewritten; any required version-pin change is a separate reviewed operator action.
+
+The installer preserves private settings, registrations, permissions, policy, allowance accounting, controller history, receipts, retained runtimes and historical job pins. It does not terminate processes or restart Codex or VS Code. Existing MCP sessions can keep using their old runtime after activation; keep them idle and restart Codex desktop and VS Code manually before using the updated runtime. An older session or version-pinned Pro SSH command can continue running its retained code until its separate manual refresh.
+
+Do not invoke the legacy direct `luna prepare` command from another Terminal while the single-command installer is running. A previously installed runtime may use a `Store.prepare` path that does not take the new controller lock; the installer cannot fence that one direct run-creation path. Existing MCP admission and launch paths use the activation reservations, and the installer rechecks active or resumable runs before switching.
+
+Read the installed state or explicitly roll back to the retained previous version with:
+
+    ./install_luna.sh --status
+    ./install_luna.sh --rollback
+
+Rollback validates the target, checks quiescence under the same activation locks, verifies the restored runtime and restores the exact pre-rollback activation and managed launcher if verification fails. Prepared and previous versions are retained; do not delete a version needed by a historical run or recovery.
+
 ## Prepare and activate a version
+
+The lower-level commands below remain available for explicit diagnosis and recovery. They do not perform the single-command workflow's complete readiness and fresh MCP verification.
 
 Run from a local TEST Ops checkout on macOS with reviewed CPython 3.14, Git and the reviewed `uv` executable on PATH. Preparation uses `uv --no-config pip sync` against the two existing hash-pinned requirements files, permits hash-pinned source distributions when necessary, selects the existing PyPI default index and runs `uv --no-config pip check` before marking the version prepared. The packaged controller, local manager and Oscar entry points must each start successfully with `--help` in the new environment, without reading private bindings or executing a job. This verifies local module imports as well as dependency installation. Failure identifies the installation stage without exposing raw package-manager output. The installer reads only its fixed source file set and exact local origin; it does not fetch. `inspect` prints a source digest and changed-file names. Review those changes and the pinned source revision, then repeat `prepare` with that digest. Preparation creates a fresh private version and virtual environment but does not change `current` or the PATH command.
 
