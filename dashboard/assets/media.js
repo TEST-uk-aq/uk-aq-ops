@@ -108,6 +108,16 @@
     return formatUtcDateTime(value, includeUtcSuffix);
   }
 
+  function publicationAttributionLabel(article) {
+    if (article.publisher_name_manual === 1 || article.publisher_attribution_source === "operator_confirmed") {
+      return "operator-confirmed";
+    }
+    if (article.publisher_attribution_source === "public_article_metadata") return "verified from public article metadata";
+    if (article.publisher_attribution_source === "configured_source") return "configured source hint, not verified from this article";
+    if (article.publisher_attribution_source === "unavailable") return "public article attribution unavailable";
+    return "attribution evidence not recorded";
+  }
+
   function formatPublicationDate(value) {
     const match = String(value || "").match(/^(\d{4})-(\d{2})-(\d{2})(?:T|$)/);
     if (!match || Number.isNaN(Date.parse(value))) return "";
@@ -144,6 +154,23 @@
     return `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
   }
 
+  function retryableIdempotencyKey(element, operation, fingerprint) {
+    const prior = element?.dataset?.idempotencyState;
+    if (prior) {
+      try {
+        const state = JSON.parse(prior);
+        if (state.operation === operation && state.fingerprint === fingerprint && state.key) return state.key;
+      } catch (_error) { /* Replace stale local state with a fresh operation key. */ }
+    }
+    const key = idempotencyKey(operation);
+    if (element?.dataset) element.dataset.idempotencyState = JSON.stringify({ operation, fingerprint, key });
+    return key;
+  }
+
+  function clearRetryableIdempotencyKey(element) {
+    if (element?.dataset) delete element.dataset.idempotencyState;
+  }
+
   function apiUrl(path, params) {
     const url = `${state.apiBase}/media/${String(path).replace(/^\/+/, "")}`;
     const query = params instanceof URLSearchParams ? params.toString() : "";
@@ -160,7 +187,9 @@
   async function request(path, options = {}) {
     const headers = new Headers(options.headers || {});
     if (options.body !== undefined) headers.set("Content-Type", "application/json");
-    if (options.idempotent) headers.set("Idempotency-Key", idempotencyKey(options.idempotent));
+    if (options.idempotencyKey || options.idempotent) {
+      headers.set("Idempotency-Key", options.idempotencyKey || idempotencyKey(options.idempotent));
+    }
     if (options.revision !== undefined) headers.set("If-Match", String(options.revision));
     let response;
     try {
@@ -1812,30 +1841,88 @@
       }
       const metadata = data.metadata || {};
       const proposedPublication = publicationDateInputs(metadata.published_at);
+      if (data.can_add !== true) {
+        const reason = data.metadata_error === "substack_public_article_unverified"
+          ? "Media could not verify this exact public Substack article. Check the /p/ permalink and search again; no inbox content was fetched."
+          : "Media has not confirmed this article is eligible for addition. Review the reported publisher or admission restriction.";
+        result.innerHTML = `${message(reason, "error")}${metadataDiagnostics(data)}`;
+        return;
+      }
+      const isSubstack = data.source?.is_substack_publication === true;
+      const verifiedPublisher = isSubstack && metadata.publisher_attribution_source === "public_article_metadata"
+        ? String(metadata.publisher || "") : "";
+      const configuredPublisherHint = isSubstack && metadata.publisher_attribution_source === "configured_source"
+        ? String(metadata.publisher || data.source?.configured_name_hint || "") :
+          isSubstack ? String(data.source?.configured_name_hint || "") : "";
+      const publicationName = isSubstack ? verifiedPublisher : data.source?.name || "";
+      const publicationLabel = data.source?.is_substack_publication ? "Publication name" : "Publication";
+      const publicationHelp = isSubstack && verifiedPublisher
+          ? '<p class="media-subtext">Publication name verified from the public article metadata. If you replace it, confirm the name you independently verified.</p>'
+          : isSubstack
+            ? `<p class="media-subtext">The public article page did not verify a publication name. Enter the name you independently verified and confirm it below.${configuredPublisherHint ? " Configured source hint (not verified by this article page): " + esc(configuredPublisherHint) + "." : ""}</p>`
+            : "";
+      const showApproved = data.can_add_approved === true;
       result.innerHTML = `${admissionNotice ? message(admissionNotice, "success") : ""}${message("Review the available metadata and supply any missing fields.", "success")}${metadataDiagnostics(data)}
-        <form class="media-inline-form" data-add-manual>
+        <form class="media-inline-form" data-add-manual data-verified-publisher="${esc(verifiedPublisher)}">
           <input type="hidden" name="url" value="${esc(data.original_url ?? submittedUrl)}">
           <div class="media-manual-fields">
             <label class="media-field media-field--grow"><span>Publisher title</span><input name="title" required maxlength="1000" value="${esc(metadata.title || "")}"></label>
-            <label class="media-field"><span>Publication</span><input name="publisher" required maxlength="200" value="${esc(metadata.publisher || data.source?.name || "")}"></label>
+            <label class="media-field"><span>${esc(publicationLabel)}</span><input name="publisher" required maxlength="200" value="${esc(publicationName)}"></label>
             <label class="media-field"><span>Author</span><input name="author" maxlength="500" value="${esc(metadata.author || "")}"></label>
             <label class="media-field"><span>Publication date</span><input name="publication_date" type="date" value="${esc(proposedPublication.date)}"></label>
             <label class="media-field"><span>Publication time (UTC, optional)</span><input name="publication_time" type="time" value="${esc(proposedPublication.time)}"></label>
           </div>
           <input type="hidden" name="preview_image_url" value="${esc(metadata.image_url || "")}">
+          ${isSubstack ? '<label class="media-field" data-publication-name-confirmation hidden><span><input type="checkbox" name="confirm_publication_name"> I independently verified this Substack publication name.</span></label>' : ""}
           <div class="media-actions media-manual-actions">
             <button class="media-button" data-initial-status="pending">Add Pending</button>
-            <button class="media-button media-button--primary" data-initial-status="approved">Add Approved</button>
+            ${showApproved ? '<button class="media-button media-button--primary" data-initial-status="approved">Add Approved</button>' : ""}
           </div>
-        </form><p class="media-subtext">Pending creates the article without approval; Approved creates it with Manual approval provenance. ${data.source?.will_create_disabled_definition ? "A conservative disabled publisher definition will also be created." : ""}</p>`;
-      result.querySelector("[data-add-manual]")?.addEventListener("submit", event => {
-        event.preventDefault();
-        void addManualArticle(event.currentTarget, result, event.submitter?.dataset.initialStatus, metadata);
+        </form>${publicationHelp}${!showApproved ? '<p class="media-subtext">Media does not currently report eligibility for initial approval; only Pending is available.</p>' : ""}<p class="media-subtext">Pending creates the article without approval; Approved creates it with Manual approval provenance. ${data.source?.will_create_disabled_definition ? "A conservative disabled publisher definition will also be created." : ""}</p>`;
+      const manualForm = result.querySelector("[data-add-manual]");
+      const updatePublicationConfirmation = () => {
+        const confirmation = manualForm?.querySelector("[data-publication-name-confirmation]");
+        if (!confirmation) return;
+        const input = manualForm.elements.publisher;
+        const confirmationInput = confirmation.querySelector("input");
+        const currentName = input.value.trim();
+        if (confirmationInput.checked && confirmationInput.dataset.confirmedName !== currentName) {
+          confirmationInput.checked = false;
+          delete confirmationInput.dataset.confirmedName;
+        }
+        const requiresOperatorName = !verifiedPublisher || input.value.trim() !== verifiedPublisher;
+        confirmation.hidden = !requiresOperatorName;
+        confirmationInput.required = requiresOperatorName;
+        if (!requiresOperatorName) {
+          confirmationInput.checked = false;
+          delete confirmationInput.dataset.confirmedName;
+        }
+      };
+      manualForm?.elements.publisher?.addEventListener("input", updatePublicationConfirmation);
+      manualForm?.querySelector("[data-publication-name-confirmation] input")?.addEventListener("change", event => {
+        if (event.currentTarget.checked) event.currentTarget.dataset.confirmedName = manualForm.elements.publisher.value.trim();
+        else delete event.currentTarget.dataset.confirmedName;
       });
-    } catch (error) { result.innerHTML = message(error.message, "error"); }
+      updatePublicationConfirmation();
+      manualForm?.addEventListener("submit", event => {
+        event.preventDefault();
+        if (event.submitter?.dataset.initialStatus === "approved" && !showApproved) return;
+        void addManualArticle(event.currentTarget, result, event.submitter?.dataset.initialStatus, metadata, isSubstack);
+      });
+    } catch (error) {
+      if (error.payload?.error === "substack_public_article_url_required") {
+        result.innerHTML = `${message("Substack inbox URLs are private and cannot be fetched or used as article identity. Enter the public publication permalink and search again.", "error")}
+          <form class="media-inline-form" data-public-substack-retry><label class="media-field media-field--grow"><span>Public Substack article URL</span><input name="url" type="url" required maxlength="2048" placeholder="https://publication.substack.com/p/article-slug"></label><button class="media-button media-button--primary">Search public article</button></form>`;
+        result.querySelector("[data-public-substack-retry]")?.addEventListener("submit", event => {
+          event.preventDefault(); void lookupUrl(new FormData(event.currentTarget).get("url"));
+        });
+      } else if (error.payload?.error === "substack_public_article_unverified") {
+        result.innerHTML = message("Media could not verify this as the exact public Substack article. Check the public /p/ permalink and search again; no inbox content was fetched.", "error");
+      } else result.innerHTML = message(error.message, "error");
+    }
   }
 
-  async function addManualArticle(form, result, initialStatus, metadata) {
+  async function addManualArticle(form, result, initialStatus, metadata, isSubstack = false) {
     const detailSequence = articleDetailSequence;
     const values = new FormData(form);
     const publicationDate = String(values.get("publication_date") || "");
@@ -1851,8 +1938,12 @@
         : publicationDate : null;
     const status = initialStatus === "approved" ? "approved" : "pending";
     try {
-      const data = await request("articles", { method: "POST", idempotent: "add", body: {
+      const fingerprint = JSON.stringify([values.get("url"), status, values.get("title"), values.get("publisher"),
+        values.get("author"), published, values.get("preview_image_url"), values.get("confirm_publication_name")]);
+      const data = await request("articles", { method: "POST",
+        idempotencyKey: retryableIdempotencyKey(form, "add", fingerprint), body: {
         url: values.get("url"), title: values.get("title"), publisher: values.get("publisher"),
+        ...(isSubstack && values.get("confirm_publication_name") === "on" ? { confirm_publication_name: true } : {}),
         author: String(values.get("author") || "").trim() || null,
         published_at: published,
         preview_image_url: String(values.get("preview_image_url") || "").trim() || null,
@@ -1860,6 +1951,7 @@
           ? { publisher_display_title: metadata.compact_title } : {}),
         initial_status: status,
       } });
+      clearRetryableIdempotencyKey(form);
       result.innerHTML = message(status === "approved"
         ? "Article added and approved with manual provenance."
         : "Article added as Pending.", "success");
@@ -1867,6 +1959,13 @@
       if (detailSequence === articleDetailSequence) await openArticle(data.article.id);
     } catch (error) {
       if (error.payload?.admission_hold) showDeferredLookup(result, error.payload.admission_hold, String(values.get("url")));
+      else if (error.payload?.error === "substack_public_article_url_required") {
+        result.insertAdjacentHTML("afterbegin", message("Substack inbox URLs cannot be added. Enter and search the public publication permalink first.", "error"));
+      } else if (error.payload?.error === "substack_publication_name_required") {
+        result.insertAdjacentHTML("afterbegin", message("Enter the verified publication name. A Substack hostname or generic platform label cannot be used as the publication name.", "error"));
+      } else if (error.payload?.error === "substack_publication_name_confirmation_required") {
+        result.insertAdjacentHTML("afterbegin", message("Confirm that you independently verified the publication name before adding this article.", "error"));
+      }
       else result.insertAdjacentHTML("afterbegin", message(error.message, "error"));
     }
   }
@@ -1881,6 +1980,16 @@
       document.body.appendChild(dialog);
     }
     return dialog;
+  }
+
+  function hasLegacySubstackInboxIdentity(article) {
+    return [article?.canonical_url, article?.original_url].some(value => {
+      try {
+        const url = new URL(String(value || ""));
+        return url.protocol === "https:" && /(?:^|\.)substack\.com$/i.test(url.hostname) &&
+          /^\/inbox\/post\/[1-9]\d*\/?$/.test(url.pathname);
+      } catch (_error) { return false; }
+    });
   }
 
   function blueskyDialog() {
@@ -2560,6 +2669,8 @@
         ${articleImagePolicyHtml(article)}
         ${localImageControls}
         <section><h4>Reload metadata</h4>${article.source_key === "the-guardian" && guardianRouteKeys.length ? `<label class="media-field"><span>Preferred Guardian RSS route</span><select data-guardian-route>${guardianRouteKeys.map(route => `<option value="${esc(route)}">${esc(route)}</option>`).join("")}<option value="">Search configured feeds</option></select></label>` : ""}<button class="media-button" data-reload-metadata>Reload metadata</button><div data-metadata-result aria-live="polite"></div></section>
+        <section><h4>Publication name</h4><form class="media-inline-form" data-detail-publication-name><label class="media-field media-field--grow"><span>Publication name</span><input name="name" maxlength="200" required value="${esc(article.publisher || "")}" autocomplete="off"></label><button class="media-button media-button--primary">Save publication name</button></form><p class="media-subtext">Current attribution is ${esc(publicationAttributionLabel(article))}. Saving makes your correction operator-confirmed and protects it from automatic metadata refresh; it changes no source or article identity.</p><div data-detail-publication-name-message aria-live="polite"></div></section>
+        ${hasLegacySubstackInboxIdentity(article) ? `<section><h4>Correct legacy Substack identity</h4><p>Enter the exact public publication-specific /p/ permalink. Media verifies the public article and publication metadata before showing a confirmation; the private inbox URL is never fetched.</p><form class="media-inline-form" data-identity-correction><label class="media-field media-field--grow"><span>Public Substack article URL</span><input name="url" type="url" maxlength="2048" required placeholder="https://publication.substack.com/p/article-slug"></label><button class="media-button">Preview identity correction</button></form><div data-identity-correction-result aria-live="polite"></div></section>` : ""}
         <section><details><summary>Discovery evidence and recent events (raw ISO UTC)</summary><pre>${esc(JSON.stringify({ discovery_evidence: data.discovery_evidence, events: data.events }, null, 2))}</pre></details></section></div>`;
       const close = dialog.querySelector("[data-close-detail]");
       close.addEventListener("click", () => { revokeRemoteImagePreview(dialog); dialog.close(); });
@@ -2599,6 +2710,20 @@
         }
       }
       dialog.querySelector("[data-detail-author]")?.addEventListener("submit", event => { event.preventDefault(); void saveDetailAuthor(id, new FormData(event.currentTarget).get("author"), dialog); });
+      dialog.querySelector("[data-detail-publication-name]")?.addEventListener("submit", event => { event.preventDefault(); void savePublicationName(id, new FormData(event.currentTarget).get("name"), article, dialog); });
+      const identityCorrectionForm = dialog.querySelector("[data-identity-correction]");
+      identityCorrectionForm?.addEventListener("submit", event => {
+        event.preventDefault(); void previewIdentityCorrection(id, new FormData(event.currentTarget).get("url"), article, dialog);
+      });
+      identityCorrectionForm?.addEventListener("input", event => {
+        if (event.target?.name !== "url") return;
+        identityCorrectionForm.dataset.previewSequence = String(Number(identityCorrectionForm.dataset.previewSequence || 0) + 1);
+        delete identityCorrectionForm.dataset.previewedUrl;
+        const previewButton = identityCorrectionForm.querySelector("button[type=submit]");
+        if (previewButton) previewButton.disabled = false;
+        const output = dialog.querySelector("[data-identity-correction-result]");
+        output.innerHTML = message("The proposed URL changed. Create a fresh preview before confirming a correction.", "error");
+      });
       dialog.querySelector("[data-detail-publication-date]")?.addEventListener("submit", event => { event.preventDefault(); void savePublicationDate(id, event.currentTarget, dialog); });
       dialog.querySelector("[data-clear-publication-date]")?.addEventListener("click", () => void clearPublicationDate(id, dialog));
       bindAdmissionRecheck(dialog, article.admission_hold, async (notice, receipt) => {
@@ -2966,6 +3091,170 @@
     } catch (error) {
       button.disabled = false;
       output.innerHTML = message(error.message, "error");
+    }
+  }
+
+  async function savePublicationName(id, value, article, dialog) {
+    const output = dialog.querySelector("[data-detail-publication-name-message]");
+    const form = dialog.querySelector("[data-detail-publication-name]");
+    const button = form.querySelector("button");
+    const raw = String(value ?? "");
+    const name = raw.trim();
+    if (!name || [...name].length > 200 || /[\r\n\u2028\u2029\u0000-\u001f\u007f]/u.test(raw)) {
+      output.innerHTML = message("Enter a non-empty, single-line publication name up to 200 characters.", "error");
+      return;
+    }
+    button.disabled = true;
+    try {
+      const data = await request(`articles/${id}/publication-name`, { method: "PUT",
+        idempotencyKey: retryableIdempotencyKey(form, "publication_name",
+          JSON.stringify([id, article.revision, name])), revision: article.revision, body: { name } });
+      clearRetryableIdempotencyKey(form);
+      updateArticleFromMutation(id, data?.article);
+      await renderArticles(false);
+      await refreshOpenArticle(dialog, id, "Publication name saved and protected from automatic metadata refresh.", output);
+    } catch (error) {
+      button.disabled = false;
+      output.innerHTML = message(error.message, "error");
+    }
+  }
+
+  async function previewIdentityCorrection(id, value, article, dialog) {
+    const output = dialog.querySelector("[data-identity-correction-result]");
+    const form = dialog.querySelector("[data-identity-correction]");
+    const button = form.querySelector("button");
+    const url = String(value ?? "").trim();
+    if (!url) { output.innerHTML = message("Enter the exact public Substack /p/ permalink.", "error"); return; }
+    const previewSequence = Number(form.dataset.previewSequence || 0) + 1;
+    form.dataset.previewSequence = String(previewSequence);
+    delete form.dataset.previewedUrl;
+    const isCurrentPreview = () => form.dataset.previewSequence === String(previewSequence) &&
+      String(form.elements.url.value || "").trim() === url;
+    button.disabled = true;
+    output.innerHTML = message("Verifying the public article identity and publication attribution…");
+    try {
+      const data = await request(`articles/${id}/identity-correction/preview`, {
+        method: "POST", idempotencyKey: retryableIdempotencyKey(form, "identity_preview",
+          JSON.stringify([id, article.revision, url])), revision: article.revision, body: { url },
+      });
+      if (!isCurrentPreview()) return;
+      const correction = data.identity_correction;
+      const before = correction.before;
+      const after = correction.after;
+      const evidence = correction.evidence || {};
+      output.innerHTML = `<div class="media-message media-message--success">The proposed public page passed bounded article identity and access checks. Review the evidence and corroborate that it is the same article before applying.</div>
+        <dl><dt>Current headline</dt><dd>${esc(before.title || "Unavailable")}</dd>
+        <dt>Proposed public headline</dt><dd>${esc(after.target_headline || "Unavailable")}</dd>
+        <dt>Current publication name</dt><dd>${esc(before.publisher || "Unavailable")}</dd>
+        <dt>Proposed publication name</dt><dd>${esc(after.target_publisher || "Unavailable")}</dd>
+        <dt>Current URL</dt><dd><a href="${esc(before.canonical_url)}" target="_blank" rel="noopener noreferrer">${esc(before.canonical_url)}</a></dd>
+        <dt>Proposed URL</dt><dd><a href="${esc(after.target_canonical_url)}" target="_blank" rel="noopener noreferrer">${esc(after.target_canonical_url)}</a></dd>
+        <dt>Current source</dt><dd>${esc(before.source_name || before.source_key)} · ${esc(before.canonical_domain || "")}</dd>
+        <dt>Proposed source</dt><dd>${esc(after.target_source_name || after.target_source_key)} · ${esc(after.target_domain)}</dd>
+        <dt>Public-page evidence</dt><dd>${evidence.public_article_verified ? "Public article verified" : "Not verified"}; ${evidence.access_identity_verified ? "access and URL identity signals verified" : "bounded URL identity verified"}; ${esc(evidence.identity_diagnostic || "exact identity")}; ${esc(evidence.method || "shared metadata")}</dd>
+        <dt>Publication attribution evidence</dt><dd>${esc(evidence.publication_name_source || "unavailable")}</dd></dl>
+        ${after.publication_name_confirmation_required ? `<p class="media-subtext">The proposed publication name comes from a configured source hint, not verified public article metadata.</p><label class="media-field"><span><input type="checkbox" data-publication-name-confirmation> I independently confirm this exact publication name for the article.</span></label>` : ""}
+        <p class="media-subtext">Headline comparison is not proof that two URLs identify the same article. Independently corroborate the proposed URL against the existing record.</p>
+        <label class="media-field"><span><input type="checkbox" data-same-article-confirmation> I independently confirm that the proposed public URL is this existing article.</span></label>
+        <button type="button" class="media-button media-button--primary" data-confirm-identity-correction disabled>Confirm identity correction</button>
+        <p class="media-subtext">The article ID, status, history, images and publication records stay attached to this article. No approval or social/email publication is triggered.</p>`;
+      const confirmation = output.querySelector("[data-same-article-confirmation]");
+      const publicationNameConfirmation = output.querySelector("[data-publication-name-confirmation]");
+      const confirmButton = output.querySelector("[data-confirm-identity-correction]");
+      form.dataset.previewedUrl = url;
+      const updateConfirmAvailability = () => {
+        confirmButton.disabled = !confirmation.checked ||
+          Boolean(after.publication_name_confirmation_required && !publicationNameConfirmation?.checked);
+      };
+      confirmation?.addEventListener("change", updateConfirmAvailability);
+      publicationNameConfirmation?.addEventListener("change", updateConfirmAvailability);
+      confirmButton?.addEventListener("click", () => {
+        if (isCurrentPreview() && form.dataset.previewedUrl === url && confirmation?.checked &&
+            (!after.publication_name_confirmation_required || publicationNameConfirmation?.checked)) {
+          void applyIdentityCorrection(id, correction, dialog, confirmButton,
+            Boolean(publicationNameConfirmation?.checked));
+        }
+      });
+    } catch (error) {
+      if (!isCurrentPreview()) return;
+      const code = error.payload?.error;
+      const text = code === "identity_correction_duplicate"
+        ? "This public identity is already associated with another article. Open the existing record and review it; Media will not merge or replace either article."
+        : code === "identity_correction_publication_name_unverified"
+          ? "The public page did not provide a reliable publication name. Save the publication name you have verified, then preview the correction again."
+          : code === "identity_correction_metadata_work_in_progress"
+            ? "Metadata work is active for this article. Wait for it to finish, then preview again."
+            : code === "identity_correction_admission_state"
+              ? "Admission history is attached to this legacy identity, so Media cannot safely re-key it automatically."
+              : code === "identity_correction_public_article_unverified"
+                ? "Media could not verify this exact public article. Check the /p/ permalink and try again."
+                : code === "identity_correction_source_image_policy_conflict"
+                  ? "The publication source uses a different image policy. The correction is blocked to preserve the article’s current image access."
+                  : code === "identity_correction_source_permissions_conflict"
+                    ? "The new publication source does not independently support the current article body or search permissions. Resolve the source permissions before correcting identity."
+                    : code === "identity_correction_publication_name_confirmation_required"
+                      ? "Confirm the configured publication name explicitly, then retry the same preview."
+                  : error.message;
+      output.innerHTML = message(text, "error");
+      if (code === "identity_correction_duplicate" && error.payload?.identity_correction) {
+        const identity = error.payload.identity_correction;
+        const before = identity.before || {};
+        const after = identity.after || {};
+        output.insertAdjacentHTML("beforeend", `<dl><dt>Current permalink</dt><dd>${esc(before.canonical_url || before.old_canonical_url || "Unavailable")}</dd>
+          <dt>Current source</dt><dd>${esc(before.source_name || before.source_key || "Unavailable")}</dd>
+          <dt>Proposed permalink</dt><dd>${esc(after.target_canonical_url || after.canonical_url || "Unavailable")}</dd>
+          <dt>Proposed source</dt><dd>${esc(after.target_source_name || after.source_name || after.target_source_key || after.source_key || "Unavailable")}</dd>
+          <dt>Publication name</dt><dd>${esc(after.target_publisher || after.publisher || "Not verified yet")}</dd></dl>`);
+      }
+      if (code === "identity_correction_duplicate" && Number.isInteger(Number(error.payload?.conflict?.id ?? error.payload?.conflict?.article_id))) {
+        const conflictId = Number(error.payload.conflict.id ?? error.payload.conflict.article_id);
+        output.insertAdjacentHTML("beforeend", `<button type="button" class="media-button" data-open-identity-conflict>Open existing article #${esc(conflictId)}</button>`);
+        output.querySelector("[data-open-identity-conflict]")?.addEventListener("click", () => void openArticle(conflictId));
+      }
+      if (code === "identity_correction_preview_expired") clearRetryableIdempotencyKey(form);
+    } finally { if (isCurrentPreview()) button.disabled = false; }
+  }
+
+  async function applyIdentityCorrection(id, correction, dialog, confirmButton, publicationNameConfirmed = false) {
+    const output = dialog.querySelector("[data-identity-correction-result]");
+    const confirm = confirmButton || output.querySelector("[data-confirm-identity-correction]");
+    if (confirm) confirm.disabled = true;
+    try {
+      await request(`articles/${id}/identity-correction/${encodeURIComponent(correction.id)}/apply`, {
+        method: "PUT", idempotencyKey: retryableIdempotencyKey(confirm, "identity_correction",
+          JSON.stringify([id, correction.id, correction.requested_revision, publicationNameConfirmed])),
+        revision: correction.requested_revision, body: { same_article_confirmed: true,
+          ...(publicationNameConfirmed ? { publication_name_confirmed: true } : {}) },
+      });
+      clearRetryableIdempotencyKey(confirm);
+      state.selectors = { publications: [], authors: [] };
+      await ensureSelectors();
+      await renderArticles(false);
+      await refreshOpenArticle(dialog, id, "Substack public article identity corrected.", output);
+    } catch (error) {
+      if (confirm) confirm.disabled = false;
+      const code = error.payload?.error;
+      const text = code === "identity_correction_duplicate"
+        ? "Another article now owns this public identity. Open it and review the conflict; no records were merged."
+        : code === "identity_correction_metadata_work_in_progress"
+          ? "Metadata work became active. Wait for it to finish and create a fresh correction preview."
+          : code === "identity_correction_admission_state"
+            ? "Admission state changed during review. The correction stopped safely; review the record before retrying."
+            : error.message;
+      output.insertAdjacentHTML("afterbegin", message(text, "error"));
+      if (code === "identity_correction_duplicate") {
+        const before = correction.before || {};
+        const after = correction.after || {};
+        output.insertAdjacentHTML("beforeend", `<dl><dt>Current permalink</dt><dd>${esc(before.canonical_url || before.old_canonical_url || "Unavailable")}</dd>
+          <dt>Proposed permalink</dt><dd>${esc(after.target_canonical_url || after.canonical_url || "Unavailable")}</dd>
+          <dt>Proposed source</dt><dd>${esc(after.target_source_name || after.source_name || after.target_source_key || after.source_key || "Unavailable")}</dd>
+          <dt>Publication name</dt><dd>${esc(after.target_publisher || after.publisher || "Not verified")}</dd></dl>`);
+      }
+      if (code === "identity_correction_duplicate" && Number.isInteger(Number(error.payload?.conflict?.id ?? error.payload?.conflict?.article_id))) {
+        const conflictId = Number(error.payload.conflict.id ?? error.payload.conflict.article_id);
+        output.insertAdjacentHTML("beforeend", `<button type="button" class="media-button" data-open-identity-conflict>Open existing article #${esc(conflictId)}</button>`);
+        output.querySelector("[data-open-identity-conflict]")?.addEventListener("click", () => void openArticle(conflictId));
+      }
     }
   }
 
