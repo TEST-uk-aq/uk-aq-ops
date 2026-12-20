@@ -39,7 +39,7 @@ def json_output(value):
     print(json.dumps(value, indent=2, ensure_ascii=True), flush=True)
 
 
-def reset_countdown(observed_epoch, reset_epoch):
+def reset_countdown(observed_epoch, reset_epoch, *, include_days=False):
     if (isinstance(observed_epoch, bool) or not isinstance(observed_epoch, (int, float)) or
             not math.isfinite(observed_epoch) or isinstance(reset_epoch, bool) or
             not isinstance(reset_epoch, (int, float)) or not math.isfinite(reset_epoch)):
@@ -50,6 +50,9 @@ def reset_countdown(observed_epoch, reset_epoch):
     if seconds < 60:
         return "<1m"
     minutes = int(seconds // 60)
+    if include_days:
+        days, hours = divmod(minutes // 60, 24)
+        return f"{days}d {hours}h {minutes % 60:02d}m"
     return f"{minutes // 60}h {minutes % 60:02d}m"
 
 
@@ -70,7 +73,8 @@ def print_codex_usage(observation):
             complete = False
             continue
         remaining = f'{window["remaining"]:.2f}'.rstrip("0").rstrip(".")
-        countdown = reset_countdown(observation.get("observed_epoch"), window.get("reset_epoch"))
+        countdown = reset_countdown(observation.get("observed_epoch"), window.get("reset_epoch"),
+                                    include_days=(name == "weekly"))
         if countdown is None:
             print(f"{label}: unavailable (reset unknown)")
             complete = False
