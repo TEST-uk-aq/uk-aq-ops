@@ -1164,7 +1164,7 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                     grant.update(capability_receipt)
                 if task_evidence:
                     grant["daytime_evidence_sha256"] = fingerprint(manifest["daytime_evidence_queries"])
-                store.event(run_id, "proposal_initial_launch", canonical({"proposal": ident, **({"sha256": digest} if daytime else {}), **grant}))
+                store.event(run_id, "proposal_initial_launch", canonical({"proposal": ident, "sha256": digest, **grant}))
                 if automatic_client is not None:
                     store.event(run_id, "automatic_daytime_admission", canonical({"policy_id": standing["id"],
                                                                                   "client": automatic_client,
@@ -1202,7 +1202,8 @@ def bind_launched(store, operator, ident, digest):
         raise PolicyError("No initial launch recorded for this proposal")
     receipt = store.one("SELECT message FROM events WHERE run=? AND kind='proposal_initial_launch' ORDER BY id LIMIT 1", run)
     if receipt:
-        if json.loads(receipt["message"]).get("proposal") != ident:
+        launch = json.loads(receipt["message"])
+        if launch.get("proposal") != ident or launch.get("sha256", digest) != digest:
             raise PolicyError("The initial launch receipt belongs to a different proposal")
     elif not store.one("SELECT 1 FROM events WHERE run=? AND kind='proposal_launched'", run):
         raise PolicyError("No initial launch recorded for this proposal")

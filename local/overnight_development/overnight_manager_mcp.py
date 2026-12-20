@@ -86,7 +86,7 @@ class Job(Arguments):
 
 class JobWait(Job):
     seconds: Annotated[int, Field(ge=1, le=3600)] = 1800
-    generation: Annotated[int, Field(ge=1)] | None = None
+    generation: Annotated[int, Field(ge=0)] | None = None
 
 
 class Admit(Job):
@@ -146,6 +146,7 @@ TOOLS = {
                      "Call immediately after admission for up to 1800 seconds. While blocked do no other task work. If still running, wait again without polling or resubmitting. "
                      "Supply generation to repeat an exact wait; when omitted, a queued or waiting task targets its next claim. "
                      "The result distinguishes known exit, reconciliation with unavailable exit evidence, no invocation and timeout. "
+                     "The status describes the targeted generation; task_status describes the current task. "
                      "Invocation settlement is distinct from task completion and verified handover.", idempotent=True),
     "job_report": Tool(JobReport, "Read screened implementation evidence, archives and changed-file inventory.", idempotent=True),
     "job_diff": Tool(Diff, "Review one page of exact delegated source changes against its pre-change working-tree bytes.",
@@ -473,8 +474,9 @@ def wait_for_invocation(store, job, run_id, seconds, *, generation=None):
     queue = store.one("SELECT generation,status FROM controller_queue WHERE id=? AND task_type IN ('daytime','documentation')",
                       run_id)
     if generation is not None:
-        if not queue or generation > queue["generation"] + 1:
-            raise PolicyError("Requested invocation generation has not been admitted")
+        if (not queue or generation > queue["generation"] + 1 or
+                generation == 0 and (queue["generation"] != 0 or queue["status"] not in TERMINAL)):
+            raise PolicyError("Requested invocation generation is unavailable")
         target = generation
     elif queue:
         # A queued explicit resume or a settled admission wait binds to the next
@@ -489,6 +491,7 @@ def wait_for_invocation(store, job, run_id, seconds, *, generation=None):
         store.db.execute("BEGIN")
         try:
             generation_settled = False
+            generation_reconciled = False
             if target is not None:
                 current = store.one("SELECT q.status,q.waiting_reason,q.generation,r.stop_reason FROM controller_queue q "
                                     "JOIN runs r ON r.id=q.run WHERE q.id=? AND q.task_type IN ('daytime','documentation')",
@@ -502,16 +505,17 @@ def wait_for_invocation(store, job, run_id, seconds, *, generation=None):
                                   "ORDER BY id DESC LIMIT 1", run_id, target)
                 historical = json.loads(event["detail"]) if event else None
                 generation_settled = historical is not None
-                if historical and (current["generation"] > target or current["status"] == "queued"):
+                generation_reconciled = bool(historical and historical.get("reconciled"))
+                if historical:
                     status = historical["status"]
                     reason = historical.get("waiting_reason")
                     stop_reason = historical.get("stop_reason")
                 elif current["generation"] > target:
-                    status, reason, stop_reason = "interrupted", "generation_superseded", None
+                    status, reason, stop_reason = "unknown", "generation_status_unavailable", None
                 else:
                     status, reason, stop_reason = current["status"], current["waiting_reason"], current["stop_reason"]
                 observed = {**fields, **(invocation or {}), "status": status, "waiting_reason": reason,
-                            "generation": target, "stop_reason": stop_reason}
+                            "generation": target, "stop_reason": stop_reason, "task_status": current["status"]}
                 reservation = store.one("SELECT 1 FROM execution_reservations WHERE run=? AND generation=?",
                                         run_id, target)
                 if current["generation"] < target and current["status"] in TERMINAL:
@@ -523,29 +527,32 @@ def wait_for_invocation(store, job, run_id, seconds, *, generation=None):
                                      "FROM runs r LEFT JOIN invocations i ON i.directory=r.invocation WHERE r.id=?", run_id)
                 if observed is None:
                     raise PolicyError("The exact job queue task is unavailable")
+                observed["task_status"] = observed["status"]
                 if observed["finished"] is not None and observed["status"] not in TERMINAL:
                     observed["status"] = "interrupted"
                 reservation = store.one("SELECT 1 FROM execution_reservations WHERE run=?", run_id)
         finally:
             store.db.rollback()
         now = time.monotonic()
-        if observed["reconciled_at"] is not None and not reservation and (observed["finished"] is None or observed["exit_code"] is None):
+        if (observed["reconciled_at"] is not None or generation_reconciled) and not reservation and (
+                observed["finished"] is None or observed["exit_code"] is None):
             outcome = "invocation_reconciled"
         elif observed["finished"] is not None and observed["exit_code"] is not None and not reservation:
             outcome = "invocation_exited"
         elif observed["status"] in TERMINAL and (reservation or
-                observed["started"] is not None or observed["waiting_reason"] == "generation_superseded"):
+                observed["started"] is not None or observed["waiting_reason"] == "generation_status_unavailable"):
             outcome = "reconciliation_required"
         elif observed["started"] is None and not reservation and (generation_settled or observed["status"] in TERMINAL):
             outcome = "no_invocation"
-        elif observed["status"] == "interrupted":
+        elif observed["status"] in ("interrupted", "unknown"):
             outcome = "reconciliation_required"
         elif now >= until:
             outcome = "timeout"
         else:
             time.sleep(min(5, until - now))
             continue
-        return {"job": job, "run": run_id, "status": observed["status"], "generation": observed["generation"],
+        return {"job": job, "run": run_id, "status": observed["status"], "task_status": observed["task_status"],
+                "generation": observed["generation"],
                 "phase": observed["waiting_reason"], "stop_reason": observed["stop_reason"],
                 "invocation_started_at": utc(observed["started"]) if observed["started"] is not None else None,
                 "invocation_finished_at": utc(observed["finished"]) if observed["finished"] is not None else None,

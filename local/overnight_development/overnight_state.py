@@ -612,7 +612,16 @@ class Store:
             raise PolicyError("Structured evidence is restricted to the exact documentation task")
         from overnight_toolbox_source import safe_text
         message = canonical(detail)
-        if len(message.encode("ascii")) > 65536 or safe_text(message.encode("ascii")) is None:
+
+        def screened(value):
+            if isinstance(value, dict):
+                return all(screened(key) and screened(item) for key, item in value.items())
+            if isinstance(value, list):
+                return all(screened(item) for item in value)
+            return not isinstance(value, str) or safe_text(value.encode("utf-8")) is not None
+
+        if (len(message.encode("ascii")) > 65536 or
+                safe_text(message.encode("ascii")) is None or not screened(detail)):
             raise PolicyError("Documentation evidence exceeds its screened storage bound")
         self.update("INSERT INTO events (run,occurred,kind,message) VALUES (?,?,?,?)",
                     run_id, time.time(), kind, message)
@@ -852,13 +861,17 @@ class Store:
         return result
 
     def invocation_timing(self, run):
-        invocations = self.rows("SELECT directory,started,finished,duration,exit_code FROM invocations WHERE run=?",
-                                run["id"])
+        invocations = self.rows("SELECT directory,started,finished,duration,exit_code,reconciled_at,generation "
+                                "FROM invocations WHERE run=?", run["id"])
         measured_starts = {row["directory"]: row["started"] for row in invocations}
         records = {row["directory"]: {"directory": row["directory"], "started_at": utc(row["started"]),
                                       "finished_at": utc(row["finished"]) if row["finished"] is not None else None,
                                       "duration_seconds": row["duration"], "exit_code": row["exit_code"],
-                                      "timing": "measured" if row["duration"] is not None else "unfinished"}
+                                      "generation": row["generation"],
+                                      "reconciled_at": utc(row["reconciled_at"]) if row["reconciled_at"] is not None else None,
+                                      "timing": ("reconciled_exit_unknown" if row["reconciled_at"] is not None and
+                                                 (row["finished"] is None or row["exit_code"] is None) else
+                                                 "measured" if row["duration"] is not None else "unfinished")}
                    for row in invocations}
         directory = self.root / run["id"]
         if directory.is_dir():
@@ -1380,11 +1393,16 @@ class Invocation:
             self.phase = None
             self.store.update("UPDATE runs SET phase=NULL WHERE id=?", self.run)
 
-    def finalise(self, code):
+    def record_exit(self, code):
+        self.store.update("UPDATE invocations SET finished=?,duration=?,exit_code=? "
+                          "WHERE directory=? AND finished IS NULL",
+                          time.time(), round(time.monotonic() - self.invoked, 3), code, str(self.directory))
+
+    def finalise(self):
+        code = None
         try:
-            self.store.update("UPDATE invocations SET finished=?,duration=?,exit_code=? "
-                              "WHERE directory=? AND finished IS NULL",
-                              time.time(), round(time.monotonic() - self.invoked, 3), code, str(self.directory))
+            exit_record = self.store.one("SELECT exit_code FROM invocations WHERE directory=?", str(self.directory))
+            code = exit_record["exit_code"] if exit_record else None
             report = self.store.report(self.run)
             report["exit_code"] = code
             write_atomic(self.directory / "report.json", (json.dumps(report, indent=2) + "\n").encode())

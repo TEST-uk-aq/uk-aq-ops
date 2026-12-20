@@ -252,16 +252,24 @@ class Runner:
         except Stopped:
             return 3
         except Suspended:
+            self.store.update("UPDATE runs SET status='interrupted',phase=NULL,updated=? WHERE id=? "
+                              "AND stop_reason IS NULL AND paused=0", time.time(), self.id)
             return 75
         except (PolicyError, ProtocolError, TimeoutError, OSError) as exc:
             rejected = "admission_prerequisite_failed" if self.log is None else None
             self.store.event(self.id, "admission_unavailable", clean(exc, 500))
             return 75
         finally:
-            finish_run(self.store, self.id, waiting=self.queue_wait, rejected=rejected,
-                       generation=self.generation)
-            for sig, handler in old_signals.items():
-                signal.signal(sig, handler)
+            try:
+                finish_run(self.store, self.id, waiting=self.queue_wait, rejected=rejected,
+                           generation=self.generation)
+            finally:
+                try:
+                    if self.log is not None:
+                        self.log.finalise()
+                finally:
+                    for sig, handler in old_signals.items():
+                        signal.signal(sig, handler)
 
     def lock_resources(self, stack):
         config = self.run["config"]
@@ -325,6 +333,10 @@ class Runner:
         except Suspended as exc:
             self.log.log(f"Suspended: {exc}")
             self.store.event(self.id, "suspended", str(exc))
+            # A suspension with no safe queue-wait disposition needs explicit
+            # recovery, including an allowance interruption with an unsettled turn.
+            self.store.update("UPDATE runs SET status='interrupted',phase=NULL,updated=? WHERE id=? "
+                              "AND stop_reason IS NULL AND paused=0", time.time(), self.id)
             code = 75
         except (PolicyError, ProtocolError, TimeoutError, OSError) as exc:
             self.log.log(clean(exc, 1000))
@@ -341,13 +353,15 @@ class Runner:
             self.store.update("UPDATE tasks SET status=? WHERE run=? AND status='running'",
                               "paused" if current["paused"] else "interrupted", self.id)
             self.store.update("UPDATE runs SET updated=? WHERE id=?", time.time(), self.id)
-            self.log.finalise(code)
+            self.log.record_exit(code)
         return code
 
     def verify_runtime(self, *, initial=False):
         require_daytime_launch(self.store, self.run)
         if self.direct:
             snapshots = self.store.rows("SELECT path,expected,pending,mode FROM snapshots WHERE run=?", self.id)
+            if initial and snapshots:
+                raise PolicyError("Unadmitted task has existing source edit evidence; reconcile its admission history")
             validate_checkout(self.run, snapshots=snapshots, initial_admission=initial)
         if self.development_profile and self.run["manifest"]["codex_sha256"] != file_hash(
                 Path(self.run["config"]["codex_binary"])):

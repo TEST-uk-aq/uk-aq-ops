@@ -69,6 +69,15 @@ def _event(store, task, kind, detail):
                  task, time.time(), kind, clean(detail, 500))
 
 
+def _record_settlement(store, task, generation, status, reason, stop_reason, *, reconciled=False):
+    detail = {"generation": generation, "status": status,
+              "waiting_reason": clean(reason, 500) if reason is not None else None,
+              "stop_reason": clean(stop_reason, 500) if stop_reason is not None else None,
+              "reconciled": reconciled}
+    store.update("INSERT INTO controller_queue_events (task,occurred,kind,detail) VALUES (?,?,?,?)",
+                 task, time.time(), "task_finished", canonical(detail))
+
+
 def _mode(store):
     return store.one("SELECT * FROM controller_mode WHERE singleton=1")
 
@@ -350,8 +359,9 @@ def _expire_or_wait(store, row, run, now):
         if not reason:
             store.latch_locked(run["id"], run, "Europe/London deadline reached")
         _event(store, row["id"], status, "deadline_or_stop")
-        if not row["admitted"] and not store.one("SELECT 1 FROM execution_reservations WHERE task=?", row["id"]):
-            store.update("DELETE FROM repository_reservations WHERE task=?", row["id"])
+        if status in ("completed", "failed"):
+            store.update("UPDATE runs SET status=?,phase=NULL,updated=? WHERE id=?", status, now, run["id"])
+        _release_inactive_repositories(store, row["id"])
         return True
     if run["paused"]:
         _set_waiting(store, row["id"], "run_paused", delay=5)
@@ -369,6 +379,7 @@ def _expire_or_wait(store, row, run, now):
                      now, row["id"])
         store.update("UPDATE runs SET status='failed' WHERE id=? AND stop_reason IS NULL", run["id"])
         _event(store, row["id"], "rejected", "included_executor_required")
+        _release_inactive_repositories(store, row["id"])
         return True
     if not _resources_available(store, run):
         _set_waiting(store, row["id"], "waiting_for_repository_reservation", delay=5)
@@ -521,12 +532,13 @@ def shared_usage_policy(store, run_id, policy):
     return policy
 
 
-def _settlement_blocker(store, run_id):
-    run = store.run(run_id)
-    marker = overnight_auth_home() / "active"
-    lease = Path(run["config"]["codex_home"]) / "auth.json"
-    if os.path.lexists(marker) or os.path.lexists(lease):
-        return "authentication_lease_unresolved"
+def _settlement_blocker(store, run_id, *, check_authentication=True):
+    if check_authentication:
+        run = store.run(run_id)
+        marker = overnight_auth_home() / "active"
+        lease = Path(run["config"]["codex_home"]) / "auth.json"
+        if os.path.lexists(marker) or os.path.lexists(lease):
+            return "authentication_lease_unresolved"
     child = store.one("SELECT child_pid,child_exit,child_reconciled_at FROM execution_reservations WHERE run=?", run_id)
     if child and child["child_pid"] is not None and child["child_exit"] is None and child["child_reconciled_at"] is None:
         return "child_app_server_exit_unresolved"
@@ -548,6 +560,30 @@ def _release(store, run_id, *, repositories=True):
         store.update("DELETE FROM repository_reservations WHERE task=?", run_id)
     store.update("DELETE FROM execution_reservations WHERE run=?", run_id)
     _event(store, run_id, "slot_released", "slot 1")
+
+
+def _release_inactive_repositories(store, run_id):
+    """Release a stopped waiting task's retained resources only after verified settlement."""
+    if store.one("SELECT 1 FROM execution_reservations WHERE run=?", run_id):
+        return
+    if not store.one("SELECT 1 FROM repository_reservations WHERE task=?", run_id):
+        return
+    # A previously admitted task must have a recorded settlement for its last
+    # claim. A surviving reservation without that evidence needs local review.
+    row = store.one("SELECT generation FROM controller_queue WHERE id=?", run_id)
+    if previously_admitted(store, run_id) and (not row or not store.one(
+            "SELECT 1 FROM controller_queue_events WHERE task=? AND kind='task_finished' "
+            "AND json_valid(detail) AND json_extract(detail,'$.generation')=?",
+            run_id, row["generation"])):
+        _event(store, run_id, "settlement_required", "invocation_settlement_unrecorded")
+        return
+    # Another task may currently own the authentication lease. Check only this
+    # inactive task's recorded evidence after verifying its settlement.
+    if blocker := _settlement_blocker(store, run_id, check_authentication=False):
+        _event(store, run_id, "settlement_required", blocker)
+        return
+    store.update("DELETE FROM repository_reservations WHERE task=?", run_id)
+    _event(store, run_id, "repositories_released", "inactive task settled")
 
 
 def _stop_disposition(store, run, now):
@@ -587,8 +623,8 @@ def _finish_overnight(store, run_id, *, waiting=None, rejected=None, generation=
             _mark_interrupted(store, run_id, blocker)
             return
         outcome = _stop_disposition(store, run, time.time())
-        if not outcome and rejected:
-            outcome = "failed"
+        if not outcome and rejected and not run["paused"]:
+            outcome = "rejected"
         if not outcome and run["status"] in ("completed", "failed", "stopped", "expired"):
             outcome = run["status"]
         if not outcome:
@@ -618,6 +654,8 @@ def _finish_overnight(store, run_id, *, waiting=None, rejected=None, generation=
         # Keep legacy stopped semantics for permanent stop/allowance/expiry, but report
         # successful or failed objective exhaustion as its actual programme outcome.
         run_status = outcome if outcome in ("completed", "failed") else "stopped"
+        if outcome == "rejected":
+            run_status = "failed"
         store.update("UPDATE runs SET status=?,phase=NULL,updated=? WHERE id=?", run_status, time.time(), run_id)
         if reservation:
             _release(store, run_id)
@@ -628,12 +666,20 @@ def _finish_overnight(store, run_id, *, waiting=None, rejected=None, generation=
             store.update("UPDATE controller_queue SET status=?,waiting_reason=?,updated=? "
                          "WHERE run=? AND task_type='overnight' AND generation=?",
                          outcome, run["stop_reason"], time.time(), run_id, legacy["generation"])
-        invocation = store.one("SELECT finished,exit_code FROM invocations WHERE run=? AND generation=? "
-                               "ORDER BY started DESC LIMIT 1", run_id, mode["generation"])
+        claim = store.one("SELECT message FROM events WHERE run=? AND kind='overnight_execution_claimed' "
+                          "ORDER BY id DESC LIMIT 1", run_id)
+        last_generation = json.loads(claim["message"])["generation"] if claim else None
+        invocation = store.one("SELECT generation,finished,exit_code,reconciled_at FROM invocations "
+                               "WHERE run=? AND (? IS NULL OR generation=?) ORDER BY started DESC LIMIT 1",
+                               run_id, last_generation, last_generation)
+        if claim is None and invocation:
+            last_generation = invocation["generation"]
         store.event(run_id, "overnight_program_settled", canonical({"outcome": outcome,
-                                                                     "generation": mode["generation"],
+                                                                     "generation": last_generation,
                                                                      "invocation_finished": bool(invocation and invocation["finished"] is not None),
-                                                                     "exit_code": invocation["exit_code"] if invocation else None}))
+                                                                     "exit_code": invocation["exit_code"] if invocation else None,
+                                                                     "reconciled_at": invocation["reconciled_at"] if invocation else None,
+                                                                     "rejection": rejected if outcome == "rejected" else None}))
 
 
 def finish_run(store, run_id, *, waiting=None, rejected=None, generation=None):
@@ -678,17 +724,21 @@ def finish_run(store, run_id, *, waiting=None, rejected=None, generation=None):
             status = "allowance_exhausted"
         elif reason:
             status = "stopped"
+        elif run["paused"]:
+            status, reason = "waiting", "run_paused"
         elif rejected:
             status, reason = "rejected", rejected
-        elif waiting or run["paused"]:
-            status, reason = "waiting", waiting or "run_paused"
+        elif waiting:
+            status, reason = "waiting", waiting
         elif run["status"] in ("completed", "failed"):
             status = run["status"]
         else:
             status, reason = "interrupted", "invocation_interrupted"
-        if status in ("completed", "failed"):
+        if status in ("completed", "failed", "interrupted"):
             store.update("UPDATE runs SET status=?,phase=NULL,updated=? WHERE id=?", status, time.time(), run_id)
             run["status"] = status
+        if status == "interrupted":
+            store.update("UPDATE tasks SET status='interrupted' WHERE run=? AND status='running'", run_id)
         if status == "rejected" and not run["stop_reason"]:
             store.update("UPDATE runs SET status='failed',phase=NULL WHERE id=?", run_id)
             store.update("UPDATE tasks SET status='blocked',note=? WHERE run=? AND status='queued'", reason, run_id)
@@ -708,8 +758,7 @@ def finish_run(store, run_id, *, waiting=None, rejected=None, generation=None):
         partial_objective = store.one("SELECT 1 FROM tasks WHERE run=? AND status IN ('interrupted','paused','running')", run_id)
         keep = row["admitted"] and (status == "interrupted" or status == "waiting" and bool(partial_objective))
         _release(store, run_id, repositories=not keep)
-        _event(store, run_id, "task_finished", canonical({"generation": exact_generation, "status": status,
-                                                               "waiting_reason": reason, "stop_reason": run["stop_reason"]}))
+        _record_settlement(store, run_id, exact_generation, status, reason, run["stop_reason"])
 
 
 def _public(row):
@@ -795,12 +844,7 @@ def cancel(store, task_id, *, client=None):
             run = store.run(run_id)
             store.latch_locked(run_id, run, "Operator or Oscar stop")
             if row["status"] in ("queued", "waiting"):
-                retained = store.one("SELECT 1 FROM repository_reservations WHERE task=? LIMIT 1", task_id)
-                if not row["admitted"] or not retained:
-                    store.update("DELETE FROM repository_reservations WHERE task=?", task_id)
-                else:
-                    _event(store, task_id, "cancellation_retains_reservation",
-                           "settled partial work requires explicit reconciliation")
+                _release_inactive_repositories(store, task_id)
     return queue_status(store, task_id, client=client)
 
 
@@ -923,8 +967,13 @@ def recover(store, *, settled=None, restart=False):
                             store.update("UPDATE controller_queue SET waiting_reason=?,updated=? WHERE id=? "
                                          "AND generation=? AND status='interrupted'",
                                          reason, time.time(), settled, queue["generation"])
-                        _event(store, settled, "task_finished", canonical({"generation": generation, "status": outcome,
-                                                                           "waiting_reason": reason, "stop_reason": run["stop_reason"]}))
+                        # Repository-only recovery may follow a previously verified
+                        # invocation settlement. Preserve its original disposition.
+                        if child or not store.one(
+                                "SELECT 1 FROM controller_queue_events WHERE task=? AND kind='task_finished' "
+                                "AND json_valid(detail) AND json_extract(detail,'$.generation')=?",
+                                settled, generation):
+                            _record_settlement(store, settled, generation, outcome, reason, run["stop_reason"], reconciled=True)
                     _release(store, settled)
         return {"status": "observed", "interrupted": sorted(interrupted), "relaunched": []}
 
@@ -979,15 +1028,20 @@ def dispatch(store, execute, *, once=False):
                     continue
                 pending = candidates(store)
                 if pending:
-                    with lock(_slot_path(store), reservation_kind="execution_slot"):
-                        if claim(store, pending[0]):
-                            outcome = execute(pending[0])
-                            if outcome == "dispatcher_shutdown":
-                                return
-                            if outcome == "retry":
-                                if once:
+                    try:
+                        with lock(_slot_path(store), reservation_kind="execution_slot"):
+                            if claim(store, pending[0]):
+                                outcome = execute(pending[0])
+                                if outcome == "dispatcher_shutdown":
                                     return
-                                time.sleep(2)
+                                if outcome == "retry":
+                                    if once:
+                                        return
+                                    time.sleep(2)
+                    except LockBusy:
+                        if once:
+                            return
+                        time.sleep(2)
                     if once:
                         return
                     continue
