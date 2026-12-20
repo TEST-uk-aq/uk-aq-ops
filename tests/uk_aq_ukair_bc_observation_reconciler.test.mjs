@@ -229,6 +229,7 @@ test("metadata resolution uses ukair_bc identities and the authoritative site_re
     requiredYears: [2026],
     fromDay: TEST_SCOPE.day_utc,
     toDay: TEST_SCOPE.day_utc,
+    sourceFormat: "xml",
   });
   assert.equal(acquisition.requests.length, 1);
   assert.deepEqual(acquisition.requests[0].source_properties, ["bc", "uv370"]);
@@ -462,6 +463,7 @@ test("ATOM omitted intervals and series cannot delete canonical observations", a
   const properties = ["bc", "uv370"];
   const acquisitionPlan = planAnnualSourceRequests({
     metadata, properties, requiredYears: [2026], fromDay: day, toDay: day,
+    sourceFormat: "xml",
   });
   const request = acquisitionPlan.requests[0];
   const bytes = Buffer.from(`
@@ -762,9 +764,9 @@ test("daily CLI derives a configurable recent horizon without selecting the full
     "--environment", "TEST",
     "--horizon-days", "3",
     "--property", "bc,uv370",
-  ], { now: new Date("2026-09-23T12:00:00.000Z") });
-  assert.equal(args.fromDay, "2026-09-20");
-  assert.equal(args.toDay, "2026-09-22");
+  ], { now: new Date("2026-12-20T12:00:00.000Z") });
+  assert.equal(args.fromDay, "2026-12-17");
+  assert.equal(args.toDay, "2026-12-19");
   assert.deepEqual(args.properties, ["bc", "uv370"]);
   assert.equal(args.apply, false);
   assert.equal(args.environment, "TEST");
@@ -820,6 +822,7 @@ test("backfill dry-run processes bounded years sequentially with identical narro
   const result = await runBlackCarbonObservationReconciler({
     argv: [
       "--mode", "backfill",
+      "--source", "xml",
       "--environment", "TEST",
       "--to", "2022-06-30",
       "--station", "UKA00001",
@@ -855,8 +858,9 @@ test("backfill dry-run processes bounded years sequentially with identical narro
     { year: 2022, from_day: "2022-01-01", to_day: "2022-06-30" },
   ]);
   for (const call of calls) {
-    assert.deepEqual(call.childArgv.slice(0, 6), [
-      "--mode", "range", "--from", call.range.from_day, "--to", call.range.to_day,
+    assert.deepEqual(call.childArgv.slice(0, 8), [
+      "--mode", "range", "--source", "xml",
+      "--from", call.range.from_day, "--to", call.range.to_day,
     ]);
     assert.equal(call.childArgv[call.childArgv.indexOf("--environment") + 1], "TEST");
     assert.ok(call.childArgv.includes("--dry-run"));
@@ -880,6 +884,7 @@ test("backfill apply starts one independently protected range child per year", a
   const result = await runBlackCarbonObservationReconciler({
     argv: [
       "--mode", "backfill",
+      "--source", "xml",
       "--environment", "TEST",
       "--to", "2021-12-31",
       "--apply",
@@ -916,6 +921,7 @@ test("backfill failure stops later years and records completed, failed and unatt
   const result = await runBlackCarbonObservationReconciler({
     argv: [
       "--mode", "backfill",
+      "--source", "xml",
       "--environment", "TEST",
       "--to", "2022-12-31",
       "--dry-run",
@@ -969,6 +975,7 @@ test("a new backfill run still attempts an already canonical year and preserves 
     const result = await runBlackCarbonObservationReconciler({
       argv: [
         "--mode", "backfill",
+        "--source", "xml",
         "--environment", "TEST",
         "--to", "2020-12-31",
         "--apply",
