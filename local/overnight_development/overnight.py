@@ -598,7 +598,6 @@ def main():
                 result = reprioritize(store, args.task, args.priority)
             elif args.command == "queue-dispatch":
                 from overnight_queue import dispatch
-                from overnight_installation import profile_for
                 if profile_for(__file__) == "toolbox-client":
                     raise PolicyError("Only the Pro controller can dispatch tasks")
                 def execute(run_id):
