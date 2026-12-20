@@ -39,6 +39,7 @@ jobs:
     uses: ./.github/workflows/uk_aq_ukair_bc_observation_reconciliation.yml
     with:
       mode: daily
+      source: csv
       horizon_days: "14"
       properties: "bc,uv370"
       apply: true
@@ -69,6 +70,7 @@ jobs:
           SUPABASE_URL: ${{ vars.OBS_AQIDB_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.OBS_AQIDB_SECRET_KEY }}
           RECONCILIATION_RESULT: ${{ needs.reconcile.result }}
+          RECONCILIATION_SUMMARY: ${{ needs.reconcile.outputs.health_summary }}
           PUBLICATION_RESULT: ${{ needs.publish.result }}
           PUBLICATION_SUMMARY: ${{ needs.publish.outputs.publication_summary }}
         run: node scripts/ukair_bc/report_daily_pipeline_health.mjs final

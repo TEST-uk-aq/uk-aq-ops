@@ -17,7 +17,20 @@ let jobStatus;
 if (stage === "final") {
   const reconciliation = required("RECONCILIATION_RESULT");
   const publication = required("PUBLICATION_RESULT");
-  summary.reconciliation = { outcome: reconciliation };
+  summary.reconciliation = { outcome: reconciliation, source_coverage_status: "unavailable" };
+  try {
+    const output = JSON.parse(process.env.RECONCILIATION_SUMMARY || "null");
+    if (output?.attempt === run.attempt && output.report) {
+      const { warnings, ...details } = output.report;
+      Object.assign(summary.reconciliation, details);
+      if (Array.isArray(warnings) && warnings.length) summary.warnings = warnings;
+    }
+  } catch {
+    console.warn("Black Carbon reconciliation summary was unavailable for this attempt");
+  }
+  if (reconciliation === "success" && summary.reconciliation.source_coverage_status === "unavailable") {
+    summary.warnings = [{ code: "ukair_bc_source_coverage_unavailable", reason: "Black Carbon source coverage summary unavailable" }];
+  }
   summary.publication = { outcome: publication };
   const raw = process.env.PUBLICATION_SUMMARY?.trim();
   if (raw) {

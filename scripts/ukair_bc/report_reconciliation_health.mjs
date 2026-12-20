@@ -14,6 +14,23 @@ const PROPERTIES = ["bc", "uv370"];
 const COUNT_FIELDS = [
   "source_files_successfully_pinned",
   "source_files_unavailable_or_failed",
+  "source_temporary_absence_count",
+  "source_expected_historical_absence_count",
+  "source_acquisition_failure_count",
+  "source_parsing_failure_count",
+  "temporary_source_gap_count",
+  "skipped_uncovered_scope_count",
+  "uncovered_selected_hour_count",
+  "invalid_selected_hour_count",
+  "blank_source_cell_count",
+  "missing_selected_source_date_count",
+  "latest_day_uncovered_series_count",
+  "latest_day_lagging_series_count",
+  "source_http_304_count",
+  "source_cache_reuse_count",
+  "source_cache_reused_byte_size",
+  "source_transferred_byte_size",
+  "source_decoded_byte_size",
   "non_empty_replacement_scope_count",
   "explicit_removal_scope_count",
   "unchanged_no_op_scope_count",
@@ -56,6 +73,7 @@ function requestedSelection(env) {
       from_day: digits(env.INPUT_FROM_DAY, /^\d{4}-\d{2}-\d{2}$/),
       to_day: digits(env.INPUT_TO_DAY, /^\d{4}-\d{2}-\d{2}$/),
       year: digits(env.INPUT_YEAR, /^\d{4}$/),
+      source: ["csv", "xml"].includes(env.INPUT_SOURCE) ? env.INPUT_SOURCE : undefined,
       horizon_days: env.INPUT_MODE === "daily" ? digits(env.INPUT_HORIZON_DAYS, /^\d{1,9}$/) : undefined,
       ...stationSelection(csvValues(env.INPUT_STATIONS)),
       properties: PROPERTIES.filter(property => properties.includes(property)),
@@ -112,6 +130,15 @@ function compactReport(directory, runId, selection) {
   const lastState = reports.findLast(entry => publicationState(entry));
   const failureStages = FAILURE_STAGES.filter(stage =>
     reports.some(entry => entry.failures?.some(failure => failure.stage === stage)));
+  const coverageStatus = ["blocked", "stale", "incomplete", "covered"].find(status =>
+    reports.some(entry => entry.source_coverage_status === status)) ?? "unavailable";
+  const warnings = [];
+  if (coverageStatus === "stale" || coverageStatus === "incomplete") {
+    warnings.push({
+      code: "ukair_bc_source_coverage",
+      reason: `UK-AIR Black Carbon source coverage ${coverageStatus}; see source coverage and freshness counts`,
+    });
+  }
   return {
     selected_utc_date_range: report.selected_utc_date_range,
     selected_properties: PROPERTIES.filter(property => report.selected_properties?.includes(property)),
@@ -120,6 +147,9 @@ function compactReport(directory, runId, selection) {
       ...reports.flatMap(entry => entry.selected_stations ?? []),
     ]),
     report_status: report.final_status,
+    source_format: report.source_format,
+    source_coverage_status: coverageStatus,
+    warnings,
     ...(backfill ? {
       years_attempted: years.length,
       years_with_reports: reports.length,
@@ -180,6 +210,7 @@ if (stage === "summarize") {
   const run = await readGitHubTaskHealthRun();
   const reconciliation = { ...selection };
   let jobStatus, terminalAt;
+  let warnings = [];
   if (stage === "final") {
     const job = await readReconciliationJob(run);
     jobStatus = job.conclusion;
@@ -188,7 +219,14 @@ if (stage === "summarize") {
       throw new Error("GitHub reconciliation job completion precedes the attempt start");
     }
     terminalAt = completed.toISOString();
-    Object.assign(reconciliation, readCompactOutput(process.env.RECONCILIATION_SUMMARY, run.attempt));
+    const report = readCompactOutput(process.env.RECONCILIATION_SUMMARY, run.attempt);
+    const { warnings: sourceWarnings = [], ...details } = report ?? {};
+    warnings = sourceWarnings;
+    reconciliation.source_coverage_status = "unavailable";
+    Object.assign(reconciliation, details);
+    if (jobStatus === "success" && (!report || details.source_coverage_status === "unavailable")) {
+      warnings.push({ code: "ukair_bc_source_coverage_unavailable", reason: "Black Carbon source coverage summary unavailable" });
+    }
     reconciliation.outcome = jobStatus;
     if (jobStatus !== "success") {
       const failedStep = job.steps?.find(step => JOB_STEP_STAGES[step.name] &&
@@ -198,7 +236,8 @@ if (stage === "summarize") {
   }
 
   await reportGitHubTaskHealth({
-    run, taskKey: TASK_KEY, summary: { reconciliation }, jobStatus, terminalAt, recompute: false,
+    run, taskKey: TASK_KEY, summary: { reconciliation, ...(warnings.length ? { warnings } : {}) },
+    jobStatus, terminalAt, recompute: false,
   });
 } else {
   throw new Error("Usage: report_reconciliation_health.mjs started|summarize|final");

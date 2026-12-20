@@ -19,7 +19,8 @@ import {
   sha256Hex,
 } from "./uk_air_black_carbon_source.mjs";
 import { buildUkAirBlackCarbonAtomUrl } from "./uk_air_black_carbon_atom.mjs";
-import { acquireBlackCarbonAtom } from "./uk_air_black_carbon_atom_acquisition.mjs";
+import { buildUkAirBlackCarbonAnnualUrl } from "./uk_air_black_carbon_csv.mjs";
+import { acquireBlackCarbonSource } from "./uk_air_black_carbon_atom_acquisition.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RECONCILER_PATH = fileURLToPath(import.meta.url);
@@ -38,6 +39,7 @@ const MAX_DOWNLOAD_CONCURRENCY = 3;
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 60_000;
 const DEFAULT_DOWNLOAD_RETRIES = 3;
 const DEFAULT_DAILY_HORIZON_DAYS = 14;
+export const UKAIR_BC_CSV_CUTOVER_DAY = "2026-12-12";
 const ALL_UTC_HOURS = Object.freeze(Array.from({ length: 24 }, (_, hour) => hour));
 
 function usage() {
@@ -49,7 +51,9 @@ function usage() {
     "  --from <YYYY-MM-DD>        Required for selected/range mode",
     "  --to <YYYY-MM-DD>          Required for selected/range; optional backfill/daily end",
     "  --year <YYYY>              Required for year mode",
-    "  --horizon-days <n>         Daily correction horizon (default: 14)",
+    "  --horizon-days <n>         Daily correction horizon (default: 14; clipped at 2026-12-12)",
+    "  --source <csv|xml>         Explicit source required for ranges before 2026-12-12; CSV only from cutover",
+    "                             Split ranges crossing 2026-12-12 into separate selections",
     "  --station <UKAxxxxx,...>   Repeatable/comma-separated station narrowing",
     "  --property <bc|uv370,...>  Repeatable/comma-separated; default both",
     "",
@@ -59,7 +63,7 @@ function usage() {
     "  --environment <TEST|LIVE>  Required target identity; must match UK_AQ_ENV_NAME",
     "  --run-id <id>              Optional stable run identity",
     "  --evidence-root <path>     Parent directory for run evidence (default: tmp/...)",
-    "  --download-concurrency <n> Concurrent station/year XML requests (default and maximum: 3)",
+    "  --download-concurrency <n> Concurrent annual source requests (default and maximum: 3)",
     "  --download-timeout-ms <n>  Per-attempt timeout (default: 60000)",
     "  --download-retries <n>     Total attempts for retryable failures (default: 3)",
     "  -h, --help                 Show this help",
@@ -116,6 +120,8 @@ function shiftDay(dayUtc, offsetDays) {
 export function parseReconcilerArgs(argv, { now = new Date() } = {}) {
   const args = {
     mode: "",
+    sourceFormat: "",
+    currentYear: now.getUTCFullYear(),
     fromDay: "",
     toDay: "",
     year: null,
@@ -135,6 +141,11 @@ export function parseReconcilerArgs(argv, { now = new Date() } = {}) {
     const flag = argv[index];
     if (flag === "--help" || flag === "-h") return Object.freeze({ help: true });
     if (flag === "--mode") args.mode = requireValue(argv, index++, flag).toLowerCase();
+    else if (flag === "--source") {
+      if (args.sourceFormat) throw new Error("--source may be supplied only once");
+      args.sourceFormat = requireValue(argv, index++, flag).toLowerCase();
+      if (!["csv", "xml"].includes(args.sourceFormat)) throw new Error("--source must be csv or xml");
+    }
     else if (flag === "--from") args.fromDay = normalizeDay(requireValue(argv, index++, flag), flag);
     else if (flag === "--to") args.toDay = normalizeDay(requireValue(argv, index++, flag), flag);
     else if (flag === "--year") {
@@ -195,7 +206,12 @@ export function parseReconcilerArgs(argv, { now = new Date() } = {}) {
   } else if (args.mode === "daily") {
     if (args.fromDay || args.year) throw new Error("daily mode derives --from from --horizon-days");
     args.toDay ||= defaultEnd;
+    if (args.sourceFormat && args.sourceFormat !== "csv") throw new Error("Daily mode requires CSV");
+    if (args.toDay < UKAIR_BC_CSV_CUTOVER_DAY || args.toDay > defaultEnd) {
+      throw new Error("Daily mode requires a completed UTC day on or after 2026-12-12");
+    }
     args.fromDay = shiftDay(args.toDay, -(args.horizonDays - 1));
+    if (args.fromDay < UKAIR_BC_CSV_CUTOVER_DAY) args.fromDay = UKAIR_BC_CSV_CUTOVER_DAY;
   }
   if (args.fromDay < UKAIR_BC_HISTORY_START_DAY) {
     throw new Error(`Canonical Black Carbon history cannot begin before ${UKAIR_BC_HISTORY_START_DAY}`);
@@ -203,6 +219,15 @@ export function parseReconcilerArgs(argv, { now = new Date() } = {}) {
   if (args.toDay < args.fromDay) throw new Error("--to must not be earlier than --from");
   if (args.toDay > new Date(now).toISOString().slice(0, 10)) {
     throw new Error("Selected date range cannot extend into the future");
+  }
+  if (args.fromDay < UKAIR_BC_CSV_CUTOVER_DAY) {
+    if (args.toDay >= UKAIR_BC_CSV_CUTOVER_DAY) {
+      throw new Error("Range crosses 2026-12-12 UTC: split into a range ending 2026-12-11 with explicit --source csv or xml, and a CSV range starting 2026-12-12");
+    }
+    if (!args.sourceFormat) throw new Error("Pre-cutover reconciliation requires explicit --source csv or xml");
+  } else {
+    if (args.sourceFormat === "xml") throw new Error("From 2026-12-12 UTC only CSV is authoritative");
+    args.sourceFormat = "csv";
   }
   args.runId ||= `ukair-bc-${new Date(now).toISOString().replace(/[-:.TZ]/g, "")}-${randomUUID()}`;
   if (!/^[A-Za-z0-9._:-]{8,200}$/.test(args.runId)) {
@@ -290,6 +315,7 @@ select
   s.service_ref,
   nullif(upper(btrim(b.uk_air_ref)), '') as bridge_uk_air_ref,
   nullif(upper(btrim(b.site_ref)), '') as site_ref,
+  b.source_snapshot_at,
   b.raw_payload
 from uk_aq_core.stations s
 left join uk_aq_raw.ukair_bc_station_refs b on b.station_id = s.id
@@ -303,7 +329,7 @@ order by upper(btrim(s.station_ref)), s.id
   for (const row of stationResult.rows) {
     const ukAirRef = normalizeUkaRef(row.uk_air_ref, "canonical station_ref");
     if (stationByRef.has(ukAirRef)) throw new Error(`Duplicate canonical station ${ukAirRef}`);
-    if (row.bridge_uk_air_ref && row.bridge_uk_air_ref !== ukAirRef) {
+    if ((row.bridge_uk_air_ref || row.site_ref) && row.bridge_uk_air_ref !== ukAirRef) {
       throw new Error(`Routing bridge contradicts canonical station ${ukAirRef}`);
     }
     const stationId = Number(row.station_id);
@@ -314,6 +340,7 @@ order by upper(btrim(s.station_ref)), s.id
       station_id: stationId,
       uk_air_ref: ukAirRef,
       site_ref: row.site_ref || null,
+      source_snapshot_at: row.source_snapshot_at,
       raw_payload: parseRawPayload(row.raw_payload),
       timeseries: new Map(),
     });
@@ -384,54 +411,92 @@ order by t.station_id, lower(btrim(op.code)), t.id
   });
 }
 
-function sourceIdentity(ukAirRef, year) {
-  return `${ukAirRef}\u0000${year}`;
+function sourceIdentity(ukAirRef, year, property) {
+  return property ? `${ukAirRef}\u0000${property}\u0000${year}` : `${ukAirRef}\u0000${year}`;
 }
 
-export function planAnnualSourceRequests({ metadata, properties, requiredYears, fromDay, toDay }) {
+function supportingFilesFor(station, property) {
+  const values = station.raw_payload?.supporting_files?.[property];
+  if (!Array.isArray(values)) return null;
+  return new Set(values.map((value) => path.basename(String(value || "")).toUpperCase()));
+}
+
+export function planAnnualSourceRequests({
+  metadata, properties, requiredYears, fromDay, toDay,
+  sourceFormat = "csv", currentYear = new Date().getUTCFullYear(),
+}) {
+  if (!["csv", "xml"].includes(sourceFormat)) throw new Error("Unsupported Black Carbon source format");
   const requests = [];
   const metadataBlockers = [];
   const siteRefs = new Set();
   const euSiteIds = new Set();
+  const csv = sourceFormat === "csv";
   for (const station of metadata.selected_stations) {
     const sourceProperties = properties.filter((property) => station.timeseries.has(property));
+    const rawSupportedProperties = station.raw_payload?.supported_properties;
+    if (csv && Array.isArray(rawSupportedProperties)) {
+      const supportedProperties = rawSupportedProperties.map((value) => String(value).toLowerCase());
+      for (const property of properties) {
+        if (!station.timeseries.has(property) && supportedProperties.includes(property)) {
+          metadataBlockers.push({ uk_air_ref: station.uk_air_ref, source_property: property,
+            reason: "source-supported property has no canonical timeseries mapping" });
+        }
+      }
+    }
     if (!sourceProperties.length) continue;
     const catalogueRow = station.raw_payload?.catalogue_row;
     const euSiteId = String(catalogueRow?.["EU Site ID"] || "").trim().toUpperCase();
     const catalogueUka = String(catalogueRow?.["UK-AIR ID"] || "").trim().toUpperCase();
-    if (!station.site_ref || !/^[A-Z]{2}[A-Z0-9]{3,20}$/.test(euSiteId) ||
-        catalogueUka !== station.uk_air_ref) {
+    const contradictoryUka = catalogueUka && catalogueUka !== station.uk_air_ref;
+    const unresolvedXmlIdentity = !csv && (!/^[A-Z]{2}[A-Z0-9]{3,20}$/.test(euSiteId) || !catalogueUka);
+    if (!station.site_ref || contradictoryUka || unresolvedXmlIdentity) {
       for (const property of sourceProperties) {
-        metadataBlockers.push({
-          uk_air_ref: station.uk_air_ref,
-          source_property: property,
-          reason: "authoritative UK-AIR site_ref or catalogue station identity is unresolved or contradictory",
-        });
+        metadataBlockers.push({ uk_air_ref: station.uk_air_ref, source_property: property,
+          reason: "authoritative UK-AIR site_ref or catalogue station identity is unresolved or contradictory" });
       }
       continue;
     }
     const siteRef = normalizeSiteRef(station.site_ref);
-    if (siteRefs.has(siteRef) || euSiteIds.has(euSiteId)) {
-      throw new Error(`Ambiguous ATOM station routing for ${station.uk_air_ref}/${siteRef}/${euSiteId}`);
+    if (siteRefs.has(siteRef) || (!csv && euSiteIds.has(euSiteId))) {
+      throw new Error(`Ambiguous station routing for ${station.uk_air_ref}/${siteRef}`);
     }
     siteRefs.add(siteRef);
     euSiteIds.add(euSiteId);
     for (const sourceYear of requiredYears) {
-      requests.push({
-        identity: sourceIdentity(station.uk_air_ref, sourceYear),
-        source_url: buildUkAirBlackCarbonAtomUrl({ siteRef, sourceYear }),
-        uk_air_ref: station.uk_air_ref,
-        site_ref: siteRef,
-        eu_site_id: euSiteId,
-        source_properties: sourceProperties,
-        source_year: sourceYear,
-        station_id: station.station_id,
-        from_day: fromDay,
-        to_day: toDay,
-      });
+      const common = {
+        source_format: sourceFormat, uk_air_ref: station.uk_air_ref, site_ref: siteRef,
+        source_year: sourceYear, station_id: station.station_id, from_day: fromDay, to_day: toDay,
+      };
+      if (!csv) {
+        requests.push({ ...common, identity: sourceIdentity(station.uk_air_ref, sourceYear),
+          source_url: buildUkAirBlackCarbonAtomUrl({ siteRef, sourceYear }),
+          eu_site_id: euSiteId, source_properties: sourceProperties });
+        continue;
+      }
+      for (const property of sourceProperties) {
+        const sourceUrl = buildUkAirBlackCarbonAnnualUrl({ siteRef, sourceProperty: property, sourceYear });
+        const supportingFiles = supportingFilesFor(station, property);
+        const filename = path.basename(new URL(sourceUrl).pathname).toUpperCase();
+        const expectedFile = supportingFiles?.has(filename) ?? null;
+        // An omitted listing is not proof of absence. An explicit pre-cutover
+        // historical selection can use a corroborating HTTP 404/410 only when
+        // the bridge contains a valid property listing recorded after that year.
+        const filenamePrefix = filename.slice(0, -8);
+        const hasHistoricalListing = Boolean(
+          catalogueUka === station.uk_air_ref && supportingFiles?.size > 0 && [...supportingFiles].every((file) =>
+            file.startsWith(filenamePrefix) && /^\d{4}\.CSV$/.test(file.slice(filenamePrefix.length))) &&
+          Date.parse(station.source_snapshot_at) >= Date.UTC(sourceYear + 1, 0, 1),
+        );
+        requests.push({ ...common, identity: sourceIdentity(station.uk_air_ref, sourceYear, property),
+          source_url: sourceUrl, source_property: property, source_properties: [property],
+          expected_file: expectedFile,
+          historical_absence_eligible: Boolean(toDay && toDay < UKAIR_BC_CSV_CUTOVER_DAY &&
+            sourceYear < currentYear && expectedFile === false && hasHistoricalListing),
+        });
+      }
     }
   }
-  return { requests, metadataBlockers };
+  return { requests, metadataBlockers, sourceFormat };
 }
 
 async function mapLimit(values, limit, mapper) {
@@ -447,15 +512,35 @@ async function mapLimit(values, limit, mapper) {
   return results;
 }
 
+export function classifySourceAcquisitionFailure(request, httpStatus, currentYear) {
+  if (request.source_format !== "csv" || request.expected_file === true || ![404, 410].includes(httpStatus)) {
+    return "failed";
+  }
+  if (request.from_day >= UKAIR_BC_CSV_CUTOVER_DAY) return "temporary_absence";
+  if (request.to_day < UKAIR_BC_CSV_CUTOVER_DAY && request.expected_file === false &&
+      request.historical_absence_eligible === true) {
+    return "expected_absence";
+  }
+  return request.source_year === currentYear ? "temporary_absence" : "failed";
+}
+
 async function acquireAndParseSources({ requests, args, runDir }) {
-  const cacheRoot = path.join(REPOSITORY_ROOT, "tmp/ukair_bc_atom_source_cache", args.environment);
+  const cacheDirectory = args.sourceFormat === "csv" ? "tmp/ukair_bc_csv_source_cache" : "tmp/ukair_bc_atom_source_cache";
+  const cacheRoot = path.join(REPOSITORY_ROOT, cacheDirectory, args.environment);
   return await mapLimit(requests, args.downloadConcurrency, async (request) => {
     try {
-      return await acquireBlackCarbonAtom(request, { args, runDir, cacheRoot });
+      return await acquireBlackCarbonSource(request, { args, runDir, cacheRoot });
     } catch (error) {
+      const status = classifySourceAcquisitionFailure(request, error.httpStatus, args.currentYear);
       return {
         ...request,
-        status: "failed",
+        status,
+        ...(status === "expected_absence" ? {
+          authority: "historical supporting-file catalogue and corroborating official HTTP absence",
+        } : {}),
+        http_status: error.httpStatus ?? null,
+        transferred_byte_size: error.transferBytes || 0,
+        attempt_count: error.attemptCount || null,
         error: error instanceof Error ? error.message : String(error),
       };
     }
@@ -465,10 +550,22 @@ async function acquireAndParseSources({ requests, args, runDir }) {
 function summarizeSourceEvidence({ parsed, ...entry }) {
   return {
     ...entry,
+    ...(entry.source_format === "csv" ? {
+      source_supplied_date: parsed?.get(entry.source_property)?.source_supplied_date ?? null,
+    } : {}),
     series: entry.source_properties.map((property) => {
       const series = parsed?.get(property);
       if (!series) return { source_property: property, present: parsed ? false : null };
       const { days, ...evidence } = series;
+      if (entry.source_format === "csv") {
+        const requestedDates = daysInclusive(shiftDay(entry.from_day, -1), entry.to_day)
+          .filter((day) => Number(day.slice(0, 4)) === entry.source_year);
+        const representedDates = new Set(evidence.source_date_days);
+        evidence.missing_selected_source_dates = requestedDates.filter((day) => !representedDates.has(day));
+        const lastDate = requestedDates.at(-1);
+        evidence.source_date_lag_days = lastDate && evidence.last_source_date
+          ? Math.max(0, (Date.parse(lastDate) - Date.parse(evidence.last_source_date)) / 86_400_000) : null;
+      }
       return { ...evidence, present: true };
     }),
   };
@@ -482,6 +579,7 @@ export function buildDesiredScopes({
   acquisitionPlan,
   acquiredSources,
 }) {
+  const csv = acquisitionPlan.sourceFormat === "csv";
   const acquiredByIdentity = new Map(acquiredSources.map((entry) => [entry.identity, entry]));
   const blockerByStationProperty = new Map(acquisitionPlan.metadataBlockers.map((blocker) => [
     `${blocker.uk_air_ref}\u0000${blocker.source_property}`,
@@ -500,16 +598,36 @@ export function buildDesiredScopes({
       }
       for (const station of metadata.selected_stations) {
         const mapping = station.timeseries.get(property);
-        if (!mapping) continue;
         const metadataBlocker = blockerByStationProperty.get(`${station.uk_air_ref}\u0000${property}`);
         if (metadataBlocker) {
           blockers.push(`${station.uk_air_ref}: ${metadataBlocker}`);
           continue;
         }
+        if (!mapping) continue;
         const intervals = new Map();
         let sourceFailed = false;
+        let selectedDateRepresented = !csv;
+        const previousDay = shiftDay(dayUtc, -1);
+        const dayYear = Number(dayUtc.slice(0, 4));
+        const previousYear = Number(previousDay.slice(0, 4));
         for (const sourceYear of requiredYearsByDay.get(dayUtc)) {
-          const source = acquiredByIdentity.get(sourceIdentity(station.uk_air_ref, sourceYear));
+          const source = acquiredByIdentity.get(sourceIdentity(station.uk_air_ref, sourceYear, csv ? property : undefined));
+          if (csv && source?.status === "expected_absence") {
+            // Conclusive file absence is restricted to explicit pre-cutover scopes.
+            if (dayUtc >= UKAIR_BC_CSV_CUTOVER_DAY || source.historical_absence_eligible !== true ||
+                source.expected_file !== false || ![404, 410].includes(source.http_status)) {
+              blockers.push(`${station.uk_air_ref}/${property}/${sourceYear}: historical absence lacks authority for ${dayUtc}`);
+              sourceFailed = true;
+              continue;
+            }
+            if (sourceYear === dayYear) {
+              selectedDateRepresented = true;
+              for (const hour of ALL_UTC_HOURS.slice(1)) intervals.set(hour, null);
+            }
+            if (sourceYear === previousYear) intervals.set(0, null);
+            continue;
+          }
+          if (csv && source?.status === "temporary_absence") continue;
           if (source?.parse_status !== "parsed") {
             blockers.push(
               `${station.uk_air_ref}/${property}/${sourceYear}: ${source?.parse_error || source?.error || "source unavailable"}`,
@@ -517,7 +635,16 @@ export function buildDesiredScopes({
             sourceFailed = true;
             continue;
           }
-          const seriesDay = source.parsed.get(property)?.days.get(dayUtc);
+          const series = source.parsed.get(property);
+          if (csv && !series) {
+            blockers.push(`${station.uk_air_ref}/${property}/${sourceYear}: pinned CSV series missing`);
+            sourceFailed = true;
+            continue;
+          }
+          if (csv && sourceYear === dayYear) {
+            selectedDateRepresented = series?.source_date_days.includes(dayUtc) === true;
+          }
+          const seriesDay = series?.days.get(dayUtc);
           for (const [hour, row] of seriesDay || []) {
             if (intervals.has(hour)) {
               const previous = intervals.get(hour);
@@ -532,6 +659,8 @@ export function buildDesiredScopes({
           }
         }
         if (sourceFailed) continue;
+        // D must be represented before the preceding D-1 24:00 cell may have authority.
+        if (!selectedDateRepresented) intervals.clear();
 
         const uncoveredHours = ALL_UTC_HOURS.filter((hour) => !intervals.has(hour));
         if (uncoveredHours.length) {
@@ -541,7 +670,9 @@ export function buildDesiredScopes({
             property,
             canonical_day_utc: dayUtc,
             uncovered_hours_utc: uncoveredHours,
-            reason: "atom_intervals_not_represented",
+            reason: csv
+              ? (selectedDateRepresented ? "csv_previous_source_date_not_represented" : "csv_source_date_or_file_not_represented")
+              : "atom_intervals_not_represented",
           });
         }
         if (!intervals.size) continue;
@@ -610,10 +741,18 @@ function reportSourceTotals(evidence) {
     source_rows_parsed: sum("source_rows"),
     valid_observation_count: sum("valid_observation_count"),
     invalid_source_hour_count: sum("invalid_hour_count"),
+    blank_source_cell_count: sum("missing_cell_count"),
+    missing_selected_source_date_count: parsed.reduce((count, entry) => count + (entry.missing_selected_source_dates?.length || 0), 0),
+    source_temporary_absence_count: evidence.filter((entry) => entry.status === "temporary_absence").length,
+    source_expected_historical_absence_count: evidence.filter((entry) => entry.status === "expected_absence").length,
+    source_acquisition_failure_count: evidence.filter((entry) => entry.status === "failed").length,
+    source_parsing_failure_count: evidence.filter((entry) => entry.parse_status === "failed").length,
     missing_source_series_count: evidence.flatMap((entry) => entry.series)
       .filter((series) => series.present === false).length,
     source_http_304_count: evidence.filter((entry) => entry.conditional_not_modified).length,
     source_cache_reuse_count: evidence.filter((entry) => entry.reused_pinned_bytes).length,
+    source_cache_reused_byte_size: evidence.filter((entry) => entry.reused_pinned_bytes)
+      .reduce((total, entry) => total + (entry.downloaded_byte_size || 0), 0),
     source_transferred_byte_size: evidence.reduce((total, entry) => total + (entry.transferred_byte_size || 0), 0),
     source_decoded_byte_size: evidence.reduce((total, entry) => total + (entry.downloaded_byte_size || 0), 0),
     provisional_count: sum("provisional_count"),
@@ -638,6 +777,7 @@ function spawnCommand(command, commandArgs, options) {
 function backfillChildArgv(args, range, yearsRoot) {
   const childArgv = [
     "--mode", "range",
+    "--source", args.sourceFormat,
     "--from", range.from_day,
     "--to", range.to_day,
     "--environment", args.environment,
@@ -735,6 +875,7 @@ export async function runBackfillReconciliation({
     kind: "uk_aq_ukair_bc_observation_backfill_report",
     environment: args.environment,
     mode: "backfill",
+    source_format: args.sourceFormat,
     execution: args.apply ? "apply" : "dry_run",
     run_id: args.runId,
     selected_properties: args.properties,
@@ -936,6 +1077,8 @@ export async function runBlackCarbonObservationReconciler({
     requiredYears: requiredYears.years,
     fromDay: args.fromDay,
     toDay: args.toDay,
+    sourceFormat: args.sourceFormat,
+    currentYear: args.currentYear,
   });
   const acquiredSources = await acquireAndParseSources({
     requests: acquisitionPlan.requests,
@@ -965,12 +1108,21 @@ export async function runBlackCarbonObservationReconciler({
       error: entry.parse_error,
     })),
   ];
+  const latestDayGaps = routed.temporarySourceGaps.filter((gap) => gap.canonical_day_utc === args.toDay);
+  const latestSourceLagSeries = sourceEvidence
+    .filter((entry) => entry.source_year === Number(args.toDay.slice(0, 4)))
+    .flatMap((entry) => entry.series.filter((series) => series.present &&
+      (!series.last_observed_at_utc || series.last_observed_at_utc.slice(0, 10) < args.toDay)));
+  const coverageStatus = routed.blockedScopes.length ? "blocked" :
+    latestDayGaps.length || latestSourceLagSeries.length ? "stale" :
+      routed.temporarySourceGaps.length ? "incomplete" : "covered";
   const targetWriterGitSha = resolveGitSha(env);
   const report = {
     schema_version: 1,
     kind: "uk_aq_ukair_bc_observation_reconciliation_report",
     environment: args.environment,
     mode: args.mode,
+    source_format: args.sourceFormat,
     execution: args.apply ? "apply" : "dry_run",
     run_id: args.runId,
     started_at_utc: new Date(now).toISOString(),
@@ -985,7 +1137,10 @@ export async function runBlackCarbonObservationReconciler({
     acquisition_ineligible_stations: metadata.acquisition_ineligible_stations,
     source_files_requested: acquisitionPlan.requests.length,
     source_files_successfully_pinned: sourceEvidence.length,
-    source_files_unavailable_or_failed: allSourceEvidence.length - sourceEvidence.length,
+    source_files_unavailable_or_failed: acquiredSources.length - sourceEvidence.length,
+    source_coverage_status: coverageStatus,
+    latest_day_uncovered_series_count: latestDayGaps.length,
+    latest_day_lagging_series_count: latestSourceLagSeries.length,
     source_evidence: allSourceEvidence,
     ...sourceTotals,
     desired_scope_count: days.length * args.properties.length,
@@ -1030,6 +1185,7 @@ export async function runBlackCarbonObservationReconciler({
     target_writer_git_sha: targetWriterGitSha,
     selected: {
       mode: args.mode,
+      source_format: args.sourceFormat,
       station_refs: report.selected_stations,
       properties: args.properties,
       from_day: args.fromDay,
