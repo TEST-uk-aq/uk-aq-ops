@@ -278,3 +278,35 @@ The version-3 template adds `read_only_evidence` and `local_execution`. The prev
 - Previous version-3 policy records retain their existing scope. Use the combined review and activation above when adding native rules. An explicit legacy `image: null` rule enables Git inspection. A legacy rule with a reviewed image ID uses its separately approved Docker route, which is never selected automatically for a native job.
 
 After installation and separate activation, delegate a meaningful change from the Pro and an independent Air job. Verify blocking wait behaviour and Dropbox handover, unstaged source, archive and named structural evidence. With the native profile, exercise a repository's shell builtin, Python transform or Node handler check against representative local fixtures, including one expected failure and a deliberate timeout. Check the input receipt and that build output stays in scratch. For standing reads, inspect a known TEST Cloud Run revision and corroborate the outcome with a scoped TEST database read. Check refusal outside the reviewed resource or query boundary. Use a separate operator deployment or write only when independently authorised, then use its exact revision or operation ID for real TEST acceptance and diagnosis.
+
+## Stage 1 one-slot queue and documentation proposal pilot
+
+This source introduces a single durable Pro dispatcher, one authenticated slot, additive SQLite queue and draft evidence tables, and separate documentation proposal authority through the existing secure ChatGPT adapter. No runtime activation is implied. The effective coordination policy accepts only one slot. Source installation requires a clean reviewed committed revision and separate operator approval.
+
+Before changing an installed runtime, stop the dispatcher service if present, ensure all queue and execution reservations are safely settled, and use the existing versioned installation procedure. Never discard retained or interrupted work just to pass quiescence. On the Pro run `./install_luna.sh --check --controller` then `./install_luna.sh --controller` after approval. On the Air run `./install_luna.sh --check --toolbox-client` then `./install_luna.sh --toolbox-client` for the same reviewed revision. Update the Pro's exact reviewed forced-SSH runtime pin as needed and restart Codex MCP clients. Prior versions remain available. A rollback requires the dispatcher stopped and queue/ownership quiescent before `luna rollback`; restore the previous tunnel adapter command and private binding if it was changed for this pilot. No credentials or task state are copied between Macs.
+
+### Pro dispatcher activation (separate operator step)
+
+Use the existing private versioned `luna` launcher under a single per-user LaunchAgent. Confirm the state path used by the Pro manager, restricted SSH server and ChatGPT adapter is the launcher's existing private state root. Keep the ordinary separately approved overnight schedule. Its launch reserves the existing sequential programme and closes daytime execution admission at the approved opening time. The daytime queue remains available for inert submissions and resumes automatically after verified overnight settlement.
+
+Create a local operator-owned mode-0600 `~/Library/LaunchAgents/uk.aq.luna-queue.plist` with Label `uk.aq.luna-queue`, `RunAtLoad` true, `KeepAlive` true, and ProgramArguments containing the resolved absolute paths and arguments:
+
+```text
+/usr/bin/caffeinate
+-i
+/absolute/operator/home/.local/bin/luna
+queue-dispatch
+```
+
+Use operator-resolved home path, no credential or model-supplied values. Load using `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/uk.aq.luna-queue.plist`. Inspect the service with `launchctl print gui/$(id -u)/uk.aq.luna-queue`. Before a future update or rollback, quiesce work then `launchctl bootout gui/$(id -u)/uk.aq.luna-queue`. The installer refuses activation while the dispatcher or unresolved queue reservations are present. Do not run a second dispatcher or create per-task LaunchAgents. A foreground `luna queue-dispatch` is an alternative only when the LaunchAgent is unloaded.
+
+### Acceptance after separate installation and policy activation
+
+1. Confirm capacity one and the local Air `queue_*` tools. Submit an independent authorised task while the Pro is executing; obtain its durable queued receipt without another authenticated session. Disconnect the submitting conversation and verify subsequent automatic progression. Confirm identical submission returns the same task.
+2. Queue independent eligible tasks with equal and unequal priorities. Confirm FIFO, reprioritisation, and that an ineligible task records its blocker while another eligible task proceeds. Check same-repository conflicts and safe release.
+3. Observe fresh account-wide allowance at actual admission and during work. Confirm stale/unavailable observations wait without an active slot, that a real reset requires new evidence, and that paid-capacity or identity failures block execution. Exercise a scheduled overnight programme with at least two sequential objectives, daytime submission during its active execution, a manager wait and automatic daytime progression after verified overnight settlement. Verify a paused programme retains exclusive mode and a settled manager completion is reported as completed.
+4. Exercise queued and active cancellation, pause/resume, and separately approved restart/recovery. Confirm never-launched tasks progress, ambiguous child/lease/operation ownership remains blocked pending reviewed settlement, and no interrupted invocation replays automatically.
+5. Configure and activate the documentation-only policy and verified private tunnel audience using OSCAR_MCP.md. From ChatGPT on the Air verify actual submission, status, list, result, exact diff and replacement pagination, cancellation and reprioritisation separately with GPT-6.2 Sol Instant and Medium. Record client and platform confirmation constraints. Review exact changed paths and original/proposed hashes; ChatGPT owns independent publication.
+6. Run representative archive ensure and delegated handover on both Macs, then `luna codex-usage` on both Macs to verify the actual London timestamp and elapsed reset countdown.
+
+Future two-slot operation and the separately approved future overnight reset-relative policy are outside this stage.

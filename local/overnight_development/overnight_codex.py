@@ -212,10 +212,12 @@ def methods(path):
 
 
 class Codex:
-    def __init__(self, config, state_root, tick, *, login_if_missing=False, reauthenticate=False):
+    def __init__(self, config, state_root, tick, *, login_if_missing=False, reauthenticate=False, process_started=None, process_exited=None):
         self.login_if_missing = login_if_missing
         self.reauthenticate = reauthenticate
         self.auth_verified = False
+        self.process_started = process_started
+        self.process_exited = process_exited
         self.allowance_session = uuid4().hex
         self.config = config
         self.tick = tick
@@ -271,12 +273,14 @@ class Codex:
             finally:
                 if self.auth_verified:
                     write_atomic(saved, private_file(leased).read_bytes())
-                leased.unlink(missing_ok=True)
-                marker.unlink()
+                    leased.unlink(missing_ok=True)
+                    marker.unlink()
+                # An unverified refresh or failed cleanup leaves the lease marker
+                # for trusted operator reconciliation. Never restore older credentials.
 
     def verify_account(self, *, refresh):
-        account = self.call("account/read", {"refreshToken": refresh}) or {}
         self.auth_verified = False
+        account = self.call("account/read", {"refreshToken": refresh}) or {}
         identity = account.get("account") or {}
         if identity.get("type") != "chatgpt" or account.get("requiresOpenaiAuth") is not True:
             raise PolicyError("The dedicated Codex profile must be signed in with ChatGPT")
@@ -336,6 +340,8 @@ class Codex:
                                          *FLAGS, "--listen", "stdio://"],
                                         cwd=self.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, start_new_session=True)
+        if self.process_started:
+            self.process_started(self.process.pid)
         os.set_blocking(self.process.stdin.fileno(), False)
         self.reader = threading.Thread(target=self.read_messages, daemon=True)
         self.reader.start()
@@ -568,13 +574,13 @@ class Codex:
         self.send({"id": request_id, "result": {"success": success,
                    "contentItems": [{"type": "inputText", "text": json.dumps(result, ensure_ascii=True)}]}})
 
-    def turn_args(self, thread, content, *, shared_findings=False, local_execution=False, effort=None):
+    def turn_args(self, thread, content, *, shared_findings=False, local_execution=False, effort=None, output_schema=None):
         schema = (DAYTIME_OUTPUT_SCHEMA if local_execution else
                   SHARED_OUTPUT_SCHEMA if shared_findings else SINGLE_OUTPUT_SCHEMA)
         args = {"threadId": thread, "cwd": str(self.cwd), "input": wire_text(content),
                 "approvalPolicy": "never", "environments": [],
                 "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
-                "outputSchema": schema}
+                "outputSchema": output_schema or schema}
         if effort is not None:
             args["effort"] = effort
         if speed := self.config.get("codex_speed"):
@@ -592,6 +598,8 @@ class Codex:
             except subprocess.TimeoutExpired:
                 terminate(self.process, signal.SIGKILL)
                 self.process.wait(timeout=3)
+            if self.process_exited:
+                self.process_exited(self.process.pid, self.process.returncode)
             if hasattr(self, "reader"):
                 self.reader.join(timeout=2)
             self.process.stdin.close()

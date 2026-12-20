@@ -80,6 +80,11 @@ CREATE TABLE IF NOT EXISTS local_archive_receipts (
     checkout TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, created REAL NOT NULL,
     provenance TEXT NOT NULL, PRIMARY KEY(checkout,path)
 );
+CREATE TABLE IF NOT EXISTS local_archive_receipt_history (
+    id INTEGER PRIMARY KEY, checkout TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+    created REAL NOT NULL, provenance TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS local_archive_receipt_history_path ON local_archive_receipt_history (checkout,path,id);
 CREATE TABLE IF NOT EXISTS usage (
     id INTEGER PRIMARY KEY, run TEXT NOT NULL, observed REAL NOT NULL, snapshot TEXT
 );
@@ -89,9 +94,44 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE TABLE IF NOT EXISTS invocations (
     directory TEXT PRIMARY KEY, run TEXT NOT NULL, started REAL NOT NULL,
-    finished REAL, duration REAL, exit_code INTEGER
+    finished REAL, duration REAL, exit_code INTEGER, reconciled_at REAL, generation INTEGER
 );
 CREATE INDEX IF NOT EXISTS invocations_run_started ON invocations (run, started);
+CREATE TABLE IF NOT EXISTS documentation_drafts (
+    run TEXT NOT NULL, path TEXT NOT NULL, original BLOB NOT NULL, expected TEXT NOT NULL, pending TEXT,
+    PRIMARY KEY(run,path)
+);
+CREATE TABLE IF NOT EXISTS queue_requests (
+    client TEXT NOT NULL, request_id TEXT NOT NULL, request_sha256 TEXT NOT NULL,
+    target TEXT NOT NULL, PRIMARY KEY(client,request_id)
+);
+CREATE TABLE IF NOT EXISTS controller_queue (
+    id TEXT PRIMARY KEY, request_sha256 TEXT NOT NULL, task_type TEXT NOT NULL, client TEXT,
+    sequence INTEGER NOT NULL UNIQUE, priority INTEGER NOT NULL, created REAL NOT NULL, deadline REAL NOT NULL,
+    status TEXT NOT NULL, waiting_reason TEXT, run TEXT, invocation TEXT, launcher_pid INTEGER,
+    result TEXT, updated REAL NOT NULL, generation INTEGER NOT NULL DEFAULT 0,
+    retry_at REAL NOT NULL DEFAULT 0, admitted INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS controller_queue_order ON controller_queue (status,priority DESC,sequence);
+CREATE TABLE IF NOT EXISTS execution_reservations (
+    slot INTEGER PRIMARY KEY, task TEXT NOT NULL UNIQUE, run TEXT NOT NULL UNIQUE,
+    account_pin TEXT, usage TEXT NOT NULL, started REAL NOT NULL, child_pid INTEGER, child_exit INTEGER,
+    child_reconciled_at REAL, generation INTEGER NOT NULL DEFAULT 0, admitted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS repository_reservations (
+    resource TEXT NOT NULL, task TEXT NOT NULL, mode TEXT NOT NULL,
+    PRIMARY KEY(resource,task)
+);
+CREATE INDEX IF NOT EXISTS repository_reservations_task ON repository_reservations (task,resource);
+CREATE TABLE IF NOT EXISTS controller_queue_events (
+    id INTEGER PRIMARY KEY, task TEXT NOT NULL, occurred REAL NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS controller_queue_events_task ON controller_queue_events (task,id);
+CREATE TABLE IF NOT EXISTS controller_mode (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    mode TEXT NOT NULL CHECK(mode IN ('daytime','overnight_pending','overnight_active')),
+    run TEXT, generation INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0, updated REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS broker_diagnostics (
     id INTEGER PRIMARY KEY, run TEXT NOT NULL, occurred REAL NOT NULL, detail TEXT NOT NULL
 );
@@ -472,12 +512,33 @@ class Store:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(SCHEMA)
         with self.tx():
+            for name, definition in (("generation", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("retry_at", "REAL NOT NULL DEFAULT 0"),
+                                     ("admitted", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in {row["name"] for row in self.rows("PRAGMA table_info(controller_queue)")}:
+                    self.db.execute(f"ALTER TABLE controller_queue ADD COLUMN {name} {definition}")
+            if "reconciled_at" not in {row["name"] for row in self.rows("PRAGMA table_info(invocations)")}:
+                self.db.execute("ALTER TABLE invocations ADD COLUMN reconciled_at REAL")
+            if "generation" not in {row["name"] for row in self.rows("PRAGMA table_info(invocations)")}:
+                self.db.execute("ALTER TABLE invocations ADD COLUMN generation INTEGER")
+            mode_columns = {row["name"] for row in self.rows("PRAGMA table_info(controller_mode)")}
+            for name, definition in (("generation", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("retry_at", "REAL NOT NULL DEFAULT 0")):
+                if name not in mode_columns:
+                    self.db.execute(f"ALTER TABLE controller_mode ADD COLUMN {name} {definition}")
+            for name, definition in (("child_pid", "INTEGER"), ("child_exit", "INTEGER"),
+                                     ("child_reconciled_at", "REAL"), ("generation", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("admitted", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in {row["name"] for row in self.rows("PRAGMA table_info(execution_reservations)")}:
+                    self.db.execute(f"ALTER TABLE execution_reservations ADD COLUMN {name} {definition}")
             for table, columns in (("tasks", ("pending_action", "dispositions")),
                                    ("operations", ("restores_revision", "incident"))):
                 existing = {row["name"] for row in self.rows(f"PRAGMA table_info({table})")}
                 for column in columns:
                     if column not in existing:
                         self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+            self.db.execute("INSERT OR IGNORE INTO controller_mode (singleton,mode,run,generation,retry_at,updated) "
+                            "VALUES (1,'daytime',NULL,0,0,?)", (time.time(),))
 
     @contextmanager
     def tx(self):
@@ -516,17 +577,17 @@ class Store:
             raise PolicyError("Stored operator scope failed integrity validation")
         return run
 
-    def prepare(self, config, manifest, *, proposal=None, controller_locked=False):
+    def prepare(self, config, manifest, *, proposal=None, controller_locked=False, transaction_locked=False):
         if any(key in manifest for key in ("start_at", "exhaustion_policy", "historical_findings", "development_profile")) and (
                 proposal is None or not self.one(
                 "SELECT 1 FROM proposal_preflights WHERE proposal=?", proposal)):
             raise PolicyError("Use exact prepared proposal authorisation for these run settings")
         created = time.time()
         run_id = f'{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(created))}_overnight_{uuid4().hex[:8]}'
-        reservation = nullcontext() if controller_locked else lock(self.root / "controller.lock")
+        reservation = nullcontext() if controller_locked else lock(self.root / "controller.lock", shared=True)
         with reservation:
             (self.root / run_id).mkdir(mode=0o700)
-            with self.tx():
+            with nullcontext() if transaction_locked else self.tx():
                 self.update("INSERT INTO runs (id,created,deadline,config,manifest,scope_hash) VALUES (?,?,?,?,?,?)",
                             run_id, created, deadline(manifest["deadline"]), canonical(config), canonical(manifest),
                             fingerprint([config, manifest]))
@@ -544,6 +605,17 @@ class Store:
     def event(self, run_id, kind, message):
         self.update("INSERT INTO events (run,occurred,kind,message) VALUES (?,?,?,?)",
                     run_id, time.time(), kind, clean(message))
+
+    def documentation_event(self, run_id, kind, detail):
+        """Retain bounded screened JSON evidence without truncating its serialization."""
+        if kind not in ("documentation_structural", "documentation_result") or "documentation" not in self.run(run_id)["manifest"]:
+            raise PolicyError("Structured evidence is restricted to the exact documentation task")
+        from overnight_toolbox_source import safe_text
+        message = canonical(detail)
+        if len(message.encode("ascii")) > 65536 or safe_text(message.encode("ascii")) is None:
+            raise PolicyError("Documentation evidence exceeds its screened storage bound")
+        self.update("INSERT INTO events (run,occurred,kind,message) VALUES (?,?,?,?)",
+                    run_id, time.time(), kind, message)
 
     def diagnostic(self, run_id, detail):
         return self.db.execute("INSERT INTO broker_diagnostics (run,occurred,detail) VALUES (?,?,?)",
@@ -937,7 +1009,24 @@ class Store:
                 self.event(run_id, "pause", "Operator or Oscar requested pause")
                 self.event(run_id, "management_decision", canonical({"action": "pause", "by": source}))
             elif command == "resume" and source == "operator":
-                self.update("UPDATE runs SET paused=0,status='ready' WHERE id=? AND paused=1", run_id)
+                if not run["paused"] and run["status"] != "interrupted":
+                    raise PolicyError("Only paused or interrupted runs can be explicitly resumed")
+                if self.one("SELECT 1 FROM execution_reservations WHERE run=?", run_id):
+                    raise PolicyError("Settle the interrupted invocation before resuming this run")
+                from overnight_queue import _settlement_blocker, enqueue_run
+                if blocker := _settlement_blocker(self, run_id):
+                    raise PolicyError(f"Reconcile the interrupted invocation before resuming: {blocker}")
+                if run["manifest"].get("mode") == "overnight":
+                    mode = self.one("SELECT mode,run FROM controller_mode WHERE singleton=1")
+                    if mode and mode["run"] not in (None, run_id):
+                        raise PolicyError("Another overnight programme owns the exclusive mode")
+                    # Preserve an existing active/pending mode and its original schedule.
+                    if mode and mode["run"] == run_id:
+                        self.update("UPDATE controller_mode SET retry_at=0,updated=? WHERE singleton=1", now)
+                self.update("UPDATE runs SET paused=0,status='ready',phase=NULL,updated=? WHERE id=?",
+                            now, run_id)
+                if self.one("SELECT 1 FROM controller_queue WHERE id=? AND task_type IN ('daytime','documentation')", run_id):
+                    enqueue_run(self, run_id, resume=True, locked=True)
                 self.event(run_id, "resume", "Operator requested resume")
             elif command == "submit":
                 manifest = run["manifest"]
@@ -1222,12 +1311,13 @@ def write_atomic(path, data):
 
 class Invocation:
     """One work directory per launch/resume. Phase logging belongs to the controller."""
-    def __init__(self, store, run, mode, mirror=True, *, scheduled=False):
+    def __init__(self, store, run, mode, mirror=True, *, scheduled=False, generation=None):
         started = time.time()
         self.invoked = time.monotonic()
         self.store = store
         self.run = run
         self.mirror = mirror
+        self.generation = generation
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(started))
         self.directory = store.root / run / f"{stamp}_{mode}_{uuid4().hex[:8]}"
         self.directory.mkdir(mode=0o700)
@@ -1237,14 +1327,22 @@ class Invocation:
         self.last = self.started
         try:
             with self.store.tx():
+                if self.generation is None:
+                    reservation = self.store.one("SELECT generation FROM execution_reservations WHERE run=?", run)
+                    queue = self.store.one("SELECT generation FROM controller_queue WHERE id=?", run)
+                    self.generation = reservation["generation"] if reservation else queue["generation"] if queue else None
                 if scheduled:
                     self.store.assert_open(run)
                     current = self.store.one("SELECT status FROM runs WHERE id=?", run)
                     self.store.close_wait(run, current["status"], "admitted")
                     self.store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=?", run)
-                self.store.update("INSERT INTO invocations (directory,run,started) VALUES (?,?,?)",
-                                  str(self.directory), run, started)
+                self.store.update("INSERT INTO invocations (directory,run,started,generation) VALUES (?,?,?,?)",
+                                  str(self.directory), run, started, self.generation)
                 self.store.update("UPDATE runs SET invocation=? WHERE id=?", str(self.directory), run)
+                if self.generation is not None:
+                    self.store.update("UPDATE controller_queue SET invocation=? WHERE id=? AND generation=? "
+                                      "AND status IN ('running','cancelling')",
+                                      str(self.directory), run, self.generation)
         except BaseException:
             self.handle.close()
             raise

@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "id": "documentation-pilot",
+  "binding": "chatgpt-documentation",
+  "operator_only_audience_verified": false,
+  "expires_epoch": 0,
+  "documents": ["system_docs/overnight_development/validation.md"],
+  "contract_reads": ["system_docs/overnight_development/contract.md"],
+  "source_reads": {},
+  "model": "gpt-6-luna",
+  "effort": "high",
+  "max_seconds": 3600,
+  "max_turns": 12,
+  "max_jobs": 3,
+  "reserves": {"five_hour": 10, "weekly": 10},
+  "buffers": {"five_hour": 5, "weekly": 5}
+}

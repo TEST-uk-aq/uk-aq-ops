@@ -195,7 +195,7 @@ def main():
     p.add_argument('--all',action='store_true',help='Select all eight supported TEST repositories (same as all or no repository names).')
     p.add_argument('--path',action='append',default=[],metavar='REPO:PATH',help='Restrict a selected repository to exact changed source paths; repeatable.')
     p.add_argument('--archive-date',default=dt.datetime.now(ZoneInfo('Europe/London')).date().isoformat(),help='Date of the pre-change archive (YYYY-MM-DD).')
-    p.add_argument('--output-dir',type=Path,default=Path.home()/'Desktop',help='Existing directory for the private report.')
+    p.add_argument('--output-dir',type=Path,default=Path.home()/'Dropbox/Projects/UK-AQ Website & Network/Resources/TEST diffs',help='Existing directory for the private report.')
     p.add_argument('--list',action='store_true',help='List eligible changed paths only, no file contents.')
     args=p.parse_intermixed_args()
     try: dt.date.fromisoformat(args.archive_date)

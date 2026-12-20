@@ -22,8 +22,8 @@ from overnight_preparation import read_object
 MARKER = "uk-aq-luna-delegation-v1"
 MAX_FRAME = 64000
 READBACK = {"job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window",
-            "daytime_policy_status", "prepare_receipt", "handover"}
-REMOTE = READBACK | {"prepare_daytime", "automatic_admit"}
+            "daytime_policy_status", "prepare_receipt", "handover", "queue_list", "queue_status"}
+REMOTE = READBACK | {"prepare_daytime", "automatic_admit", "queue_cancel", "queue_reprioritise"}
 
 
 def merge_performance(target, result):

@@ -596,7 +596,7 @@ def disable(store):
     return {"mode": "manual", "status": "disabled"}
 
 
-def eligible(store, operator, policy, boundary, row, manifest, client, transport):
+def eligible(store, operator, policy, boundary, row, manifest, client, transport, *, exclude_run=None):
     if client not in policy["clients"] or manifest.get("manager_client") != client:
         raise PolicyError("Interactive client is outside standing daytime authority")
     if manifest.get("development_profile") != "daytime" or manifest.get("start_at"):
@@ -660,13 +660,13 @@ def eligible(store, operator, policy, boundary, row, manifest, client, transport
                 or admitted_checks != boundary["repositories"][repo]["checks"]):
             raise PolicyError("Exact proposal exceeds the reviewed daytime security boundary")
     count = store.one("""SELECT COUNT(*) AS n FROM events WHERE kind='automatic_daytime_admission'
-                       AND json_extract(message,'$.policy_id')=?""", policy["id"])["n"]
+                       AND json_extract(message,'$.policy_id')=? AND (? IS NULL OR run!=?)""", policy["id"], exclude_run, exclude_run)["n"]
     if policy["max_jobs"] is not None and count >= policy["max_jobs"]:
         raise PolicyError("Standing daytime aggregate job ceiling is reached")
     reserved = store.one("""SELECT COALESCE(SUM(json_extract(r.manifest,'$.turns_per_task')),0) AS n
                           FROM events e JOIN runs r ON r.id=e.run
                           WHERE e.kind='automatic_daytime_admission'
-                          AND json_extract(e.message,'$.policy_id')=?""", policy["id"])["n"]
+                          AND json_extract(e.message,'$.policy_id')=? AND (? IS NULL OR e.run!=?)""", policy["id"], exclude_run, exclude_run)["n"]
     if policy["max_reserved_turns"] is not None and reserved + manifest["turns_per_task"] > policy["max_reserved_turns"]:
         raise PolicyError("Standing daytime aggregate turn ceiling is reached")
     return policy["id"]

@@ -680,3 +680,76 @@ def project_review(method, value, approval, params):
         return result
     except Unavailable:
         raise ResponseError() from None
+
+
+def project_documentation(method, value):
+    """Expose exact, screened draft pages and typed evidence for this bound task only."""
+    from overnight_documentation import document_path
+    from overnight_toolbox_source import safe_text
+
+    digest = literal(r"[0-9a-f]{64}")
+    task = literal(RUN)
+    statuses = {"queued", "waiting", "starting", "running", "cancelling", "completed", "failed", "stopped",
+                "cancelled", "expired", "interrupted", "rejected", "allowance_exhausted"}
+
+    def status(data):
+        result = record(data, {"id": task, "status": string, "priority": integer, "waiting_reason": nullable(string),
+                               "generation": integer, "created": number, "deadline": number, "position": nullable(integer)},
+                        required=("id", "status", "generation"))
+        if result["status"] not in statuses:
+            raise ResponseError()
+        reason = result.get("waiting_reason")
+        if reason is not None and (len(reason) > 150 or redact(reason) != reason or not re.fullmatch(r"[A-Za-z0-9 _.-]+", reason)):
+            result["waiting_reason"] = REDACTED
+        return result
+
+    def exact_text(data, limit):
+        data = string(data)
+        if len(data) > limit or safe_text(data.encode()) is None:
+            raise ResponseError()
+        return data
+
+    if method == "documentation_list":
+        value = obj(value)
+        if not isinstance(value.get("tasks"), list) or len(value["tasks"]) > 20:
+            raise ResponseError()
+        return {"tasks": [status(row) for row in value["tasks"]], "next_page": nullable(integer)(value["next_page"])}
+    if method == "documentation_diff":
+        result = record(value, {"id": task, "path": document_path, "view": string, "page": integer,
+                                "next_page": nullable(integer), "text": lambda v: exact_text(v, 3000),
+                                "original_sha256": digest, "proposed_sha256": digest, "content_sha256": digest,
+                                "baseline_revision": revision}, required=("id", "path", "text", "content_sha256", "baseline_revision"))
+        if result.get("view") not in ("diff", "replacement"):
+            raise ResponseError()
+        return result
+    if method == "documentation_result":
+        result = status(value)
+        result["baseline_revision"] = revision(value["baseline_revision"])
+        result["page"] = integer(value["page"])
+        result["next_page"] = nullable(integer)(value["next_page"])
+        result["result_sha256"] = digest(value["result_sha256"])
+        result["findings_state"] = literal("recorded|not_recorded|historical_evidence_unavailable")(value["findings_state"])
+        if not isinstance(value["files"], list) or len(value["files"]) > 12:
+            raise ResponseError()
+        result["files"] = [record(row, {"path": document_path, "original_sha256": digest, "proposed_sha256": digest},
+                                  required=("path", "original_sha256", "proposed_sha256")) for row in value["files"]]
+        findings = value.get("findings")
+        result["findings"] = None if findings is None else record(findings, {name: lambda v: exact_text(v, 800) for name in FINDINGS})
+        refs = obj(value.get("source_refs", {}))
+        if len(refs) > 54:
+            raise ResponseError()
+        result["source_refs"] = [record(row, {"repository": ident, "path": lambda v: exact_text(v, 240),
+                                              "revision": revision, "sha256": digest},
+                                        required=("repository", "path", "revision", "sha256")) for row in refs.values()]
+        structural = value.get("structural_evidence")
+        if structural is not None:
+            structural = obj(structural)
+            result["structural_evidence"] = {"check": literal("markdown_structure_and_draft_identity")(structural["check"]),
+                                             "exit_code": integer(structural["exit_code"]),
+                                             "files": [record(row, {"path": document_path, "sha256": digest}, required=("path", "sha256"))
+                                                       for row in structural["files"]],
+                                             "problems": [exact_text(item, 300) for item in structural["problems"]]}
+        return result
+    if method in {"documentation_submit", "documentation_status", "documentation_cancel", "documentation_reprioritise"}:
+        return status(value)
+    raise ResponseError()

@@ -77,6 +77,7 @@ class DaytimeRequest(Arguments):
 
 class Prepare(Arguments):
     request: DaytimeRequest
+    request_id: Digest | None = None
 
 
 class Job(Arguments):
@@ -85,6 +86,7 @@ class Job(Arguments):
 
 class JobWait(Job):
     seconds: Annotated[int, Field(ge=1, le=3600)] = 1800
+    generation: Annotated[int, Field(ge=1)] | None = None
 
 
 class Admit(Job):
@@ -122,9 +124,17 @@ class JobReport(Job):
     page: Annotated[int, Field(ge=1)] = 1
 
 
+class QueueList(Arguments):
+    page: Annotated[int, Field(ge=1)] = 1
+
+
+class Reprioritize(Job):
+    priority: Annotated[int, Field(ge=-1000, le=1000)]
+
+
 TOOLS = {
     "prepare_daytime": Tool(Prepare, "Prepare one exact inert TEST objective for Luna. Normally omit routine execution parameters to inherit active standing defaults and limits (normally High reasoning). Explicit proposal and objective overrides must comply; Medium or Extra High may be selected when permitted. Preparation validates policy compatibility; admission independently verifies current eligibility.", write=True),
-    "automatic_admit": Tool(Admit, "Independently check current standing authority, allowance and execution eligibility for one exact prepared daytime proposal. Preparation does not guarantee admission. On successful launch immediately call job_wait with that job and up to 1800 seconds. A busy executor can be tried later explicitly.", write=True),
+    "automatic_admit": Tool(Admit, "Independently check current standing authority, allowance and execution eligibility for one exact prepared daytime proposal. Preparation does not guarantee admission. On durable submission the dispatcher independently admits eligible work. Call job_wait with that job and up to 1800 seconds.", write=True),
     "daytime_policy_status": Tool(CapabilitySelection, "Read effective standing daytime authority: active status, defaults, permitted execution values, limits, reserve/buffer minima and included allowance monitoring. For a named TEST repository discover standing provider reads and reviewed local execution.", idempotent=True),
     "prepare_receipt": Tool(Receipt, "Look up one exact Air preparation identity after an uncertain response.", idempotent=True),
     "job_handover": Tool(Handover, "Review the exact completed TEST checkout baseline and handover.", idempotent=True),
@@ -132,14 +142,20 @@ TOOLS = {
     "registration_review": Tool(RegistrationSelection, "Prepare an inert reviewed registration change when permissions or identity changed.", write=True),
     "registration_refresh": Tool(RegistrationSelection, "Refresh an inert exact TEST registration proposal when needed.", write=True),
     "job_status": Tool(Job, "Read status for the exact locally bound job.", idempotent=True),
-    "job_wait": Tool(JobWait, "Wait deterministically for the exact job invocation to exit, default 1800 seconds, maximum 3600 seconds. "
+    "job_wait": Tool(JobWait, "Wait deterministically for one exact invocation generation to exit, default 1800 seconds, maximum 3600 seconds. "
                      "Call immediately after admission for up to 1800 seconds. While blocked do no other task work. If still running, wait again without polling or resubmitting. "
-                     "Exit is not successful completion or verified handover.", idempotent=True),
+                     "Supply generation to repeat an exact wait; when omitted, a queued or waiting task targets its next claim. "
+                     "The result distinguishes known exit, reconciliation with unavailable exit evidence, no invocation and timeout. "
+                     "Invocation settlement is distinct from task completion and verified handover.", idempotent=True),
     "job_report": Tool(JobReport, "Read screened implementation evidence, archives and changed-file inventory.", idempotent=True),
     "job_diff": Tool(Diff, "Review one page of exact delegated source changes against its pre-change working-tree bytes.",
                      idempotent=True),
     "job_usage": Tool(Job, "Read per-job and per-objective usage and coverage.", idempotent=True),
     "job_usage_window": Tool(UsageWindow, "Read daily or weekly usage attributable to this job.", idempotent=True),
+    "queue_list": Tool(QueueList, "Inspect this bound client's persistent daytime task queue.", idempotent=True),
+    "queue_status": Tool(Job, "Inspect the exact bound job's queue status and waiting reason.", idempotent=True),
+    "queue_cancel": Tool(Job, "Cancel a queued job or request safe stopping of an active job.", write=True),
+    "queue_reprioritise": Tool(Reprioritize, "Change priority for a queued job; FIFO order remains stable within equal priorities.", write=True),
     **{name: Tool(SCHEMAS[name], description, write=name in ("archive_prepare", "archive_ensure"), idempotent=True)
        for name, description in OPERATIONS.items()},
 }
@@ -212,7 +228,8 @@ class Binding:
 
     def call(self, name, arguments):
         delegated = {"prepare_daytime", "automatic_admit", "prepare_receipt", "daytime_policy_status",
-                     "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"}
+                     "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover",
+                     "queue_list", "queue_status", "queue_cancel", "queue_reprioritise"}
         registration_methods = {"registration_status", "registration_review", "registration_refresh"}
         if self.toolbox_only and name not in OPERATIONS and name not in registration_methods and not (self.delegation and name in delegated):
             raise PolicyError("This toolbox/client installation has no executor or run-management authority")
@@ -244,6 +261,8 @@ class Binding:
                 client = DelegationClient(self.delegation, Operator(self.operator), self.client)
                 directory = private_dir(store.root / "delegation-requests")
                 if name == "prepare_daytime":
+                    if params.get("request_id") is not None:
+                        raise PolicyError("Restricted SSH preparation derives its exact request identity from the Air baseline")
                     def persist(request_id, request):
                         write_atomic(directory / ("pending-" + request_id + ".json"),
                                      json.dumps(request, sort_keys=True).encode())
@@ -287,22 +306,46 @@ class Binding:
                         and not contains_secret(name + " " + spec["resource"])
                     }
                 return result
+            if name in {"queue_list", "queue_status", "queue_cancel", "queue_reprioritise"}:
+                from overnight_queue import cancel, queue_list, queue_status, reprioritize
+                if name == "queue_list":
+                    result = queue_list(store, client=self.client, page=params["page"])
+                    for item in result["tasks"]:
+                        proposal = store.one("SELECT id FROM proposals WHERE run=?", item["run"])
+                        item["job"] = proposal["id"] if proposal else None
+                    return result
+                job = self.job(store, params["job"])
+                run_id = job["run"]
+                if not run_id:
+                    raise PolicyError("The exact job has not been admitted to a run")
+                if name == "queue_status":
+                    result = queue_status(store, run_id, client=self.client)
+                elif name == "queue_cancel":
+                    result = cancel(store, run_id, client=self.client)
+                else:
+                    result = reprioritize(store, run_id, params["priority"], client=self.client)
+                result["job"] = job["id"]
+                return result
             if name == "prepare_daytime":
                 request = {**params["request"], "profile": "daytime"}
                 draft = prepare_run(store, Operator(self.operator), request, manager_client=self.client,
-                                    manager_transport=self.transport)
+                                    manager_transport=self.transport, local_request_id=params.get("request_id"))
                 return self.approval(draft)
             if name == "automatic_admit":
                 self.job(store, params["job"])
                 result = launch_run(store, Operator(self.operator), params["job"], params["sha256"],
                                     spawn_background, caffeinate=False, automatic_client=self.client, manager_transport=self.transport)
-                return {"job": params["job"], "approval_mode": "automatic_bounded", **result}
+                from overnight_queue import queue_status
+                queue = queue_status(store, result["run"], client=self.client) if result.get("run") else None
+                return {"job": params["job"], "approval_mode": "automatic_bounded", **result, "queue": queue}
             if name == "job_handover":
                 from overnight_delegation_baseline import observe, recorded_result, verify_recorded_observation
                 delegation_timings = {}
                 job = self.job(store, params["job"])
                 if not job["run"]:
                     raise PolicyError("The exact job has not started")
+                from overnight_queue import require_settled_handover
+                require_settled_handover(store, job["run"])
                 last = store.one("SELECT finished FROM invocations WHERE run=? ORDER BY started DESC LIMIT 1", job["run"])
                 if not last or last["finished"] is None:
                     raise PolicyError("The Pro invocation has not exited")
@@ -354,7 +397,8 @@ class Binding:
             if receipt.get("proposal") != job["id"] or receipt.get("sha256") != digest:
                 raise PolicyError("Job does not match the recorded local approval")
             if name == "job_wait":
-                return wait_for_invocation(store, job["id"], run_id, params["seconds"])
+                return wait_for_invocation(store, job["id"], run_id, params["seconds"],
+                                           generation=params.get("generation"))
             if name == "job_diff":
                 return direct_diff(store, run_id, params["path"], params["page"])
             if name == "job_usage":
@@ -365,6 +409,9 @@ class Binding:
             output = project(method, view(store, run_id, method), run_id)
             output["job"] = job["id"]
             output["profile"] = "daytime"
+            if store.one("SELECT 1 FROM controller_queue WHERE id=?", run_id):
+                from overnight_queue import queue_status
+                output["queue"] = queue_status(store, run_id, client=self.client)
             if method == "report":
                 output["working_tree"] = direct_report(store, run_id, params.get("page", 1))
                 # Keep the batch counts and detail on one read snapshot during an active invocation.
@@ -420,39 +467,91 @@ def daytime_batch_timing(store, run_id):
             "older_batch_turns_omitted": batch_turns - len(turns)}
 
 
-def wait_for_invocation(store, job, run_id, seconds):
-    """Bounded local metadata polling only; no model calls or job controls."""
+def wait_for_invocation(store, job, run_id, seconds, *, generation=None):
+    """Wait for one exact claim; read all lifecycle evidence from one snapshot."""
+    from overnight_queue import TERMINAL
+    queue = store.one("SELECT generation,status FROM controller_queue WHERE id=? AND task_type IN ('daytime','documentation')",
+                      run_id)
+    if generation is not None:
+        if not queue or generation > queue["generation"] + 1:
+            raise PolicyError("Requested invocation generation has not been admitted")
+        target = generation
+    elif queue:
+        # A queued explicit resume or a settled admission wait binds to the next
+        # claim. A completed or interrupted task binds to its last generation.
+        target = queue["generation"] + (queue["status"] in ("queued", "waiting"))
+    else:
+        target = None
     started = time.monotonic()
     until = started + seconds
+    fields = {"started": None, "finished": None, "duration": None, "exit_code": None, "reconciled_at": None}
     while True:
-        # A single statement gives a consistent run/latest-invocation observation.
-        observed = store.one(
-            """SELECT r.status,r.phase,r.stop_reason,i.started,i.finished,i.duration,i.exit_code
-               FROM runs r LEFT JOIN invocations i ON i.directory=(
-                   SELECT directory FROM invocations WHERE run=r.id
-                   ORDER BY started DESC, directory DESC LIMIT 1)
-               WHERE r.id=?""", run_id)
-        if observed is None:
-            raise PolicyError("The exact job run is unavailable")
+        store.db.execute("BEGIN")
+        try:
+            generation_settled = False
+            if target is not None:
+                current = store.one("SELECT q.status,q.waiting_reason,q.generation,r.stop_reason FROM controller_queue q "
+                                    "JOIN runs r ON r.id=q.run WHERE q.id=? AND q.task_type IN ('daytime','documentation')",
+                                    run_id)
+                if not current:
+                    raise PolicyError("The exact daytime invocation is unavailable")
+                invocation = store.one("SELECT started,finished,duration,exit_code,reconciled_at FROM invocations "
+                                       "WHERE run=? AND generation=? ORDER BY started DESC LIMIT 1", run_id, target)
+                event = store.one("SELECT detail FROM controller_queue_events WHERE task=? AND kind='task_finished' "
+                                  "AND json_valid(detail) AND json_extract(detail,'$.generation')=? "
+                                  "ORDER BY id DESC LIMIT 1", run_id, target)
+                historical = json.loads(event["detail"]) if event else None
+                generation_settled = historical is not None
+                if historical and (current["generation"] > target or current["status"] == "queued"):
+                    status = historical["status"]
+                    reason = historical.get("waiting_reason")
+                    stop_reason = historical.get("stop_reason")
+                elif current["generation"] > target:
+                    status, reason, stop_reason = "interrupted", "generation_superseded", None
+                else:
+                    status, reason, stop_reason = current["status"], current["waiting_reason"], current["stop_reason"]
+                observed = {**fields, **(invocation or {}), "status": status, "waiting_reason": reason,
+                            "generation": target, "stop_reason": stop_reason}
+                reservation = store.one("SELECT 1 FROM execution_reservations WHERE run=? AND generation=?",
+                                        run_id, target)
+                if current["generation"] < target and current["status"] in TERMINAL:
+                    # Cancellation/expiry before this future claim: there can be no invocation.
+                    reservation = store.one("SELECT 1 FROM execution_reservations WHERE run=?", run_id)
+            else:
+                observed = store.one("SELECT r.status,r.phase AS waiting_reason,0 AS generation,r.stop_reason,"
+                                     "i.started,i.finished,i.duration,i.exit_code,i.reconciled_at "
+                                     "FROM runs r LEFT JOIN invocations i ON i.directory=r.invocation WHERE r.id=?", run_id)
+                if observed is None:
+                    raise PolicyError("The exact job queue task is unavailable")
+                if observed["finished"] is not None and observed["status"] not in TERMINAL:
+                    observed["status"] = "interrupted"
+                reservation = store.one("SELECT 1 FROM execution_reservations WHERE run=?", run_id)
+        finally:
+            store.db.rollback()
         now = time.monotonic()
-        if observed["finished"] is not None:
+        if observed["reconciled_at"] is not None and not reservation and (observed["finished"] is None or observed["exit_code"] is None):
+            outcome = "invocation_reconciled"
+        elif observed["finished"] is not None and observed["exit_code"] is not None and not reservation:
             outcome = "invocation_exited"
-        elif observed["started"] is None and observed["status"] in (
-                "stopped", "failed", "completed", "interrupted", "paused"):
+        elif observed["status"] in TERMINAL and (reservation or
+                observed["started"] is not None or observed["waiting_reason"] == "generation_superseded"):
+            outcome = "reconciliation_required"
+        elif observed["started"] is None and not reservation and (generation_settled or observed["status"] in TERMINAL):
             outcome = "no_invocation"
+        elif observed["status"] == "interrupted":
+            outcome = "reconciliation_required"
         elif now >= until:
             outcome = "timeout"
         else:
             time.sleep(min(5, until - now))
             continue
-        return {"job": job, "run": run_id, "status": observed["status"],
-                "phase": clean(observed["phase"], 200) if observed["phase"] else None,
-                "stop_reason": clean(observed["stop_reason"], 300) if observed["stop_reason"] else None,
+        return {"job": job, "run": run_id, "status": observed["status"], "generation": observed["generation"],
+                "phase": observed["waiting_reason"], "stop_reason": observed["stop_reason"],
                 "invocation_started_at": utc(observed["started"]) if observed["started"] is not None else None,
                 "invocation_finished_at": utc(observed["finished"]) if observed["finished"] is not None else None,
+                "invocation_reconciled_at": utc(observed["reconciled_at"]) if observed["reconciled_at"] is not None else None,
                 "invocation_duration_seconds": observed["duration"], "exit_code": observed["exit_code"],
-                "wait_outcome": outcome, "waited_seconds": round(now - started, 3),
-                "handover_verified": False}
+                "wait_outcome": outcome, "waited_seconds": round(now - started, 3), "handover_verified": False}
 
 
 async def serve(binding):
@@ -463,7 +562,8 @@ async def serve(binding):
                     or name in {"registration_status", "registration_review", "registration_refresh"}
                     or binding.delegation is not None and name in {
                         "prepare_daytime", "automatic_admit", "prepare_receipt", "daytime_policy_status",
-                        "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"})
+                        "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover",
+                        "queue_list", "queue_status", "queue_cancel", "queue_reprioritise"})
         return types.ListToolsResult(tools=[tool.schema(name) for name, tool in selected])
 
     async def call_tool(_context, params):
@@ -474,7 +574,8 @@ async def serve(binding):
                         "registration_status", "registration_review", "registration_refresh"} and
                     not (binding.delegation and params.name in {
                         "prepare_daytime", "automatic_admit", "prepare_receipt", "daytime_policy_status",
-                        "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover"})):
+                        "job_status", "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover",
+                        "queue_list", "queue_status", "queue_cancel", "queue_reprioritise"})):
                 raise PolicyError("This toolbox/client installation has no executor or run-management authority")
             result = await anyio.to_thread.run_sync(binding.call, params.name, params.arguments)
             payload = (result if params.name == "archive_ensure" else

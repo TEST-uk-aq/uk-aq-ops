@@ -15,7 +15,7 @@ from threading import Event, Thread
 import time
 from uuid import uuid4
 
-from overnight_codex import Codex
+from overnight_codex import Codex, DEFAULT_MODEL
 from overnight_checkout import checkout_lock, prepare_checkout, standalone_archive, validate_checkout
 from overnight_isolation import verify_isolation
 from overnight_policy import (
@@ -33,6 +33,7 @@ from overnight_remote import (
 )
 from overnight_state import LockBusy, lock, screen_shared_prose, unique_fields, validate_aggregates, write_atomic
 from overnight_usage import public_sample
+from overnight_queue import enqueue_run, execution_capacity
 
 
 class PrivatePathError(PolicyError):
@@ -121,13 +122,14 @@ class Operator:
         self.path = private_path(str(path))
         data = read_object(self.path)
         keys(data, ("version", "controller_config", "catalogue", "capability_review"),
-             ("oscar", "historical_findings", "manager_account", "daytime_policy"))
+             ("oscar", "historical_findings", "manager_account", "daytime_policy", "documentation_policy"))
         if type(data["version"]) is not int or data["version"] != 1:
             raise PolicyError("Unsupported operator configuration")
         self.config_path = private_path(data["controller_config"])
         self.catalogue_path = private_path(data["catalogue"])
         self.review_path = private_path(data["capability_review"])
         self.daytime_policy = private_path(data["daytime_policy"]) if "daytime_policy" in data else None
+        self.documentation_policy = private_path(data["documentation_policy"]) if "documentation_policy" in data else None
         private_parent(self.review_path)
         self.history = data.get("historical_findings", {})
         if not isinstance(self.history, dict) or len(self.history) > 12:
@@ -144,7 +146,7 @@ class Operator:
             raise PolicyError("Review whether the manager and executor share an allowance account")
         self.oscar = data.get("oscar")
         if self.oscar is not None:
-            keys(self.oscar, ("settings", "enable_proposals"), ("management_minutes", "previous_run", "launchd_label", "ready_port"))
+            keys(self.oscar, ("settings", "enable_proposals"), ("management_minutes", "previous_run", "launchd_label", "ready_port", "documentation_binding"))
             path = private_path(self.oscar["settings"])
             private_parent(path)
             if path in (self.path, self.config_path, self.catalogue_path, self.review_path):
@@ -160,6 +162,10 @@ class Operator:
                 integer(self.oscar["ready_port"], 1, 65535, "Oscar loopback readiness port")
             if "previous_run" in self.oscar:
                 slug(self.oscar["previous_run"])
+            if "documentation_binding" in self.oscar:
+                slug(self.oscar["documentation_binding"])
+                if self.documentation_policy is None:
+                    raise PolicyError("A documentation binding requires separate local policy")
 
     def catalogue(self):
         return read_object(self.catalogue_path)
@@ -525,7 +531,8 @@ def requires_evidence(manifest):
 
 
 def prepare_run(store, operator, request, *, manager_client=None, remote_baseline=None,
-                remote_request_id=None, manager_transport=None):
+                remote_request_id=None, manager_transport=None, local_request_id=None):
+    original_request = deepcopy(request)
     with record_invocation(store.root, "prepare-run") as (log, directory, progress):
         delegation_timings = log.setdefault("delegation_timings", {})
         config, catalogue = operator.controller_config(), operator.catalogue()
@@ -544,9 +551,6 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             if any(name not in available or available[name]["class"] != "evidence" for name in queries):
                 raise PolicyError("Select only registered read-only TEST evidence operations")
             catalogue["operations"] = {name: available[name] for name in queries}
-            if manager_client is not None:
-                with daytime_executor_slot(store):
-                    pass
         config, catalogue, repository_aliases = resolve_catalogue(
             store, config, catalogue, cache=needs_git or daytime, return_aliases=True)
         standing = boundary = limits = None
@@ -646,13 +650,9 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             config.pop("codex_speed", None)
             config.pop("codex_model", None)
             efforts = {task.get("reasoning_effort", effort) for task in compiled["tasks"] + compiled["templates"]} | {effort}
-            progress("Validating the installed Codex model catalogue without a model turn")
-            def check_deadline():
-                if time.time() >= until:
-                    raise PolicyError("Deadline has already passed")
-            with lock(private_dir(Path(config["codex_home"])) / "overnight.lock"):
-                with Codex(config, store.root, check_deadline) as codex:
-                    model = codex.select_executor(request.get("model"), efforts, speed)
+            # Inert preparation never acquires the dedicated authentication lease.
+            # Pin the requested/default model and verify the actual catalogue at admission.
+            model = slug(request.get("model", DEFAULT_MODEL))
             config.update(codex_speed=speed, codex_model=model)
             options.update(development_profile=profile, manager_account=operator.manager_account,
                            usage_phase=request.get("usage_phase", "implementation"),
@@ -693,11 +693,7 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             raise PolicyError("Use included allowance monitoring and a deadline within seven days")
         source = controller_fingerprint()
         manifest["controller_sha256"] = source
-        log["stage"] = "checking_local_boundary_and_authentication"
-        try:
-            private_file(overnight_auth_home() / "auth.json")
-        except FileNotFoundError:
-            raise PolicyError("Dedicated overnight sign-in is missing. Run the local login preflight") from None
+        log["stage"] = "checking_local_boundary"
         verify_isolation(store.root)
         baselines, observed_main, cache_events = {}, {}, []
         allow_advance = eligible_local_baselines(manifest)
@@ -746,8 +742,8 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             write_atomic(template, (json.dumps(review_template(expected, manifest), indent=2) + "\n").encode())
             log["capability_review_template"] = template.name
         preflight = {"proposal": ident, "checked_at": utc(), "status": "prepared", "isolation": "passed",
-                     "dedicated_auth": "present",
-                     "allowance": "checked_at_start" if "start_at" in manifest else "checked_at_launch",
+                     "dedicated_auth": "checked_at_admission",
+                     "allowance": "checked_at_admission",
                      "start_at": manifest.get("start_at"), "capability_review": state,
                      "controller_sha256": source, "docs_revision": manifest.get("docs_revision"),
                      "baselines": baselines, "observed_main": observed_main}
@@ -755,7 +751,12 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             preflight["local_baseline"] = {"repository": repo, "head": direct["head"],
                                            "reviewed_dirty": [name for name, item in direct["files"].items() if item["dirty"]]}
         preflight["git_cache"] = cache_events
-        proposal = save_proposal(store, config, catalogue, manifest, ident=ident, preflight=preflight)
+        request_identity = None
+        if manager_client is not None and remote_request_id is None:
+            request_digest = fingerprint([original_request, manifest.get("direct_checkout"), manager_transport, standing, boundary])
+            request_identity = (manager_client, local_request_id or request_digest, request_digest)
+        proposal = save_proposal(store, config, catalogue, manifest, ident=ident, preflight=preflight,
+                                 request_identity=request_identity)
         log.update(stage="saved", proposal=ident, preflight=preflight)
         return proposal
 
@@ -804,23 +805,6 @@ def capability_review(store, ident):
     return review_template(fields, manifest)
 
 
-def verify_included_allowance(store, config, policy, manifest=None):
-    with lock(private_dir(Path(config["codex_home"])) / "overnight.lock"):
-        with Codex(config, store.root, lambda: None) as codex:
-            if config.get("codex_speed"):
-                efforts = {manifest["reasoning_effort"]}
-                for task in manifest["tasks"] + manifest.get("templates", []):
-                    efforts.add(task.get("reasoning_effort", manifest["reasoning_effort"]))
-                codex.select_executor(config["codex_model"], efforts, config["codex_speed"])
-            reply = codex.call("account/rateLimits/read", timeout=12)
-            observed = codex.allowance(reply, policy, time.time())
-    now = time.time()
-    reason = usage_stop(observed, policy, now)
-    if reason or not usage_available(observed, policy, now):
-        raise PolicyError(reason or "Fresh included allowance is required for every enforced window")
-    return public_sample(observed)
-
-
 def bind_oscar(store, operator, run_id, *, activate=True):
     spec = operator.oscar
     if spec is None:
@@ -830,6 +814,8 @@ def bind_oscar(store, operator, run_id, *, activate=True):
         raise PolicyError("Daytime local bindings are independent of Oscar")
     staged = {"state": str(store.root), "run": run_id, "operator": str(operator.path),
               "enable_proposals": spec["enable_proposals"]}
+    if binding := spec.get("documentation_binding"):
+        staged["documentation_binding"] = binding
     if previous := spec.get("previous_run"):
         store.run(previous)
         staged["previous_run"] = previous
@@ -839,8 +825,10 @@ def bind_oscar(store, operator, run_id, *, activate=True):
         raise PolicyError("The local management settings differ from the approved proposal")
     if activate and minutes and run and run["deadline"] > time.time():
         # Anchor the grant to the first launch claim so a retry cannot extend it.
-        receipt = store.one("SELECT occurred,message FROM events WHERE run=? AND kind='proposal_initial_launch'",
-                            run_id)
+        receipt = store.one("SELECT occurred,message FROM events WHERE run=? AND kind='proposal_initial_launch' "
+                            "ORDER BY id LIMIT 1", run_id)
+        if receipt is None:
+            raise PolicyError("The original launch grant is unavailable for Oscar rebinding")
         launched = receipt["occurred"]
         recorded = json.loads(receipt["message"])
         if manager_reviewed:
@@ -999,25 +987,59 @@ def require_daytime_launch(store, run):
 
 
 @contextmanager
-def daytime_executor_slot(store, exclude=None):
-    with ExitStack() as stack:
-        try:
-            stack.enter_context(lock(store.root / "controller.lock"))
-        except LockBusy:
-            raise PolicyError("Luna executor is busy; try again explicitly when it is available") from None
-        pending = store.one("""SELECT 1 FROM runs r WHERE r.id<>? AND r.deadline>?
-            AND r.status IN ('ready','running') AND r.paused=0 AND r.stop_reason IS NULL
-            AND NOT EXISTS (SELECT 1 FROM invocations i WHERE i.run=r.id)
-            AND EXISTS (SELECT 1 FROM events e WHERE e.run=r.id AND e.kind='proposal_initial_launch')
-            AND json_extract(r.manifest,'$.start_at') IS NULL LIMIT 1""", exclude or "", time.time())
-        if pending:
-            raise PolicyError("Luna executor is busy with a launch already claimed")
+def current_queue_authority(store, run, *, initial):
+    """Keep active policy stable through the admission transition, reusing exact proposal evidence."""
+    if "documentation" in run["manifest"]:
+        from overnight_documentation import admission_authority
+        with admission_authority(store, run) as evidence:
+            yield evidence
+        return
+    require_daytime_launch(store, run)
+    if initial and (direct := run["manifest"].get("direct_checkout")):
+        from overnight_checkout import verify_docs_pin
+        if "docs_revision" in direct:
+            config = run["config"]
+            verify_docs_pin(direct["docs_root"], config["test_owner"], config["docs_repo"], direct["docs_revision"],
+                            direct["docs_files"], identity=direct["docs_identity"], require_current=True)
+    receipt = store.one("SELECT message FROM events WHERE run=? AND kind='automatic_daytime_admission'", run["id"])
+    if not receipt or not initial:
+        yield
+        return
+    from overnight_daytime_policy import active, eligible
+    accepted = json.loads(receipt["message"])
+    if not all(key in accepted for key in ("operator", "transport", "policy_sha256")):
+        raise PolicyError("Queued automatic job lacks current standing authority evidence")
+    operator = Operator(accepted["operator"])
+    row, _, manifest = exact_proposal(store, accepted["proposal"], accepted["sha256"])
+    with active(store, operator) as (policy, boundary):
+        if policy["id"] != accepted["policy_id"] or fingerprint(policy) != accepted["policy_sha256"]:
+            raise PolicyError("Queued standing daytime authority changed")
+        eligible(store, operator, policy, boundary, row, manifest, accepted["client"], accepted["transport"],
+                 exclude_run=run["id"])
+        if "air_baseline" in manifest:
+            from overnight_delegation_baseline import compare, _observe_locked
+            direct = manifest["direct_checkout"]
+            broad = direct.get("source_mode") == "repository"
+            repo = manifest["tasks"][0]["repo"]
+            writes = [] if broad else manifest["repos"][repo]["write"]
+            reads = [] if broad else sorted(set(direct["files"]) - set(writes))
+            observed = _observe_locked(operator, repo, writes, reads)
+            if compare(manifest["air_baseline"], observed)["status"] != "matched":
+                raise PolicyError("Queued Air and Pro scoped baselines no longer match")
         yield
 
 
 def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_client=None,
                remote_baseline=None, manager_transport=None):
     from overnight_daytime_policy import active, eligible
+    if automatic_client is not None:
+        saved = store.one("SELECT p.run,e.message FROM proposals p JOIN events e ON e.run=p.run "
+                          "WHERE p.id=? AND p.sha256=? AND e.kind='automatic_daytime_admission'", ident, digest)
+        if saved and all(json.loads(saved["message"]).get(k) == v for k, v in
+                         {"client": automatic_client, "proposal": ident, "sha256": digest}.items()):
+            from overnight_queue import queue_status
+            return {"run": saved["run"], "proposal": ident, "status": queue_status(store, saved["run"], client=automatic_client)["status"],
+                    "admission": "already_claimed"}
     policy_context = active(store, operator) if automatic_client is not None else nullcontext((None, None))
     with (record_invocation(store.root, "launch-run") as (log, _, progress),
           lock(store.root / "initial-launch.lock"), policy_context as (standing, boundary)):
@@ -1027,6 +1049,14 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
         if until <= time.time():
             raise PolicyError("Deadline has already passed")
         daytime = manifest.get("development_profile") == "daytime"
+        execution_capacity(store)
+        if automatic_client is not None and row["run"]:
+            prior = store.one("SELECT message FROM events WHERE run=? AND kind='automatic_daytime_admission'", row["run"])
+            if prior and all(json.loads(prior["message"]).get(k) == v for k, v in
+                             {"client": automatic_client, "proposal": ident, "sha256": digest}.items()):
+                from overnight_queue import queue_status
+                return {"run": row["run"], "proposal": ident, "status": queue_status(store, row["run"])["status"],
+                        "admission": "already_claimed"}
         if automatic_client is not None:
             if not daytime:
                 raise PolicyError("Standing authority admits only direct daytime work")
@@ -1046,8 +1076,6 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
         elif daytime:
             if "daytime_capabilities" in manifest:
                 raise PolicyError("Use automatic admission for the exact reviewed standing capabilities")
-            with daytime_executor_slot(store, row["run"]):
-                pass
             operation = ("Confirm task-scoped TEST evidence reads and launch" if manifest["operations"]
                          else "Launch daytime TEST proposal")
             if manifest["operations"]:
@@ -1076,22 +1104,13 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
             if store.one("SELECT 1 FROM invocations WHERE run=?", run_id):
                 raise PolicyError("This run already started. Use the controller's ordinary recovery commands")
         scheduled = "start_at" in manifest
-        execution_slot = (daytime_executor_slot(store, run_id if row["run"] else None) if daytime
-                          else nullcontext() if scheduled else lock(store.root / "controller.lock"))
-        with execution_slot:
+        # initial-launch.lock already serializes inert submission and installer activation.
+        # Only overnight source preparation needs the controller execution lock.
+        submission_scope = (nullcontext() if daytime else lock(store.root / "controller.lock", shared=True))
+        with submission_scope:
             if daytime:
-                competing = store.one("""SELECT id FROM runs WHERE id<>? AND stop_reason IS NULL
-                    AND deadline>? AND status NOT IN ('completed','failed','stopped')
-                    AND json_extract(manifest,'$.development_profile')='daytime'
-                    AND json_extract(manifest,'$.direct_checkout.root')=?
-                    AND EXISTS (SELECT 1 FROM events WHERE events.run=runs.id
-                                AND events.kind='proposal_initial_launch') LIMIT 1""",
-                                      run_id if row["run"] else "", time.time(), manifest["direct_checkout"]["root"])
-                if competing:
-                    raise PolicyError("Another active local daytime job has this TEST checkout")
-                with checkout_lock(Path(manifest["direct_checkout"]["root"])):
-                    validate_checkout({"manifest": manifest, "config": config}, initial_admission=True,
-                                      timings=delegation_timings)
+                # The worker repeats exact validation after it owns the exclusive
+                # checkout reservation, which allows safe queued work.
                 log["delegation_timings"] = dict(delegation_timings)
             if manifest["mode"] == "overnight":
                 log["git_cache"] = []
@@ -1119,12 +1138,10 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 previously_approved = store.run(run_id)
                 if bool(previously_approved["config"].get("authority")) != (boundary_pin is None):
                     raise PolicyError("The existing exact run cannot change its approved capability mode")
-            if not scheduled:
-                log["allowance"] = verify_included_allowance(store, config, manifest["usage"], manifest)
             if not row["run"]:
                 run_id = authorise(store, ident, digest, review_path, operator_confirmed=daytime,
                                    daytime_boundary=boundary_pin,
-                                   controller_locked=(daytime or not scheduled))["run"]
+                                   controller_locked=True)["run"]
             approved = store.run(run_id)
             if manifest["mode"] == "overnight":
                 require_authority(approved)
@@ -1151,24 +1168,21 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 if automatic_client is not None:
                     store.event(run_id, "automatic_daytime_admission", canonical({"policy_id": standing["id"],
                                                                                   "client": automatic_client,
+                                                                                  "operator": str(operator.path),
+                                                                                  "transport": manager_transport,
+                                                                                  "policy_sha256": fingerprint(standing),
                                                                                   "proposal": ident, "sha256": digest,
                                                                                   **capability_receipt,
                                                                                   **({"daytime_boundary_sha256": boundary_pin}
                                                                                      if boundary_pin is not None else {})}))
-        # The runner acquires controller.lock itself and repeats its normal admission checks.
-        try:
-            result = spawn(store, run_id, caffeinate=caffeinate)
-        except OSError:
-            with store.tx():
-                store.update("DELETE FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id)
-                if automatic_client is not None:
-                    store.update("DELETE FROM events WHERE run=? AND kind='automatic_daytime_admission'", run_id)
-                if store.update("UPDATE runs SET status='ready',phase=NULL WHERE id=? AND status='scheduled'", run_id):
-                    store.close_wait(run_id, "scheduled", "launch_failed")
-            raise
-        store.event(run_id, "proposal_launched", str(result["launcher_pid"]))
+                if daytime:
+                    enqueue_run(store, run_id, locked=True)
+                    result = {"run": run_id, "status": "queued", "admission": "queued"}
+                else:
+                    from overnight_queue import request_overnight
+                    result = request_overnight(store, run_id, locked=True)
         if scheduled:
-            result.update(start_at=manifest["start_at"], status=store.run(run_id)["status"])
+            result["start_at"] = manifest["start_at"]
         log.update(result)
         try:
             result["oscar_binding"] = "independent_local" if daytime else bind_oscar(store, operator, run_id)
@@ -1184,6 +1198,12 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
 def bind_launched(store, operator, ident, digest):
     row, _, _ = exact_proposal(store, ident, digest)
     run = row["run"]
-    if not run or not store.one("SELECT 1 FROM events WHERE run=? AND kind='proposal_launched'", run):
+    if not run:
+        raise PolicyError("No initial launch recorded for this proposal")
+    receipt = store.one("SELECT message FROM events WHERE run=? AND kind='proposal_initial_launch' ORDER BY id LIMIT 1", run)
+    if receipt:
+        if json.loads(receipt["message"]).get("proposal") != ident:
+            raise PolicyError("The initial launch receipt belongs to a different proposal")
+    elif not store.one("SELECT 1 FROM events WHERE run=? AND kind='proposal_launched'", run):
         raise PolicyError("No initial launch recorded for this proposal")
     return {"run": run, "oscar_binding": bind_oscar(store, operator, run)}

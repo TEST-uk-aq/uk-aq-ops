@@ -130,6 +130,21 @@ def read_at(root, path, *, identity=None, limit=MAX_FILE):
         return None, None
 
 
+def stat_at(root, path, *, identity=None, limit=MAX_FILE):
+    """Check an archive leaf without opening or reading its contents."""
+    try:
+        with parent_fd(root, path, identity=identity) as fd:
+            try:
+                info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit):
+                raise PolicyError("Expected a small regular file without links")
+            return info
+    except FileNotFoundError:
+        return None
+
+
 def read_checkout_file(root, path, identity):
     try:
         return read_at(root, path, identity=identity)
@@ -652,10 +667,20 @@ def archive_one(store, root, identity, name, *, action, exempt, required=(), pro
     base["source_sha256"] = digest
     if expected is not None and expected != digest:
         raise PolicyError("Current source does not match the reviewed pre-change digest")
-    archived, _ = read_at(root, archive, identity=identity)
-    known = store.one("SELECT sha256 FROM local_archive_receipts WHERE checkout=? AND path=?",
-                      fingerprint([str(root), identity]), str(archive))
-    if archived is not None:
+    checkout = fingerprint([str(root), identity])
+    path_key = str(archive)
+    historical = store.one("SELECT sha256,created,provenance FROM local_archive_receipt_history "
+                           "WHERE checkout=? AND path=? ORDER BY id DESC LIMIT 1", checkout, path_key)
+    known = historical or store.one("SELECT sha256,created,provenance FROM local_archive_receipts "
+                                    "WHERE checkout=? AND path=?", checkout, path_key)
+    archive_info = stat_at(root, archive, identity=identity)
+    if archive_info is not None and action in ("ensure", "prepare"):
+        return {**base, "status": "reused",
+                "first_copy_evidence": "controller_receipt" if known else "unknown"}
+    if archive_info is not None:
+        archived, _ = read_at(root, archive, identity=identity)
+        if archived is None:
+            raise PolicyError("Archive changed during explicit verification")
         screened_source(archived)
         archived_hash = content_digest(archived)
         if known and known["sha256"] != archived_hash:
@@ -665,8 +690,9 @@ def archive_one(store, root, identity, name, *, action, exempt, required=(), pro
                 "archive_sha256": archived_hash, "matches_current": archived_hash == digest,
                 "first_copy_evidence": "controller_receipt" if known else "unknown",
                 **({"reason": "first_copy_receipt_unavailable"} if missing_receipt else {})}
-    if known:
-        raise PolicyError("A recorded first copy is missing")
+    if action in ("status", "verify"):
+        return {**base, "status": "missing",
+                "first_copy_evidence": "controller_receipt" if known else "absent"}
     if data is None:
         return {**base, "status": "exempt", "reason": "no_existing_source"}
     if not provenance:
@@ -682,7 +708,7 @@ def archive_one(store, root, identity, name, *, action, exempt, required=(), pro
             try:
                 os.link(temp, archive.name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             except FileExistsError:
-                return archive_one(store, root, identity, name, action="status", exempt=exempt,
+                return archive_one(store, root, identity, name, action=action, exempt=exempt,
                                    required=required, expected=digest, repository=repository)
         finally:
             try:
@@ -692,8 +718,13 @@ def archive_one(store, root, identity, name, *, action, exempt, required=(), pro
         if read_fd(fd, archive.name)[0] != data:
             raise PolicyError("Exact published archive could not be verified")
         os.fsync(fd)
-    store.update("INSERT INTO local_archive_receipts VALUES (?,?,?,?,?)",
-                 fingerprint([str(root), identity]), str(archive), digest, time.time(), provenance)
+    if known:
+        store.update("INSERT INTO local_archive_receipt_history (checkout,path,sha256,created,provenance) "
+                     "VALUES (?,?,?,?,?)", checkout, path_key, digest, time.time(),
+                     "recreated_after_missing_copy:" + provenance)
+    else:
+        store.update("INSERT INTO local_archive_receipts VALUES (?,?,?,?,?)",
+                     checkout, path_key, digest, time.time(), provenance)
     return {**base, "status": "created", "archive_sha256": digest, "matches_current": True,
             "first_copy_evidence": "controller_receipt"}
 
@@ -744,13 +775,8 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                     # Inspect this exact path before a reused archive or an exemption can complete the batch.
                     heads, indexed = blob_index(root, [name])
                     instructions(root, identity, entry["review"], [name], archive=True, current=True)
-                    observed = archive_one(store, root, identity, name, action="status", exempt=exempt,
+                    observed = archive_one(store, root, identity, name, action="ensure", exempt=exempt,
                                            required=required, repository=repo)
-                    if (observed["status"] == "reused"
-                            and observed.get("first_copy_evidence") != "controller_receipt"):
-                        rows.append({**observed, "status": "uncertain",
-                                     "reason": "first_copy_receipt_unavailable"})
-                        continue
                     if observed["status"] in ("reused", "exempt") and (observed["status"] == "reused" or not needed):
                         rows.append(observed)
                         continue
@@ -760,16 +786,8 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                             rows.append({"path": name, "status": "exempt", "reason": "no_prior_source"})
                             continue
                         raise PolicyError("Established pre-change source bytes are unavailable")
-                    if name not in heads and name not in indexed:
-                        rows.append({"path": name, "status": "uncertain",
-                                     "reason": "untracked_pre_change_bytes_require_review"})
-                        continue
-                    if baseline_files(root, identity, [name])[name]["dirty"]:
-                        rows.append({"path": name, "status": "uncertain",
-                                     "reason": "pre_change_bytes_require_review"})
-                        continue
                     rows.append(archive_one(store, root, identity, name, action="prepare", exempt=exempt,
-                                            required=required, provenance="matches_local_head_and_index",
+                                            required=required, provenance="observed_current_pre_edit",
                                             expected=content_digest(data), repository=repo))
                     continue
                 before = expected.get(name)
@@ -790,6 +808,12 @@ def standalone_archive(store, operator, repo, files, action, expected=None, *, s
                             before = work.digest if work.state == "present" else "missing"
                 provenance = ("operator_reviewed_pre_change" if name in expected else
                               "matches_local_head_and_index" if clean_baseline else None)
+                if action == "prepare" and needed and provenance is None:
+                    observed, _ = read_at(root, source_path(name, write=not workflow), identity=identity)
+                    screened_source(observed)
+                    if before is None:
+                        before = content_digest(observed)
+                    provenance = "observed_current_pre_edit"
                 rows.append(archive_one(store, root, identity, name, action=action, exempt=exempt,
                                         required=required, provenance=provenance, expected=before,
                                         repository=repo))
@@ -1095,11 +1119,27 @@ class DirectWorkspace(Workspace):
         self.scoped(name, write=True)
         operation_git_identity = self.capture_git_identity()
         pin = self.direct["files"].get(name, {"sha256": "missing", "dirty": False})
+        provenance = ("reviewed_checkout_baseline" if not pin["dirty"] else
+                      "direct_workspace_pre_change" if action == "prepare" and expected is not None else None)
         receipt = archive_one(self.store, self.path, self.direct["identity"], name, action=action,
                               exempt=self.direct["archive_exempt"], required=self.direct["archive_required"],
-                              expected=expected, provenance=None if pin["dirty"] else "reviewed_checkout_baseline",
+                              expected=expected, provenance=provenance,
                               repository=self.task["repo"])
         if action == "prepare":
+            if receipt["status"] in ("created", "reused"):
+                archived, _ = read_at(self.path, relative(receipt["archive"]), identity=self.direct["identity"])
+                if archived is None:
+                    raise PolicyError("Delegated archive disappeared before evidence capture")
+                screened_source(archived)
+                digest = content_digest(archived)
+                if receipt.get("archive_sha256") not in (None, digest):
+                    raise PolicyError("New delegated archive changed before evidence capture")
+                receipt["archive_sha256"] = digest
+                checkout = fingerprint([str(self.path), self.direct["identity"]])
+                known = self.store.one("SELECT sha256 FROM local_archive_receipt_history WHERE checkout=? AND path=? ORDER BY id DESC LIMIT 1", checkout, receipt["archive"]) or self.store.one(
+                    "SELECT sha256 FROM local_archive_receipts WHERE checkout=? AND path=?", checkout, receipt["archive"])
+                if known and known["sha256"] != digest:
+                    receipt["first_copy_evidence"] = "historical_receipt_differs"
             self.store.event(self.run["id"], "direct_archive", canonical(receipt))
         self.verify_git_identity(operation_git_identity)
         return receipt

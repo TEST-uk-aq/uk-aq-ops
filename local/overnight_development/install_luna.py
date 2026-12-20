@@ -17,7 +17,7 @@ import sys
 import tempfile
 from uuid import uuid4
 
-VERSION = "1.2.0"
+VERSION = "1.4.0"
 ROOT = Path.home() / ".local/share/uk-aq-overnight"
 BIN = Path.home() / ".local/bin/luna"
 ENTRYPOINT = "install_luna.sh"
@@ -34,6 +34,7 @@ LOCAL_CAPABILITIES = {
 DELEGATION_CAPABILITIES = {
     "prepare_daytime", "automatic_admit", "daytime_policy_status", "prepare_receipt", "job_status",
     "job_wait", "job_report", "job_diff", "job_usage", "job_usage_window", "job_handover",
+    "queue_list", "queue_status", "queue_cancel", "queue_reprioritise",
 }
 FILES = (
     "overnight.py", "overnight_checkout.py", "overnight_codex.py", "overnight_daytime_policy.py",
@@ -41,13 +42,14 @@ FILES = (
     "overnight_evidence.py",
     "overnight_installation.py", "overnight_isolation.py", "overnight_local_account.py", "overnight_policy.py", "overnight_preparation.py",
     "overnight_proposals.py", "overnight_registration.py", "overnight_remote.py", "overnight_review.py", "overnight_runner.py",
-    "overnight_state.py", "overnight_toolbox.py", "overnight_toolbox_args.py", "overnight_toolbox_source.py",
+    "overnight_state.py", "overnight_queue.py", "overnight_documentation.py", "overnight_toolbox.py", "overnight_toolbox_args.py", "overnight_toolbox_source.py",
     "overnight_usage.py", "overnight_workspace.py", "overnight_manager_mcp.py", "oscar_mcp.py",
     "oscar_mcp_output.py", "oscar_billing.py", "install_luna.py", "requirements-oscar-mcp.txt",
     "requirements-toolbox.txt", "requirements-evidence.txt", "repository-registration.example.json",
     "registration-local.example.json", "local-manager.example.json", "daytime-policy.example.json",
-    "delegation-client.example.json", "delegation-server.example.json",
+    "delegation-client.example.json", "delegation-server.example.json", "coordination-policy.example.json", "documentation-policy.example.json",
 )
+STAGE1_FILES = {"overnight_queue.py", "overnight_documentation.py", "documentation-policy.example.json", "coordination-policy.example.json"}
 PROFILES = {"toolbox-client": ("requirements-oscar-mcp.txt", "requirements-toolbox.txt"),
             "full-controller": ("requirements-oscar-mcp.txt", "requirements-toolbox.txt")}
 
@@ -229,12 +231,13 @@ def validate_version(target):
     profile = marker.get("profile")
     identity = marker.get("source_sha256")
     entrypoint_hash = marker.get("installer_entrypoint_sha256")
+    required_files = set(FILES) if marker.get("installer_version") == VERSION else set(FILES) - STAGE1_FILES
     if (marker.get("schema") != "uk-aq-luna-installation.v1" or profile not in PROFILES or
             not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision) or
             not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{64}", identity) or
             (entrypoint_hash is not None and
              (not isinstance(entrypoint_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", entrypoint_hash))) or
-            not isinstance(files, dict) or not set(FILES) <= set(files) or len(files) > 128):
+            not isinstance(files, dict) or not required_files <= set(files) or len(files) > 128):
         raise InstallError("Prepared version marker is invalid or lacks required runtime modules")
     if any(not isinstance(name, str) or not re.fullmatch(
             r"(?:overnight(?:_[a-z0-9_]+)?\.py|oscar_[a-z0-9_]+\.py|install_luna\.py|requirements-[a-z0-9-]+\.txt|[a-z0-9-]+\.example\.json)", name)
@@ -811,12 +814,14 @@ def activation_inputs(profile=None):
     roots = set()
     operation_locks = set()
     manager_present = os.path.lexists(MANAGER_SETTINGS)
+    manager_state = None
     server_bindings = []
     if manager_present:
         manager = private_json(MANAGER_SETTINGS, limit=8192)
         if type(manager.get("version")) is not int or manager["version"] != 1:
             raise InstallError("Local Luna manager binding is unsupported")
-        states.add(_absolute_setting(manager.get("state")))
+        manager_state = _absolute_setting(manager.get("state"))
+        states.add(manager_state)
         operator = _absolute_setting(manager.get("operator"))
         roots.update(_operator_checkout_roots(operator))
         if profile == "full-controller":
@@ -827,7 +832,10 @@ def activation_inputs(profile=None):
             server = private_json(binding["settings"], limit=8192)
             if type(server.get("version")) is not int or server["version"] != 1:
                 raise InstallError("Restricted Pro delegation binding is unsupported")
-            states.add(_absolute_setting(server.get("state")))
+            server_state = _absolute_setting(server.get("state"))
+            if manager_state is not None and server_state != manager_state:
+                raise InstallError("The Pro manager and restricted server must share one controller state")
+            states.add(server_state)
             operator = _absolute_setting(server.get("operator"))
             roots.update(_operator_checkout_roots(operator))
             operation_locks.update(_operator_codex_locks(operator))
@@ -857,14 +865,17 @@ def activation_guard(profile=None):
                 except OSError:
                     raise InstallError(message) from None
 
-            # Admission and execution use initial-launch -> controller ->
-            # checkout -> Codex -> proposals. Older authorise paths still hold
-            # proposals.lock, so acquire it before checking quiescence.
-            for lock_name in ("initial-launch.lock", "controller.lock"):
-                for state in state_dirs:
-                    message = ("Controller lock file is not private" if lock_name == "controller.lock" else
-                               "Controller admission lock file is not private")
-                    enter_lock(state / lock_name, message)
+            # Admission and execution use initial-launch -> execution slot ->
+            # controller -> checkout -> Codex -> proposals.
+            for state in state_dirs:
+                enter_lock(state / "queue-dispatch.lock", "Stop the dispatcher before runtime activation or rollback")
+                enter_lock(state / "initial-launch.lock", "Controller admission lock file is not private")
+            for state in state_dirs:
+                slots = private_directory(state / "execution-slots")
+                for slot in (1, 2):
+                    enter_lock(slots / f"slot-{slot}.lock", "Controller execution slot is active")
+            for state in state_dirs:
+                enter_lock(state / "controller.lock", "Controller lock file is not private")
             lock_dir = Path.home() / ".local/state/uk-aq-overnight-checkout-locks"
             known_lock_paths = set()
             for root in sorted(roots, key=str):
@@ -929,11 +940,20 @@ def check_quiescent(state_root=None):
             rows = connection.execute("SELECT id,status FROM runs LIMIT 10001").fetchall()
             if len(rows) > 10000:
                 raise InstallError("Controller state exceeds its safe quiescence-check limit")
+            if "controller_queue" in tables:
+                queued = connection.execute("SELECT 1 FROM controller_queue WHERE status IN "
+                                             "('queued','waiting','starting','running','cancelling') LIMIT 1").fetchone()
+                if queued:
+                    raise InstallError("A persistent queue task may still be active or waiting")
+                for table in ("execution_reservations", "repository_reservations"):
+                    if table in tables and connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                        raise InstallError("A persistent queue reservation needs safe reconciliation")
             safe_terminal = {"completed", "stopped", "failed", "retained", "blocked", "exhausted", "cancelled"}
             if any(row[1] not in safe_terminal for row in rows):
                 raise InstallError("A controller or delegated job may be active or resumable")
-            unfinished = connection.execute("""SELECT 1 FROM invocations WHERE
-                finished IS NULL OR exit_code IS NULL LIMIT 1""").fetchone()
+            invocation_columns = {row[1] for row in connection.execute("PRAGMA table_info(invocations)")}
+            settled = " AND reconciled_at IS NULL" if "reconciled_at" in invocation_columns else ""
+            unfinished = connection.execute("SELECT 1 FROM invocations WHERE (finished IS NULL OR exit_code IS NULL)" + settled + " LIMIT 1").fetchone()
             operations = connection.execute("""SELECT 1 FROM operations WHERE
                 status IN ('pending','unknown','needs_rollback') OR finished IS NULL LIMIT 1""").fetchone()
             journal = connection.execute("""SELECT 1 FROM git_journal WHERE
@@ -1231,18 +1251,20 @@ asyncio.run(asyncio.wait_for(exchange(), timeout=20))
     if len(names) != len(raw_names):
         raise InstallError("The local MCP tool catalogue contains duplicate capabilities")
     expected = set(LOCAL_CAPABILITIES)
-    delegation = names & DELEGATION_CAPABILITIES
+    delegation_capabilities = (DELEGATION_CAPABILITIES if "overnight_queue.py" in validate_version(target)["files"] else
+                               {name for name in DELEGATION_CAPABILITIES if not name.startswith("queue_")})
+    delegation = names & delegation_capabilities
     if profile == "full-controller":
-        expected |= DELEGATION_CAPABILITIES - {"prepare_receipt"}
+        expected |= delegation_capabilities - {"prepare_receipt"}
     elif profile == "toolbox-client":
         optional = names - LOCAL_CAPABILITIES
-        if optional and optional != DELEGATION_CAPABILITIES:
+        if optional and optional != delegation_capabilities:
             raise InstallError("The toolbox-client delegation capability set is incomplete or unexpected")
         configured = private_json(MANAGER_SETTINGS, limit=8192).get("delegation") is not None
         if configured != bool(optional):
             raise InstallError("The toolbox-client delegation tools do not match its local binding")
         expected |= optional
-        if names - (LOCAL_CAPABILITIES | DELEGATION_CAPABILITIES):
+        if names - (LOCAL_CAPABILITIES | delegation_capabilities):
             raise InstallError("The toolbox-client profile exposed an executor-only capability")
     else:
         raise InstallError("The selected runtime profile is unsupported")

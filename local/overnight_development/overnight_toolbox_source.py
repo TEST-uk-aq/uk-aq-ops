@@ -767,8 +767,12 @@ class RepoSource:
             raise PolicyError("An exact London archive date is required")
         datetime.strptime(day,"%Y-%m-%d")
         path = f"archive/{day}/{name}"
-        receipt = store.one("SELECT sha256 FROM local_archive_receipts WHERE checkout=? AND path=?",
-                            fingerprint([str(self.git.root), list(self.git.identity)]), path)
+        checkout = fingerprint([str(self.git.root), list(self.git.identity)])
+        receipt = store.one("SELECT sha256 FROM local_archive_receipt_history WHERE checkout=? AND path=? "
+                            "ORDER BY id DESC LIMIT 1", checkout, path)
+        if receipt is None:
+            receipt = store.one("SELECT sha256 FROM local_archive_receipts WHERE checkout=? AND path=?",
+                                checkout, path)
         if receipt is None:
             return Blob("unverified_archive")
         data, mode = read_at(self.git.root, relative(path), identity=self.git.identity)

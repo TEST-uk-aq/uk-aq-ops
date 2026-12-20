@@ -71,13 +71,17 @@ def dispatch(store, binding, method, arguments):
         binding.job(store, job)
         result = launch_run(store, operator, job, sha256, spawn_background, caffeinate=False,
                             automatic_client=binding.client, remote_baseline=arguments.get("baseline"), manager_transport=binding.transport)
-        return {"job": job, "approval_mode": "automatic_bounded", **result}
+        from overnight_queue import queue_status
+        queue = queue_status(store, result["run"], client=binding.client) if result.get("run") else None
+        return {"job": job, "approval_mode": "automatic_bounded", **result, "queue": queue}
     if method == "handover":
         delegation_timings = {}
         job = arguments.get("job")
         row = binding.job(store, job)
         if not row["run"]:
             raise PolicyError("The exact delegated job has not started")
+        from overnight_queue import require_settled_handover
+        require_settled_handover(store, row["run"])
         last = store.one("SELECT finished FROM invocations WHERE run=? ORDER BY started DESC LIMIT 1", row["run"])
         if not last or last["finished"] is None:
             raise PolicyError("The Pro invocation has not exited")

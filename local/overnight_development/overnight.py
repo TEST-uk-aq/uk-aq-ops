@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -38,6 +39,20 @@ def json_output(value):
     print(json.dumps(value, indent=2, ensure_ascii=True), flush=True)
 
 
+def reset_countdown(observed_epoch, reset_epoch):
+    if (isinstance(observed_epoch, bool) or not isinstance(observed_epoch, (int, float)) or
+            not math.isfinite(observed_epoch) or isinstance(reset_epoch, bool) or
+            not isinstance(reset_epoch, (int, float)) or not math.isfinite(reset_epoch)):
+        return None
+    seconds = reset_epoch - observed_epoch
+    if seconds <= 0:
+        return "reset due"
+    if seconds < 60:
+        return "<1m"
+    minutes = int(seconds // 60)
+    return f"{minutes // 60}h {minutes % 60:02d}m"
+
+
 def print_codex_usage(observation):
     print("Source: ordinary local signed-in Codex account")
     if observation is None:
@@ -55,12 +70,18 @@ def print_codex_usage(observation):
             complete = False
             continue
         remaining = f'{window["remaining"]:.2f}'.rstrip("0").rstrip(".")
+        countdown = reset_countdown(observation.get("observed_epoch"), window.get("reset_epoch"))
+        if countdown is None:
+            print(f"{label}: unavailable (reset unknown)")
+            complete = False
+            continue
         reset = datetime.fromtimestamp(window["reset_epoch"], LONDON)
-        print(f"{label}: {remaining}% remaining | resets {reset:%a %d %b %Y, %H:%M:%S %Z}")
+        suffix = "reset due" if countdown == "reset due" else f"resets in {countdown}"
+        print(f"{label}: {remaining}% remaining | resets {reset:%a %d %b %Y, %H:%M:%S %Z} | {suffix}")
     return 0 if complete else 1
 
 
-def launcher(store, run_id, *, background, caffeinate):
+def launcher(store, run_id, *, background, caffeinate, resume=False):
     run = store.run(run_id)
     require_daytime_launch(store, run)
     if run["stop_reason"]:
@@ -68,25 +89,45 @@ def launcher(store, run_id, *, background, caffeinate):
     if run["manifest"].get("exhaustion_policy") and not store.one(
             "SELECT 1 FROM events WHERE run=? AND kind='proposal_initial_launch'", run_id):
         raise PolicyError("Use exact launch-run to start a manager-reviewed proposal")
+    from overnight_queue import enqueue_run, execution_capacity, request_overnight, TERMINAL, queue_status
+    execution_capacity(store)
+    if run["manifest"]["mode"] == "overnight":
+        result = request_overnight(store, run_id)
+        if background:
+            json_output(result)
+            return 0
+        while True:
+            current = store.run(run_id)
+            mode = store.one("SELECT mode,run FROM controller_mode WHERE singleton=1")
+            settled = store.one("SELECT message FROM events WHERE run=? AND kind='overnight_program_settled' "
+                                "ORDER BY id DESC LIMIT 1", run_id)
+            if ((settled and mode and mode["run"] != run_id) or current["status"] == "interrupted"):
+                json_output({"run": run_id, "status": current["status"], "mode": mode["mode"] if mode else None,
+                             "settlement": json.loads(settled["message"]) if settled else None})
+                return 0 if current["status"] == "completed" else 75
+            if current["paused"]:
+                return 75
+            time.sleep(2)
+    result = enqueue_run(store, run_id, resume=resume)
     if background:
-        json_output(spawn_background(store, run_id, caffeinate=caffeinate))
+        json_output(result)
         return 0
-    if not caffeinate:
-        return Runner(store, run_id).execute()
-    return subprocess.call(["/usr/bin/caffeinate", "-i", sys.executable, str(Path(__file__).resolve()),
-                            "--root", str(store.root), "start", run_id])
+    # The installed Pro dispatcher is the sole executor. Foreground CLI waits
+    # on durable state; its termination does not cancel the queued work.
+    while result["status"] not in TERMINAL:
+        if result["waiting_reason"] == "run_paused":
+            return 75
+        time.sleep(2)
+        result = queue_status(store, run_id)
+    json_output(result)
+    return 0 if result["status"] == "completed" else 75
 
 
 def spawn_background(store, run_id, *, caffeinate):
-    command = [sys.executable, str(Path(__file__).resolve()), "--root", str(store.root), "start", run_id]
-    if caffeinate:
-        command = ["/usr/bin/caffeinate", "-i", *command]
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    output = store.root / run_id / f"{stamp}_launch_{uuid4().hex[:8]}.log"
-    with output.open("xb") as log:
-        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                start_new_session=True)
-    return {"run": run_id, "launcher_pid": proc.pid, "launch_log": str(output)}
+    """Compatibility entry point: submission is durable and the dispatcher launches work."""
+    from overnight_queue import enqueue_run, request_overnight
+    return (request_overnight(store, run_id) if store.run(run_id)["manifest"]["mode"] == "overnight"
+            else enqueue_run(store, run_id))
 
 
 def oscar(store, run_id=None, *, config=None, catalogue=None, operator=None, remote=False,
@@ -334,6 +375,25 @@ def parser():
     window.add_argument("date")
     window.add_argument("--run")
     commands.add_parser("runs")
+    queue_list = commands.add_parser("queue-list", help="inspect the persistent daytime task queue")
+    queue_list.add_argument("--page", type=int, default=1)
+    queue_status = commands.add_parser("queue-status", help="inspect one persistent queue task")
+    queue_status.add_argument("task")
+    queue_cancel = commands.add_parser("queue-cancel", help="safely stop or cancel one queued task")
+    queue_cancel.add_argument("task")
+    queue_priority = commands.add_parser("queue-reprioritise", help="change priority of one queued task")
+    queue_priority.add_argument("task")
+    queue_priority.add_argument("priority", type=int)
+    recovery = commands.add_parser("queue-recover", help="preserve uncertain invocations for operator reconciliation")
+    recovery.add_argument("--settled", help="exact interrupted task whose child/operations have been independently settled")
+    commands.add_parser("queue-dispatch", help="run the sole Pro-local persistent queue dispatcher")
+    commands.add_parser("documentation-policy-review", help="review exact documentation standing authority")
+    docs_activate = commands.add_parser("documentation-policy-activate", help="locally confirm exact documentation authority")
+    docs_activate.add_argument("--sha256", required=True)
+    commands.add_parser("documentation-policy-disable", help="revoke new documentation admissions")
+    docs_remote = commands.add_parser("oscar-documentation", help="restricted documentation-only JSON-lines interface")
+    docs_remote.add_argument("--binding", required=True)
+
     commands.add_parser("daytime-policy-review", help="review persistent daytime capability and standing policy")
     commands.add_parser("daytime-policy-status", help="inspect private standing daytime admission mode")
     policy_activate = commands.add_parser("daytime-policy-activate", help="operator-confirm exact bounded policy")
@@ -502,7 +562,13 @@ def main():
             config = validate_config(load_json(args.config), root)
             if (args.login_if_missing or args.reauthenticate) and "codex_account_sha256" not in config:
                 raise PolicyError("Configure the dedicated ChatGPT account pin before interactive login")
-            with lock(private_dir(Path(config["codex_home"])) / "overnight.lock"):
+            from overnight_queue import _slot_path
+            if "codex_account_sha256" not in config:
+                raise PolicyError("Use the dedicated pinned account for controller protocol checks")
+            protocol_store = Store(root)
+            with lock(_slot_path(protocol_store)), lock(private_dir(Path(config["codex_home"])) / "overnight.lock"):
+                if protocol_store.one("SELECT 1 FROM execution_reservations LIMIT 1"):
+                    raise PolicyError("Reconcile outstanding execution ownership before account preflight")
                 with Codex(config, root, lambda: None, login_if_missing=args.login_if_missing,
                            reauthenticate=args.reauthenticate) as codex:
                     result = {"codex": codex.version, "transport": "private stdio", "account": "chatgpt",
@@ -520,7 +586,73 @@ def main():
                     json_output(result)
             return 0
         store = Store(root)
-        if args.command.startswith("daytime-policy-"):
+        if args.command.startswith("queue-"):
+            from overnight_queue import cancel, queue_list, queue_status, recover, reprioritize
+            if args.command == "queue-list":
+                result = queue_list(store, page=args.page)
+            elif args.command == "queue-status":
+                result = queue_status(store, args.task)
+            elif args.command == "queue-cancel":
+                result = cancel(store, args.task)
+            elif args.command == "queue-reprioritise":
+                result = reprioritize(store, args.task, args.priority)
+            elif args.command == "queue-dispatch":
+                from overnight_queue import dispatch
+                from overnight_installation import profile_for
+                if profile_for(__file__) == "toolbox-client":
+                    raise PolicyError("Only the Pro controller can dispatch tasks")
+                def execute(run_id):
+                    run = store.run(run_id)
+                    if "documentation" in run["manifest"]:
+                        from overnight_documentation import DocumentationRunner
+                        runner = DocumentationRunner(store, run_id)
+                    else:
+                        runner = Runner(store, run_id)
+                    runner.execute()
+                    return ("dispatcher_shutdown" if runner.shutdown else
+                            "retry" if runner.queue_wait else None)
+                dispatch(store, execute)
+                return 0
+            else:
+                if args.settled:
+                    confirm_local_operation("Confirm child app-server exit and pending operation settlement", args.settled,
+                                            store.run(args.settled)["scope_hash"])
+                result = recover(store, settled=args.settled)
+            json_output(result)
+        elif args.command.startswith("documentation-policy-"):
+            from overnight_documentation import activate, disable, review
+            operator = Operator(args.operator)
+            if args.command == "documentation-policy-review":
+                json_output(review(store, operator))
+            elif args.command == "documentation-policy-activate":
+                json_output(activate(store, operator, args.sha256))
+            else:
+                json_output(disable(store))
+        elif args.command == "oscar-documentation":
+            from overnight_documentation import METHODS, request as documentation_request
+            operator = Operator(args.operator)
+            if not operator.oscar or operator.oscar.get("documentation_binding") != args.binding:
+                raise PolicyError("Documentation adapter binding unavailable")
+            # The private configuration is a binding-level audience assertion, not individual caller identity.
+            settings = read_object(Path(operator.oscar["settings"]), limit=8192)
+            if settings.get("documentation_binding") != args.binding or settings.get("state") != str(store.root):
+                raise PolicyError("Documentation adapter binding changed")
+            while line := sys.stdin.buffer.readline(32769):
+                if len(line) > 32768 or not line.endswith(b"\n"):
+                    return 1
+                ident = None
+                try:
+                    payload = json.loads(line, object_pairs_hook=unique_fields)
+                    keys(payload, ("id", "method", "params"))
+                    ident = payload["id"]
+                    if type(ident) is not int or payload["method"] not in METHODS:
+                        raise PolicyError("Unsupported documentation-only method")
+                    answer = documentation_request(store, operator, args.binding, payload["method"], payload["params"])
+                    print(json.dumps({"id": ident, "ok": True, "result": answer}, ensure_ascii=True), flush=True)
+                except (PolicyError, ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+                    print(json.dumps({"id": ident, "ok": False, "error": "Documentation request unavailable or outside reviewed authority"}), flush=True)
+            return 0
+        elif args.command.startswith("daytime-policy-"):
             from overnight_daytime_policy import activate, disable, policy_review, status
             operator = Operator(args.operator)
             if args.command == "daytime-policy-status":
@@ -608,7 +740,8 @@ def main():
                     require_daytime_launch(store, run)
                     confirm_local_operation("Resume approved daytime TEST run", args.run, run["scope_hash"])
                 store.control(args.run, "resume", {})
-            return launcher(store, args.run, background=args.background, caffeinate=args.caffeinate)
+            return launcher(store, args.run, background=args.background, caffeinate=args.caffeinate,
+                            resume=False)
         elif args.command == "oscar":
             return oscar(store, args.run, remote=args.remote, management_until=args.management_until,
                          management_from=args.management_from)

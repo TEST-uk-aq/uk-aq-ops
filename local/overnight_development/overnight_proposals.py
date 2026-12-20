@@ -171,11 +171,22 @@ def compile_manifest(config, catalogue, request, root, *, provisional=False, pre
     return validate_manifest(manifest, config, root, provisional=provisional)
 
 
-def save_proposal(store, config, catalogue, manifest, *, ident=None, preflight=None):
+def save_proposal(store, config, catalogue, manifest, *, ident=None, preflight=None, request_identity=None):
     capabilities = capability_fingerprint(config, catalogue, manifest)
     digest = fingerprint([config, manifest, capabilities])
     ident = ident or uuid4().hex
     with store.tx():
+        if request_identity is None and manifest.get("delegation_request_id"):
+            request_id = manifest["delegation_request_id"]
+            request_identity = (manifest["manager_client"], request_id, request_id)
+        if request_identity is not None:
+            client, request_id, request_digest = request_identity
+            existing = store.one("SELECT target,request_sha256 FROM queue_requests WHERE client=? AND request_id=?", client, request_id)
+            if existing:
+                if existing["request_sha256"] != request_digest:
+                    raise PolicyError("Initial request identity was reused with different content or scope")
+                return summary(store, existing["target"])
+            store.update("INSERT INTO queue_requests VALUES (?,?,?,?)", client, request_id, request_digest, ident)
         store.update("INSERT INTO proposals (id,created,config,manifest,capabilities,sha256) VALUES (?,?,?,?,?,?)",
                      ident, time.time(), canonical(config), canonical(manifest), capabilities, digest)
         if preflight is not None:
@@ -248,7 +259,7 @@ def summary(store, ident):
 def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=False, daytime_boundary=None,
               controller_locked=False):
     from overnight_remote import evidence_authority, require_authority
-    reservation = nullcontext() if controller_locked else lock(store.root / "controller.lock")
+    reservation = nullcontext() if controller_locked else lock(store.root / "controller.lock", shared=True)
     with reservation, lock(store.root / "proposals.lock"):
         row = store.one("SELECT * FROM proposals WHERE id=?", ident)
         if not row or row["run"] or row["sha256"] != digest:
