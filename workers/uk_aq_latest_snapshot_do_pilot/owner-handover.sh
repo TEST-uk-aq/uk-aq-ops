@@ -111,12 +111,16 @@ scheduler_state="$(gcloud scheduler jobs describe "$GCP_LATEST_SNAPSHOT_SCHEDULE
   --project "$GCP_PROJECT_ID" --location "$GCP_REGION" \
   --format='value(state)' 2>/dev/null)"
 workflow_owner="$(gh variable get UK_AQ_LATEST_SNAPSHOT_OWNER --repo "$owner_repo" --json value --jq .value 2>/dev/null)"
-if [[ -z "$cloud_revision" || -z "$scheduler_state" || ! "$workflow_owner" =~ ^(off|cloud-run)$ ]]; then
+if [[ -z "$cloud_revision" || -z "$scheduler_state" || ! "$workflow_owner" =~ ^(off|cloud-run|cloudflare)$ ]]; then
   echo 'Current owner, Cloud Run revision or scheduler state is unknown; no handover started.' >&2
   exit 1
 fi
-if [[ "$direction" == to-cloud-run && "$workflow_owner" != off ]]; then
-  echo 'Rollback requires the Cloud Run workflow owner already fenced off.' >&2
+if [[ "$direction" == to-cloud-run && "$workflow_owner" != off && "$workflow_owner" != cloudflare ]]; then
+  echo 'Rollback requires cloudflare ownership or off recovery state.' >&2
+  exit 1
+fi
+if [[ "$direction" == to-do && "$workflow_owner" == cloudflare ]]; then
+  echo 'Cloudflare is already the selected owner. Verify its deployed status; no handover started.' >&2
   exit 1
 fi
 echo "Preflight: Cloud Run revision=$cloud_revision, scheduler=$scheduler_state, workflow owner=$workflow_owner."
@@ -238,8 +242,16 @@ elif [[ "$direction" == to-do ]]; then
   wrangler deploy --config "$scratch/owner-active.toml" > /dev/null 2>&1 || {
     echo 'DO owner deployment failed; Cloud Run remains fenced and paused.' >&2; exit 1;
   }
+  # Record the selected owner only after the DO deployment succeeds.
+  if ! gh variable set UK_AQ_LATEST_SNAPSHOT_OWNER --body cloudflare --repo "$owner_repo" > /dev/null 2>&1; then
+    echo 'DO enabled, but recording cloudflare ownership failed. Cloud Run remains fenced and paused; verify DO settings before correcting the repository variable.' >&2
+    exit 1
+  fi
   echo 'DO owner enabled. Confirm fresh normal runs and authoritative R2 publication.'
 else
+  # No intended active owner during the drain. Cloud Run remains fenced.
+  gh variable set GCP_LATEST_SNAPSHOT_SCHEDULER_ENABLED --body false --repo "$owner_repo" > /dev/null 2>&1
+  gh variable set UK_AQ_LATEST_SNAPSHOT_OWNER --body off --repo "$owner_repo" > /dev/null 2>&1
   wrangler deploy --config "$scratch/owner-paused.toml" > /dev/null 2>&1 || {
     echo 'DO pause failed; do not enable Cloud Run.' >&2; exit 1;
   }
