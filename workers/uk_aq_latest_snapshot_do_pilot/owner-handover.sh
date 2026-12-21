@@ -10,10 +10,52 @@ fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/owner-target.sh"
 verify_owner_target
-for name in GCP_PROJECT_ID GCP_REGION GCP_LATEST_SNAPSHOT_SERVICE_NAME \
-  GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION \
-  CFLARE_R2_BUCKET UK_AQ_LATEST_SNAPSHOT_CORE_METADATA_PREFIX; do
+# Resolve the same environment-local settings and defaults as the Cloud Run workflow.
+# A failed repository lookup is not evidence that an override is absent.
+for name in GCP_PROJECT_ID GCP_REGION CFLARE_R2_BUCKET; do
   if [[ -z "${!name:-}" ]]; then echo "Missing $name" >&2; exit 2; fi
+done
+if ! repo_variable_names="$(gh variable list --repo "$owner_repo" --limit 1000 --json name --jq '.[].name' 2>/dev/null)"; then
+  echo 'Could not discover repository configuration; no handover started.' >&2
+  exit 2
+fi
+repo_setting() {
+  local name="$1" fallback="$2" configured=''
+  if grep -Fxq "$name" <<< "$repo_variable_names"; then
+    if ! configured="$(gh variable get "$name" --repo "$owner_repo" --json value --jq .value 2>/dev/null)"; then
+      echo "Could not read repository variable $name." >&2
+      return 2
+    fi
+  fi
+  printf '%s' "${configured:-$fallback}"
+}
+service="$(repo_setting GCP_LATEST_SNAPSHOT_SERVICE_NAME uk-aq-latest-snapshot-builder)"
+scheduler="$(repo_setting GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME uk-aq-latest-snapshot-every-minute)"
+subscription="$(repo_setting UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION uk-aq-latest-snapshot-sub)"
+if [[ "$subscription" != projects/* ]]; then
+  subscription="projects/$GCP_PROJECT_ID/subscriptions/$subscription"
+fi
+generation="$(repo_setting UK_AQ_R2_HISTORY_VERSION '')"
+if ! core_prefix="$(UK_AQ_R2_HISTORY_VERSION="$generation" node --input-type=module -e '
+  import { pathToFileURL } from "node:url";
+  const { resolveObservationHistoryGeneration } = await import(pathToFileURL(process.argv[1]).href);
+  process.stdout.write(resolveObservationHistoryGeneration(process.env).core_prefix);
+' "$here/../shared/uk_aq_observation_history_generation.mjs" 2>/dev/null)"; then
+  echo 'Missing or invalid repository observation history generation; no handover started.' >&2
+  exit 2
+fi
+# Do not silently replace a local target that disagrees with the deployment configuration.
+for pair in GCP_LATEST_SNAPSHOT_SERVICE_NAME:service \
+  GCP_LATEST_SNAPSHOT_SCHEDULER_JOB_NAME:scheduler \
+  UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION:subscription \
+  UK_AQ_LATEST_SNAPSHOT_CORE_METADATA_PREFIX:core_prefix; do
+  name="${pair%%:*}"
+  resolved="${pair#*:}"
+  if [[ -n "${!name:-}" && "${!name}" != "${!resolved}" ]]; then
+    echo "Local $name disagrees with the repository deployment configuration." >&2
+    exit 2
+  fi
+  export "$name=${!resolved}"
 done
 if [[ "$UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION" != "projects/$GCP_PROJECT_ID/subscriptions/"* ]]; then
   echo 'Active subscription must be a full path in the selected GCP project.' >&2
