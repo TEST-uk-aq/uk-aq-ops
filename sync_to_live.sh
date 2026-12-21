@@ -266,6 +266,9 @@ COMMON_EXCLUDES=(
   --exclude='*.pyc'
   --exclude='.pytest_cache/'
 
+  # Build output is generated locally and rebuilt by CI (e.g. media dist/).
+  --exclude='dist/'
+
   # TEST suites stay in TEST. This covers root and nested test directories,
   # plus the occasional test module stored beside production source.
   --exclude='tests/'
