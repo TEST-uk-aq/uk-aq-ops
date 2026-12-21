@@ -15,7 +15,7 @@ verify_owner_target
 for name in GCP_PROJECT_ID GCP_REGION CFLARE_R2_BUCKET; do
   if [[ -z "${!name:-}" ]]; then echo "Missing $name" >&2; exit 2; fi
 done
-if ! repo_variable_names="$(gh variable list --repo "$owner_repo" --limit 1000 --json name --jq '.[].name' 2>/dev/null)"; then
+if ! repo_variable_names="$(gh variable list --repo "$owner_repo" --json name --jq '.[].name' 2>/dev/null)"; then
   echo 'Could not discover repository configuration; no handover started.' >&2
   exit 2
 fi
