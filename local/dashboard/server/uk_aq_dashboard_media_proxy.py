@@ -15,10 +15,11 @@ import requests
 MAX_BODY_BYTES = 16 * 1024
 MAX_LOCAL_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
 MEDIA_TIMEOUT_SECONDS = 30
-BROWSER_IMAGE_CACHE_CONTROL = "private, max-age=604800, immutable"
 _ARTICLE_IMAGE_PATH = re.compile(r"^/api/media/articles/[1-9]\d*/image$")
 _ARTICLE_LOCAL_IMAGE_PATH = re.compile(r"^/api/media/articles/[1-9]\d*/local-image$")
-_LOCAL_IMAGE_VERSION = re.compile(r"^[a-f0-9]{64}$")
+_ARTICLE_IMAGE_SELECTION_UPLOAD_PATH = re.compile(
+    r"^/api/media/articles/[1-9]\d*/image-selection/upload$"
+)
 
 _ROUTES = (
     (re.compile(r"^/api/media/syndication$"), {"GET"}),
@@ -36,6 +37,7 @@ _ROUTES = (
     (re.compile(r"^/api/media/articles/[1-9]\d*$"), {"GET"}),
     (re.compile(r"^/api/media/articles/[1-9]\d*/image$"), {"GET"}),
     (_ARTICLE_LOCAL_IMAGE_PATH, {"PUT", "DELETE"}),
+    (_ARTICLE_IMAGE_SELECTION_UPLOAD_PATH, {"PUT"}),
     (re.compile(r"^/api/media/articles/[1-9]\d*/publish$"), {"POST"}),
     (re.compile(r"^/api/media/articles/[1-9]\d*/(?:approve|reject|hide|unhide)$"), {"POST"}),
     (re.compile(r"^/api/media/articles/[1-9]\d*/author$"), {"PUT"}),
@@ -132,11 +134,11 @@ def proxy_media_request(handler: Any, method: str) -> None:
     except ValueError:
         _send_json(handler, HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
         return
-    max_body_bytes = (
-        MAX_LOCAL_IMAGE_UPLOAD_BYTES
-        if method == "PUT" and _ARTICLE_LOCAL_IMAGE_PATH.fullmatch(parsed.path)
-        else MAX_BODY_BYTES
+    is_image_upload = method == "PUT" and any(
+        pattern.fullmatch(parsed.path)
+        for pattern in (_ARTICLE_LOCAL_IMAGE_PATH, _ARTICLE_IMAGE_SELECTION_UPLOAD_PATH)
     )
+    max_body_bytes = MAX_LOCAL_IMAGE_UPLOAD_BYTES if is_image_upload else MAX_BODY_BYTES
     if content_length < 0 or content_length > max_body_bytes:
         _send_json(handler, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Media request body is too large")
         return
@@ -150,18 +152,8 @@ def proxy_media_request(handler: Any, method: str) -> None:
         "/api/media/articles/bulk-publish": "/articles/bulk/publish",
     }
     upstream_path = explicit_paths.get(parsed.path, parsed.path.removeprefix("/api/media"))
-    query_items = parse_qsl(parsed.query, keep_blank_values=True)
-    image_version = next((value.strip() for name, value in query_items if name == "v" and value.strip()), "")
-    has_image_version = method == "GET" and bool(image_version) and bool(
-        _ARTICLE_IMAGE_PATH.fullmatch(parsed.path)
-    )
-    is_versioned_remote_image = has_image_version and not _LOCAL_IMAGE_VERSION.fullmatch(
-        image_version
-    )
-    upstream_query = urlencode(
-        [(name, value) for name, value in query_items if not (has_image_version and name == "v")],
-        doseq=True,
-    )
+    # Pass the requested version to Media and recheck authority on each read.
+    upstream_query = urlencode(parse_qsl(parsed.query, keep_blank_values=True), doseq=True)
     target = f"{base_url}/admin{upstream_path}"
     if upstream_query:
         target = f"{target}?{upstream_query}"
@@ -169,6 +161,7 @@ def proxy_media_request(handler: Any, method: str) -> None:
     content_type = handler.headers.get("Content-Type")
     idempotency_key = handler.headers.get("Idempotency-Key")
     article_revision = handler.headers.get("If-Match")
+    image_selection = handler.headers.get("X-Media-Image-Selection")
     if content_type:
         headers["Content-Type"] = content_type
     if idempotency_key:
@@ -177,6 +170,8 @@ def proxy_media_request(handler: Any, method: str) -> None:
         headers["Content-Length"] = str(content_length)
     if article_revision:
         headers["If-Match"] = article_revision
+    if image_selection:
+        headers["X-Media-Image-Selection"] = image_selection
 
     try:
         upstream = requests.request(
@@ -201,17 +196,7 @@ def proxy_media_request(handler: Any, method: str) -> None:
             value = "nosniff" if name == "X-Content-Type-Options" else upstream.headers.get(name)
             if value:
                 handler.send_header(name, value)
-        response_content_type = str(upstream.headers.get("Content-Type") or "").lower()
-        upstream_no_store = "no-store" in str(
-            upstream.headers.get("Cache-Control") or ""
-        ).lower()
-        cache_control = BROWSER_IMAGE_CACHE_CONTROL if (
-            is_versioned_remote_image
-            and 200 <= upstream.status_code < 300
-            and response_content_type.startswith("image/")
-            and not upstream_no_store
-        ) else "no-store"
-        handler.send_header("Cache-Control", cache_control)
+        handler.send_header("Cache-Control", "no-store")
         handler.end_headers()
         for chunk in upstream.iter_content(chunk_size=64 * 1024):
             if chunk:

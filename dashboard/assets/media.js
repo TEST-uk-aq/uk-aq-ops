@@ -211,7 +211,9 @@
 
   async function binaryRequest(path, options) {
     const headers = new Headers(options.headers || {});
-    if (options.idempotent) headers.set("Idempotency-Key", idempotencyKey(options.idempotent));
+    if (options.idempotencyKey || options.idempotent) {
+      headers.set("Idempotency-Key", options.idempotencyKey || idempotencyKey(options.idempotent));
+    }
     if (options.revision !== undefined) headers.set("If-Match", String(options.revision));
     let response;
     try {
@@ -275,16 +277,33 @@
   }
 
   function articleImageState(article) {
+    if (!article.image_selection && article.selected_image_type) article = { ...article, image_selection: { type: article.selected_image_type } };
+    if (article.image_selection?.type === "domain_blocked") return ["unavailable", "Image delivery is blocked by the current domain policy"];
+    if (article.image_selection?.type === "identity_invalidated") return ["unavailable", "Image rights require revalidation for the current publisher identity"];
+    if (article.image_selection?.type === "protected_clear") {
+      return ["unavailable", "Operator cleared and protected"];
+    }
+    if (article.image_selection?.type === "publisher_upload") {
+      return article.admin_preview_image_path ? ["retained", "Selected retained image eligible"]
+        : ["unavailable", "Selected copy is not eligible for delivery"];
+    }
+    if (article.image_selection?.type === "independent_upload") {
+      return article.admin_preview_image_path ? ["retained", "Independent image eligible"]
+        : ["unavailable", "Independent image is restricted"];
+    }
+    if (article.legacy_image_domain_blocked) return ["unavailable", "Publisher image is blocked by the current domain policy"];
+    if (article.admission_hold || article.source_retired_at) return ["unavailable", "Image delivery is restricted by publisher admission or retirement"];
     if (article.image_policy === "local_copy_permitted" &&
         article.source_image_policy === "local_copy_permitted") {
       return article.local_image?.exists || article.local_image_exists
-        ? ["retained", "Retained local copy"]
+        ? article.admin_preview_image_path ? ["retained", "Retained local copy eligible"] : ["unavailable", "Retained copy is restricted"]
         : ["unavailable", article.og_image_url ? "Retained image bytes missing" : "Publisher image URL missing"];
     }
     if (article.image_policy === "remote_preview" &&
         article.source_image_policy === "remote_preview" && article.og_image_url) {
-      return ["remote", "Publisher remote preview"];
+      return article.admin_preview_image_path ? ["remote", "Publisher remote preview eligible"] : ["unavailable", "Publisher preview is restricted"];
     }
+    if (article.admin_preview_image_path) return ["remote", "Permitted source presentation image"];
     return ["unavailable", article.image_policy === "remote_preview" && article.source_image_policy === "remote_preview"
       ? "Publisher image URL missing" : "Image delivery is restricted by policy"];
   }
@@ -300,6 +319,13 @@
       metadata_identity_unusable: "Media could not verify some publisher URL declarations. Only independently supported fields are shown.",
       metadata_identity_slash_verified: "The publisher’s trailing-slash URL was verified as the same article.",
       preview_image_metadata_missing: "The bounded publisher response did not supply an image URL.",
+      optional_image_deferred: "Publisher image enrichment is deferred. Verified metadata is shown where available. Add missing fields or use Reload metadata after saving.",
+      image_destination_unverified: "The Worker cannot verify the public network destination of this newly encountered host.",
+      unknown_preview_image_host: "The publisher image host is not yet recognised.",
+      use_article_image_editor: "Use the article Image editor to select or clear the image with current provenance and rights.",
+      identity_revalidation_required: "The article or publisher identity changed. Revalidate the image and rights before use.",
+      independent_image_origin_reference_required: "Enter a source and licence reference.",
+      publisher_image_origin_reference_required: "Enter the asset URL or describe its origin.",
       invalid_preview_image_url: "The publisher supplied an invalid or unsupported image URL.",
       invalid_preview_image_host: "The image host is outside this publisher’s permitted image sources.",
       invalid_preview_image_path: "The image URL is outside a recognized publisher image namespace.",
@@ -351,6 +377,17 @@
       publisher_image_manually_protected: "The operator’s image selection or clear is protected from metadata reload and repair.",
       publisher_retry_cooldown: "A publisher cooldown is active. Try again after the reported retry time.",
       local_copy_not_permitted: "Record local-copy permission on both the source and the article before retaining an image.",
+      image_policy_blocked: "An independent image cannot be selected while either image policy is blocked.",
+      manual_image_not_permitted: "Manual image upload is not available for this publisher.",
+      independent_image_rights_basis_required: "Enter the independent image rights basis.",
+      independent_image_origin_required: "Choose whether the independent image is owned or licensed.",
+      independent_image_credit_required: "Enter the credit or attribution required by the grant.",
+      independent_image_credit_decision_required: "Choose Yes or No for the attribution requirement.",
+      stale_image_version: "This preview version is obsolete. Refresh the article to view the current image.",
+      public_image_attribution_unavailable: "Public website delivery is unavailable when the grant requires attribution.",
+      invalid_image_content_type: "Choose a JPEG, PNG or WebP image file.",
+      image_signature_mismatch: "The file contents do not match its declared JPEG, PNG or WebP type.",
+      image_too_large: "The image exceeds the 5 MiB maximum.",
       local_copy_image_identity_missing: "Reload metadata or confirm a publisher image URL before uploading a retained copy.",
       article_revision_changed: "The article changed. Reopen its detail and review the current values.",
     };
@@ -377,7 +414,7 @@
 
   function metadataDiagnostics(data) {
     const metadata = data.metadata || {};
-    const retryAt = metadata.retry?.notBefore || metadata.retry?.not_before;
+    const retryAt = data.metadata_retry?.not_before || metadata.retry?.notBefore || metadata.retry?.not_before;
     return [
       metadataReason(data.metadata_error || metadata.image_error || data.reason),
       metadataReason(metadata.identity_diagnostic),
@@ -1854,7 +1891,7 @@
       const configuredPublisherHint = isSubstack && metadata.publisher_attribution_source === "configured_source"
         ? String(metadata.publisher || data.source?.configured_name_hint || "") :
           isSubstack ? String(data.source?.configured_name_hint || "") : "";
-      const publicationName = isSubstack ? verifiedPublisher : data.source?.name || "";
+      const publicationName = isSubstack ? verifiedPublisher : metadata.publisher || data.source?.name || "";
       const publicationLabel = data.source?.is_substack_publication ? "Publication name" : "Publication";
       const publicationHelp = isSubstack && verifiedPublisher
           ? '<p class="media-subtext">Publication name verified from the public article metadata. If you replace it, confirm the name you independently verified.</p>'
@@ -1862,7 +1899,11 @@
             ? `<p class="media-subtext">The public article page did not verify a publication name. Enter the name you independently verified and confirm it below.${configuredPublisherHint ? " Configured source hint (not verified by this article page): " + esc(configuredPublisherHint) + "." : ""}</p>`
             : "";
       const showApproved = data.can_add_approved === true;
-      result.innerHTML = `${admissionNotice ? message(admissionNotice, "success") : ""}${message("Review the available metadata and supply any missing fields.", "success")}${metadataDiagnostics(data)}
+      const optionalMetadataNotice = data.metadata_error === "optional_image_deferred"
+        ? message(metadataReason(data.metadata_error)) : "";
+      const metadataDiagnosticHtml = data.metadata_error === "optional_image_deferred"
+        ? metadataDiagnostics({ ...data, metadata_error: null }) : metadataDiagnostics(data);
+      result.innerHTML = `${admissionNotice ? message(admissionNotice, "success") : ""}${message("Review the available metadata and supply any missing fields.", "success")}${optionalMetadataNotice}${metadataDiagnosticHtml}
         <form class="media-inline-form" data-add-manual data-verified-publisher="${esc(verifiedPublisher)}">
           <input type="hidden" name="url" value="${esc(data.original_url ?? submittedUrl)}">
           <div class="media-manual-fields">
@@ -2547,7 +2588,8 @@
 
   function remoteImageAcquisitionLabel(selection) {
     return ({ operator_confirmed_publisher_url: "Operator image identity confirmed", protected_clear: "Operator cleared and protected",
-      automatic_selection_restored: "Automatic selection restored", publisher_metadata: "Publisher metadata" })[selection] || selection || "Publisher metadata";
+      automatic_selection_restored: "Automatic selection restored", publisher_metadata: "Publisher metadata",
+      publisher_upload: "Publisher image copy uploaded", independent_upload: "Independent image with rights record" })[selection] || selection || "Publisher metadata";
   }
 
   function remoteImageValidationLabel(validation) {
@@ -2558,37 +2600,45 @@
   }
 
   function remoteImageControlsHtml(article) {
-    if (article.image_policy !== "remote_preview" || article.source_image_policy !== "remote_preview" ||
-        article.source_key === "the-guardian") return "";
     const selection = article.publisher_image_selection || {};
     const currentUrl = article.og_image_url;
+    const localCopy = article.image_policy === "local_copy_permitted" &&
+      article.source_image_policy === "local_copy_permitted";
+    const remotePreview = article.image_policy === "remote_preview" &&
+      article.source_image_policy === "remote_preview";
+    const restricted = article.source_key === "the-guardian" || article.source_retired_at || article.admission_hold;
+    const manualSelectionAllowed = !restricted && (localCopy || remotePreview);
     const current = currentUrl
       ? `<a href="${esc(currentUrl)}" target="_blank" rel="noopener noreferrer">${esc(currentUrl)}</a>` : "No image URL selected.";
-    const restore = selection.protected
+    const hasSelectedUpload = article.image_selection && article.image_selection.type !== "protected_clear";
+    const restore = selection.protected && !article.source_retired_at && !article.admission_hold
       ? `<button type="button" class="media-button" data-restore-automatic-image>Restore automatic selection</button>` : "";
-    const clear = currentUrl || !selection.protected
+    const clear = !article.source_retired_at && !article.admission_hold && (article.source_key !== "the-guardian" || selection.protected) && (currentUrl || hasSelectedUpload || !selection.protected)
       ? `<button type="button" class="media-button media-button--danger" data-clear-publisher-image>Clear and protect</button>` : "";
-    return `<section><h4>Remote image</h4>
+    return `<section><h4>Image</h4>
       <dl><dt>Current URL</dt><dd class="media-image-url">${current}</dd>
         <dt>Hostname</dt><dd>${esc(selection.current_host || "—")}</dd>
         <dt>Provenance</dt><dd>${esc(remoteImageAcquisitionLabel(selection.acquisition))}</dd>
         <dt>Validation</dt><dd>${esc(remoteImageValidationLabel(selection.validation))}</dd>
         ${selection.protection_action ? `<dt>Protection action</dt><dd>${esc(remoteImageAcquisitionLabel(selection.protection_action))}</dd>` : ""}
         <dt>Protection</dt><dd>${selection.protected ? "Protected from automatic metadata selection" : "Automatic selection allowed"}</dd></dl>
-      <form class="media-inline-form" data-remote-image-selection>
+      ${manualSelectionAllowed ? `<form class="media-inline-form" data-remote-image-selection>
         <label class="media-field media-field--grow"><span>Publisher image URL</span><input name="publisher_image_url" type="url" maxlength="2048" placeholder="https://" required></label>
         <label class="media-toggle"><input type="checkbox" name="confirm_article_image_and_rights" required>
-          <span>I confirm this image belongs to this exact article and its recorded permission permits this remote preview.</span></label>
+          <span>I confirm this URL is the exact publisher asset for this article and that the selected policy permits the image use.</span></label>
         <button type="submit" class="media-button media-button--primary">Validate &amp; preview</button>
-      </form>
+      </form>` : `<p>Publisher URL selection is unavailable under the current publisher restrictions, admission state or image policy.</p>`}
       <div data-remote-image-message aria-live="polite"></div>
       <div class="media-actions">${clear}${restore}</div>
-      <p class="media-subtext">Saving a choice protects it from metadata reload and repair. Restore automatic selection clears that choice and queues one image-only recovery.</p>
+      <p class="media-subtext">Saving a publisher URL protects it from metadata reload and repair. Restore automatic selection clears the saved choice and queues recovery where eligible.</p>
       <div data-remote-image-state-message aria-live="polite"></div>
     </section>`;
   }
 
   function revokeRemoteImagePreview(dialog) {
+    for (const preview of dialog.querySelectorAll("[data-upload-preview][src]")) {
+      URL.revokeObjectURL(preview.src); preview.removeAttribute("src");
+    }
     const form = dialog.querySelector("[data-remote-image-selection]");
     const objectUrl = form?.dataset.previewObjectUrl;
     if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -2606,26 +2656,56 @@
     return `<section class="media-possible-duplicate-detail"><h4>Possible duplicate ${stateLabel}</h4><p>${esc(possibleDuplicateReasonLabel(possibleDuplicate.reason_code))}</p><dl><dt>Candidate title</dt><dd>${esc(candidate.title || "—")}</dd><dt>Candidate URL</dt><dd>${candidate.canonical_url ? `<a href="${esc(candidate.canonical_url)}" target="_blank" rel="noopener noreferrer">${esc(candidate.canonical_url)} ↗</a>` : "—"}</dd><dt>Candidate status</dt><dd>${esc(STATUS_LABELS[candidate.status] || candidate.status || "—")}</dd><dt>Candidate published</dt><dd>${esc(formatPublishedDateTime(candidate.published_at))}</dd><dt>Candidate author</dt><dd>${esc(candidate.author || "—")}</dd></dl>${possibleDuplicate.active ? `<p class="media-subtext">Automatic approval is held. Approve or reject only through the normal Article Status control after review; social posting remains an explicit manual choice.</p>` : resolution}</section>`;
   }
 
-  function localImageControlsHtml(article, imageState) {
-    if (article.image_policy !== "local_copy_permitted" || article.source_image_policy !== "local_copy_permitted") return "";
+  function localImageControlsHtml(article) {
+    const uploadRestricted = article.source_key === "the-guardian" || article.source_retired_at || article.admission_hold;
+    const publisherCopyAllowed = !uploadRestricted && article.image_policy === "local_copy_permitted" &&
+      article.source_image_policy === "local_copy_permitted";
+    const independentAllowed = !uploadRestricted && article.image_policy !== "blocked" &&
+      article.source_image_policy !== "blocked";
     const retained = article.local_image;
-    return `<section><h4>Retained local image</h4>
-      <p class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</p>
-      ${retained?.exists ? `<dl class="media-local-image-meta"><dt>Type</dt><dd>${esc(retained.content_type)}</dd><dt>Size</dt><dd>${esc(Number(retained.byte_size || 0).toLocaleString("en-GB"))} bytes</dd><dt>Stored</dt><dd>${esc(formatUtcDateTime(retained.stored_at))}</dd><dt>Acquisition</dt><dd>${esc(retained.acquisition_method)}</dd></dl>` : ""}
-      ${article.og_image_url ? `<form class="media-inline-form" data-local-image-upload>
-        <label class="media-field media-field--grow"><span>${retained?.exists ? "Replacement image" : "Image file"}</span><input name="image" type="file" accept="image/jpeg,image/png,image/webp" required></label>
-        <button type="submit" class="media-button media-button--primary">${retained?.exists ? "Replace retained image" : "Upload retained image"}</button>
-        ${retained?.exists ? '<button type="button" class="media-button media-button--danger" data-remove-local-image>Remove retained image</button>' : ""}
-      </form><p class="media-subtext">JPEG, PNG or WebP · maximum 5 MiB</p>`
-      : '<p>Reload metadata to find the publisher’s image URL before uploading a copy.</p>'}
-      <details><summary>${article.og_image_url ? "Replace publisher image URL" : "Enter publisher image URL"}</summary>
-        <form class="media-inline-form" data-operator-image-identity>
-          <label class="media-field media-field--grow"><span>Original publisher image URL</span><input type="url" name="publisher_image_url" maxlength="2048" placeholder="https://" required></label>
-          <label class="media-toggle"><input type="checkbox" name="confirm_article_image_and_rights" required> <span>I confirm that this is the original image for this exact article and the recorded rights cover keeping a copy.</span></label>
-          <button type="submit" class="media-button">Preview publisher image URL</button>
-        </form><div data-operator-image-message aria-live="polite"></div>
-      </details>
-      <div data-local-image-message aria-live="polite"></div>
+    const selected = article.image_selection || null;
+    const selectedSummary = selected?.type
+      ? `<p><strong>${esc(selected.type.replaceAll("_", " "))}</strong>${selected.content_type ? ` · ${esc(selected.content_type)}` : ""}${selected.byte_size ? ` · ${esc(Number(selected.byte_size).toLocaleString("en-GB"))} bytes` : ""}${selected.source_image_url ? ` · ${esc(selected.source_image_url)}` : ""}${selected.selected_at ? ` · selected ${esc(formatUtcDateTime(selected.selected_at))}` : ""}</p>`
+      : '<p>No operator-uploaded image is selected.</p>';
+    const rights = selected?.rights || {};
+    const originalType = selected?.original_type || selected?.type;
+    const historical = ["domain_blocked", "identity_invalidated"].includes(selected?.type);
+    const historicalNotice = historical
+      ? `<p><strong>Historical selection evidence</strong> — ${esc(originalType?.replaceAll("_", " ") || "Uploaded image")}. Delivery is currently unavailable; review and explicitly revalidate rights to select an eligible image.</p><dl><dt>Recorded article</dt><dd>${esc(selected.provenance?.article || "—")}</dd><dt>Recorded publisher</dt><dd>${esc(selected.provenance?.publisher || "—")}</dd><dt>Recorded source</dt><dd>${esc(selected.provenance?.source_key || "—")}</dd></dl>`
+      : "";
+    const rightsSummary = originalType === "publisher_upload"
+      ? `<p>Modified: ${selected.provenance?.modified === true ? "Yes" : selected.provenance?.modified === false ? "No" : "Not recorded"} · Origin: ${esc(selected.provenance?.origin_reference || selected.source_image_url || "—")}</p>`
+      : originalType === "independent_upload"
+      ? `<dl class="media-local-image-meta"><dt>Rights basis</dt><dd>${esc(rights.basis || "—")}</dd><dt>Origin</dt><dd>${esc(rights.origin_type || "—")}${rights.origin_reference ? ` · ${esc(rights.origin_reference)}` : ""}</dd><dt>Credit</dt><dd>${rights.credit ? esc(rights.credit) : rights.credit_required === true ? "Required" : rights.credit_required === false ? "Not required" : "Not recorded"}</dd><dt>Modified</dt><dd>${rights.modified === true ? "Yes" : rights.modified === false ? "No" : "Not recorded"}</dd><dt>Public website</dt><dd>${rights.permitted_uses?.public_website ? rights.credit_required === false ? "Permitted by recorded grant" : "Licensed; public delivery unavailable until attribution is resolved" : "Dashboard only"}</dd><dt>Social and email</dt><dd>Not granted</dd></dl>` : "";
+    return `<section><h4>Uploaded image</h4>${selectedSummary}${historicalNotice}${rightsSummary}
+      ${!publisherCopyAllowed ? "<p>Publisher upload requires matching local-copy permissions and eligible publisher status.</p>" : ""}
+      ${!independentAllowed ? "<p>Independent uploads are unavailable under the current publisher restrictions, admission state or image policy.</p>" : ""}
+      ${publisherCopyAllowed ? `<form class="media-inline-form" data-publisher-image-upload>
+        <label class="media-field media-field--grow"><span>Publisher image file</span><input name="image" type="file" accept="image/jpeg,image/png,image/webp" required></label>
+        <img data-upload-preview class="media-remote-image-preview" alt="Candidate image" hidden>
+        <label class="media-field media-field--grow"><span>Publisher asset URL (optional)</span><input name="source_image_url" type="url" maxlength="2048" placeholder="https://"></label>
+        <label class="media-field media-field--grow"><span>Asset origin (required if URL unknown)</span><input name="origin_reference" maxlength="1000"></label>
+        <label class="media-toggle"><input name="modified" type="checkbox"><span>Image was cropped or modified and permission covers these changes.</span></label>
+        <label class="media-toggle"><input name="confirm_article_image_and_rights" type="checkbox" required><span>I confirm the file is an image for this exact article and the source and article permissions allow a retained copy.</span></label>
+        <button type="submit" class="media-button media-button--primary">${selected?.type === "publisher_upload" ? "Replace publisher image copy" : "Upload publisher image copy"}</button>
+      </form><p class="media-subtext">JPEG, PNG or WebP · maximum 5 MiB. An image URL is optional, so upload works when the publisher provides no OG image.</p>` : ""}
+      ${independentAllowed ? `<details><summary>Upload an independently owned or licensed image</summary>
+        <form class="media-inline-form" data-independent-image-upload>
+          <label class="media-field media-field--grow"><span>Image file</span><input name="image" type="file" accept="image/jpeg,image/png,image/webp" required></label>
+          <img data-upload-preview class="media-remote-image-preview" alt="Candidate image" hidden>
+          <label class="media-field media-field--grow"><span>Rights basis</span><input name="rights_basis" maxlength="1000" required placeholder="Ownership, licence or permission record"></label>
+          <label class="media-field"><span>Origin / ownership</span><select name="origin_type" required><option value="">Choose…</option><option value="owned">Owned</option><option value="licensed">Licensed</option></select></label>
+          <label class="media-field media-field--grow"><span>Source / licence reference (required for licensed images)</span><input name="origin_reference" maxlength="1000"></label>
+          <label class="media-field"><span>Attribution required?</span><select name="credit_required" required><option value="">Choose Yes or No</option><option value="yes">Yes</option><option value="no">No</option></select></label>
+          <label class="media-field media-field--grow"><span>Credit / attribution</span><input name="credit" maxlength="500"></label>
+          <label class="media-toggle"><input name="modified" type="checkbox"><span>This file was cropped, edited or otherwise modified and the grant covers the changes</span></label>
+          <label class="media-toggle"><input name="public_website_use" type="checkbox"><span>The grant explicitly permits public UK AQ website display</span></label>
+          <label class="media-toggle"><input name="confirm_article_image_and_rights" type="checkbox" required><span>I confirm this is an independent image grant for this article; it does not grant social or email use.</span></label>
+          <button type="submit" class="media-button media-button--primary">${selected?.type === "independent_upload" ? "Replace independent image" : "Upload independent image"}</button>
+        </form><p class="media-subtext">JPEG, PNG or WebP · maximum 5 MiB. Public website delivery remains off unless explicitly selected; social and email use are never enabled here.</p>
+      </details>` : ""}
+      ${retained?.exists ? `<div class="media-local-image-meta"><p>Legacy retained publisher copy: ${esc(retained.content_type)} · ${esc(Number(retained.byte_size || 0).toLocaleString("en-GB"))} bytes · ${esc(formatUtcDateTime(retained.stored_at))}</p><button type="button" class="media-button media-button--danger" data-remove-local-image>Clear and protect image</button></div>` : ""}
+      <div data-image-selection-message aria-live="polite"></div>
     </section>`;
   }
 
@@ -2633,6 +2713,7 @@
     const sequence = ++articleDetailSequence;
     clearBulkSocialSelection();
     const dialog = detailDialog();
+    revokeRemoteImagePreview(dialog);
     dialog.innerHTML = `<div class="media-detail__inner"><div class="media-detail__header"><h3 id="media-article-detail-title">Loading article…</h3><button type="button" class="media-button" data-close-detail>Close</button></div></div>`;
     const loadingClose = dialog.querySelector("[data-close-detail]");
     loadingClose.addEventListener("click", () => dialog.close());
@@ -2650,7 +2731,7 @@
       const imageUrl = articleImageUrl(article);
       const imageState = articleImageState(article);
       const remoteImageControls = remoteImageControlsHtml(article);
-      const localImageControls = localImageControlsHtml(article, imageState);
+      const localImageControls = localImageControlsHtml(article);
       const restoreCloseFocus = document.activeElement === loadingClose;
       dialog.innerHTML = `<div class="media-detail__inner"><div class="media-detail__header"><div><h3 id="media-article-detail-title">${esc(article.display_title || article.title)}</h3><p>${esc(article.publisher)} · ${esc(STATUS_LABELS[article.status] || article.status)}</p></div><button type="button" class="media-button" data-close-detail>Close</button></div>${notice ? message(notice, refreshedDetail && article.admission_hold ? "" : "success") : ""}
         <div class="media-detail__grid"><div>${article.admin_preview_image_path && imageUrl ? `<img class="media-detail__preview" src="${esc(imageUrl)}" alt="">` : `<div class="media-thumb-fallback media-detail__preview">No permitted preview</div>`}<span class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</span></div>
@@ -2751,7 +2832,7 @@
       });
       dialog.querySelector("[data-operator-image-identity]")?.addEventListener("submit", event => {
         event.preventDefault();
-        void previewOperatorImageIdentity(id, event.currentTarget, dialog);
+        void previewOperatorImageIdentity(id, event.currentTarget, article, dialog);
       });
       dialog.querySelector("[data-article-image-policy]")?.addEventListener("submit", event => {
         event.preventDefault(); void saveArticleImagePolicy(id, article, event.currentTarget, dialog);
@@ -2759,18 +2840,68 @@
       dialog.querySelector("[data-local-image-upload]")?.addEventListener("submit", event => {
         event.preventDefault(); void uploadLocalImage(id, article, event.currentTarget, dialog);
       });
-      dialog.querySelector("[data-remove-local-image]")?.addEventListener("click", () => {
-        if (window.confirm("Remove this article’s retained local image? The publisher image provenance will be preserved.")) {
-          void removeLocalImage(id, article, dialog);
-        }
+      for (const form of dialog.querySelectorAll("[data-publisher-image-upload], [data-independent-image-upload]")) {
+        const input = form.elements.image;
+        const preview = form.querySelector("[data-upload-preview]");
+        const save = form.querySelector("button[type='submit']");
+        save.disabled = true;
+        input.addEventListener("change", async () => {
+          if (preview.hasAttribute("src")) URL.revokeObjectURL(preview.src);
+          preview.removeAttribute("src"); preview.hidden = true; save.disabled = true;
+          const file = input.files?.[0];
+          const feedback = dialog.querySelector("[data-image-selection-message]");
+          if (!file) { feedback.innerHTML = message("Choose an image file to preview."); return; }
+          if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+            feedback.innerHTML = message("Unsupported file type. Choose a JPEG, PNG or WebP image.", "error"); return;
+          }
+          if (!file.size || file.size > 5 * 1024 * 1024) {
+            feedback.innerHTML = message(file.size ? "The image exceeds 5 MiB. Choose a smaller image." : "The selected file is empty.", "error"); return;
+          }
+          feedback.innerHTML = message("Decoding candidate image…");
+          const candidate = URL.createObjectURL(file);
+          try {
+            await decodeRemotePreview(candidate);
+            if (input.files?.[0] !== file || !form.isConnected) return;
+            preview.src = candidate; preview.hidden = false; save.disabled = false;
+            feedback.innerHTML = message("Candidate preview ready. Review the image and rights before saving.");
+          } catch { if (input.files?.[0] === file && form.isConnected) feedback.innerHTML = message("The browser could not decode this image. Choose a valid JPEG, PNG or WebP file.", "error"); }
+          finally { if (preview.src !== candidate) URL.revokeObjectURL(candidate); }
+        });
+      }
+      dialog.querySelector("[data-publisher-image-upload]")?.addEventListener("submit", event => {
+        event.preventDefault(); void uploadArticleImageSelection(id, article, event.currentTarget, dialog, "publisher_upload");
       });
-      dialog.querySelector(".media-detail__preview[src]")?.addEventListener("error", event => {
-        event.currentTarget.outerHTML = `<div class="media-thumb-fallback media-detail__preview">Image unavailable</div>`;
-        if (article.local_image?.exists) {
-          const status = dialog.querySelector("[data-local-image-message]");
-          if (status) status.innerHTML = message("Media could not load the retained bytes. Recheck availability or upload a replacement.", "error");
+      dialog.querySelector("[data-independent-image-upload]")?.addEventListener("submit", event => {
+        event.preventDefault(); void uploadArticleImageSelection(id, article, event.currentTarget, dialog, "independent_upload");
+      });
+      dialog.querySelector("[data-independent-image-upload] [name='credit_required']")?.addEventListener("change", event => {
+        const form = event.currentTarget.form;
+        const credit = form?.elements.credit;
+        if (credit) credit.required = event.currentTarget.value === "yes";
+      });
+      dialog.querySelector("[data-remove-local-image]")?.addEventListener("click", () => {
+        void clearPublisherImage(id, article, dialog);
+      });
+      const currentPreview = dialog.querySelector(".media-detail__preview[src]");
+      if (currentPreview) {
+        const stateLabel = currentPreview.parentElement?.querySelector(".media-image-state");
+        const markRendered = () => {
+          if (stateLabel) stateLabel.textContent = imageState[1] + " · rendered";
+        };
+        const markUnavailable = () => {
+          currentPreview.outerHTML = `<div class="media-thumb-fallback media-detail__preview">Image unavailable</div>`;
+          if (stateLabel) stateLabel.textContent = "Eligible selection · binary delivery unavailable";
+          if (article.local_image?.exists || article.image_selection?.content_sha256) {
+            const status = dialog.querySelector("[data-image-selection-message]");
+            if (status) status.innerHTML = message("Media could not load the retained bytes. The current selection is still recorded. Recheck availability or upload a replacement.", "error");
+          }
+        };
+        currentPreview.addEventListener("load", markRendered, { once: true });
+        currentPreview.addEventListener("error", markUnavailable, { once: true });
+        if (currentPreview.complete) {
+          if (currentPreview.naturalWidth) markRendered(); else markUnavailable();
         }
-      }, { once: true });
+      }
     } catch (error) {
       if (!dialog.open || sequence !== articleDetailSequence) return;
       dialog.innerHTML = `<div class="media-detail__inner"><h3 id="media-article-detail-title">Article details unavailable</h3>${message(error.message, "error")}<button type="button" class="media-button" data-close-detail>Close</button></div>`;
@@ -2843,6 +2974,94 @@
     } catch (error) { button.disabled = false; output.innerHTML = message(metadataReason(error.message), "error"); }
   }
 
+  async function uploadArticleImageSelection(id, article, form, dialog, selectionType) {
+    const output = dialog.querySelector("[data-image-selection-message]");
+    const values = new FormData(form);
+    const file = values.get("image");
+    if (!(file instanceof File) || !file.size) {
+      output.innerHTML = message("Choose an image file.", "error"); return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      output.innerHTML = message("The image exceeds the 5 MiB maximum.", "error"); return;
+    }
+    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+      output.innerHTML = message("Choose a JPEG, PNG or WebP image.", "error"); return;
+    }
+    if (values.get("confirm_article_image_and_rights") !== "on") {
+      output.innerHTML = message("Confirm the article identity and applicable image rights before uploading.", "error"); return;
+    }
+    if (selectionType === "independent_upload" && !["yes", "no"].includes(values.get("credit_required"))) {
+      output.innerHTML = message("Choose Yes or No for the attribution requirement.", "error"); return;
+    }
+    const metadata = {
+      selection_type: selectionType,
+      confirm_article_image_and_rights: true,
+      ...(selectionType === "publisher_upload" ? {
+        source_image_url: String(values.get("source_image_url") || "").trim() || null,
+        origin_reference: String(values.get("origin_reference") || "").trim() || undefined,
+        modified: values.get("modified") === "on",
+      } : {
+        rights_basis: String(values.get("rights_basis") || "").trim(),
+        origin_type: String(values.get("origin_type") || ""),
+        origin_reference: String(values.get("origin_reference") || "").trim() || undefined,
+        credit_required: values.get("credit_required") === "yes",
+        credit: String(values.get("credit") || "").trim() || undefined,
+        modified: values.get("modified") === "on",
+        public_website_use: values.get("public_website_use") === "on",
+      }),
+    };
+    if (selectionType === "publisher_upload" && !metadata.source_image_url && !metadata.origin_reference) {
+      output.innerHTML = message("Provide the original URL or describe the publisher file provenance.", "error"); return;
+    }
+    if (selectionType === "independent_upload" && metadata.origin_type === "licensed" && !metadata.origin_reference) {
+      output.innerHTML = message("Enter the source and licence reference.", "error"); return;
+    }
+    if (!form.querySelector("[data-upload-preview]")?.getAttribute("src")) {
+      output.innerHTML = message("Preview the candidate file before saving.", "error"); return;
+    }
+    const button = form.querySelector("button[type='submit']");
+    if (!button) return;
+    button.disabled = true;
+    output.innerHTML = message("Validating and saving the selected image…");
+    // Header values must be ASCII; preserve non-ASCII licence and credit text as JSON escapes.
+    const selectionHeader = JSON.stringify(metadata).replace(/[^\x20-\x7e]/g, character =>
+      "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"));
+    if (selectionHeader.length > 4096) {
+      button.disabled = false;
+      output.innerHTML = message("The image provenance and rights exceed the metadata limit. Shorten the details.", "error");
+      return;
+    }
+    const fingerprint = `${selectionType}:${JSON.stringify(metadata)}:${file.name}:${file.size}:${file.lastModified}`;
+    try {
+      await binaryRequest(`articles/${id}/image-selection/upload`, {
+        method: "PUT", revision: article.revision,
+        idempotencyKey: retryableIdempotencyKey(form, "article_image_selection", fingerprint),
+        headers: { "Content-Type": file.type, "X-Media-Image-Selection": selectionHeader },
+        body: file,
+      });
+      clearRetryableIdempotencyKey(form);
+      revokeRemoteImagePreview(dialog);
+      await renderArticles(false);
+      await refreshOpenArticle(dialog, id,
+        selectionType === "publisher_upload" ? "Publisher image copy saved." : "Independent image and rights saved.", output);
+    } catch (error) {
+      button.disabled = false;
+      output.innerHTML = message(metadataReason(error.message), "error");
+    }
+  }
+
+  async function refreshStaleImageEditor(dialog, id, url, output) {
+    if (!dialog.open || dialog.firstElementChild !== output.closest(".media-detail__inner")) return;
+    const refreshSequence = articleDetailSequence + 1;
+    await openArticle(id, "The article changed. Review the current image selection, confirm the candidate URL and validate it again.");
+    if (!dialog.open || articleDetailSequence !== refreshSequence) return;
+    const currentForm = dialog.querySelector("[data-remote-image-selection]");
+    if (currentForm && currentForm.elements.publisher_image_url) {
+      currentForm.elements.publisher_image_url.value = url;
+      currentForm.elements.confirm_article_image_and_rights.checked = false;
+    }
+  }
+
   async function validateRemotePublisherImage(id, form, article, dialog) {
     const output = dialog.querySelector("[data-remote-image-message]");
     const button = form.querySelector("button[type='submit']");
@@ -2859,18 +3078,22 @@
     let candidateObjectUrl = null;
     try {
       const preview = await imagePreviewRequest(`articles/${id}/metadata/preview`, {
-        operator_image_identity: identity, render_image: true,
+        operator_image_identity: identity, render_image: true, expected_revision: article.revision,
       });
       if (!Number.isSafeInteger(preview.revision) || preview.revision < 0) {
         throw new Error("Media did not return an article revision. Reopen the detail and try again.");
+      }
+      if (preview.revision !== article.revision) {
+        await refreshStaleImageEditor(dialog, id, identity.publisher_image_url, output);
+        return;
       }
       candidateObjectUrl = URL.createObjectURL(preview.blob);
       await decodeRemotePreview(candidateObjectUrl);
       form.dataset.previewObjectUrl = candidateObjectUrl;
       const same = identity.publisher_image_url === (article.og_image_url || "");
-      const replace = Boolean(article.og_image_url && !same);
-      const alreadyProtected = Boolean(article.publisher_image_selection?.protected);
-      const protectSameImage = same && !alreadyProtected;
+      const replace = Boolean(article.image_selection || article.local_image?.exists || article.og_image_url && !same);
+      const alreadyProtected = Boolean(article.publisher_image_selection?.protected && !article.image_selection && !article.local_image?.exists);
+      const protectSameImage = same && !alreadyProtected && !replace;
       output.innerHTML = `<div class="media-message">
         <p>Current: ${article.og_image_url ? esc(article.og_image_url) : "—"}</p>
         <p>Proposed: ${esc(identity.publisher_image_url)}</p>
@@ -2887,11 +3110,11 @@
           output.innerHTML = message("The URL or confirmation changed. Validate and preview the current choice again.", "error");
           return;
         }
-        if (replace && !window.confirm("Replace the current remote image selection?")) return;
+        if (replace && !window.confirm("Replace the current selected image with this publisher URL?")) return;
         save.disabled = true;
         try {
           const saved = await request(`articles/${id}/metadata/apply`, { method: "PUT", idempotent: "metadata",
-            body: { expected_revision: preview.revision,
+            body: { expected_revision: article.revision,
               expected_current_image_url: article.og_image_url || null,
               expected_proposed_image_url: identity.publisher_image_url,
               replace_existing_image: replace, apply_publisher_display_title: false,
@@ -2907,10 +3130,13 @@
             throw new Error("Media did not confirm the saved image URL.");
           }
           revokeRemoteImagePreview(dialog);
-          await refreshOpenArticle(dialog, id, "Remote image selection saved and protected.",
+          await refreshOpenArticle(dialog, id, article.image_policy === "local_copy_permitted" ? "Publisher image URL saved and protected. A retained copy is still required for delivery." : "Remote image selection saved and protected.",
             dialog.querySelector("[data-remote-image-state-message]"));
           void renderArticles(false);
         } catch (error) {
+          if (error.message === "article_revision_changed" || error.message === "metadata_article_changed") {
+            await refreshStaleImageEditor(dialog, id, identity.publisher_image_url, output); return;
+          }
           save.disabled = false;
           const messageNode = output.querySelector("[data-remote-image-save-message]");
           if (messageNode) messageNode.innerHTML = message(manualImageErrorText(error), "error");
@@ -2919,6 +3145,9 @@
     } catch (error) {
       if (candidateObjectUrl) URL.revokeObjectURL(candidateObjectUrl);
       if (form.dataset.previewObjectUrl === candidateObjectUrl) delete form.dataset.previewObjectUrl;
+      if (error.message === "article_revision_changed") {
+        await refreshStaleImageEditor(dialog, id, identity.publisher_image_url, output); return;
+      }
       output.innerHTML = message(manualImageErrorText(error), "error");
     } finally { button.disabled = false; }
   }
@@ -2927,8 +3156,8 @@
     const output = dialog.querySelector("[data-remote-image-state-message]");
     const restoring = operation === "restore";
     const prompt = restoring
-      ? "Restore automatic selection? This clears the saved URL and queues one image-only recovery. Retained local image bytes are not changed."
-      : "Clear this publisher image URL and protect the clear from metadata reload and repair?";
+      ? "Restore automatic selection? This clears the saved image choice and queues recovery where eligible."
+      : "Clear the publisher URL or uploaded image and protect the clear from metadata reload and repair?";
     if (!window.confirm(prompt)) return;
     const button = dialog.querySelector(restoring ? "[data-restore-automatic-image]" : "[data-clear-publisher-image]");
     if (button) button.disabled = true;
@@ -2951,7 +3180,7 @@
       if (saved?.article?.og_image_url !== null) throw new Error("Media did not confirm the cleared image URL.");
       revokeRemoteImagePreview(dialog);
       await refreshOpenArticle(dialog, id, restoring
-        ? "Automatic selection restored. One image-only recovery was queued."
+        ? "Automatic selection restored. Eligible image recovery can resume."
         : "Image URL cleared and protected.", output);
       void renderArticles(false);
     } catch (error) {
@@ -2968,7 +3197,7 @@
     return changeRemotePublisherImageState(id, article, dialog, "restore");
   }
 
-  async function previewOperatorImageIdentity(id, form, dialog) {
+  async function previewOperatorImageIdentity(id, form, article, dialog) {
     const output = dialog.querySelector("[data-operator-image-message]");
     const preview = form.querySelector("button[type='submit']");
     const values = new FormData(form);
@@ -2980,11 +3209,14 @@
     output.innerHTML = message("Checking the publisher image URL…");
     try {
       const data = await request(`articles/${id}/metadata/preview`, {
-        method: "POST", body: { operator_image_identity: identity },
+        method: "POST", body: { operator_image_identity: identity, expected_revision: article.revision },
       });
       if (data.admission_hold) {
         await refreshOpenArticle(dialog, id, "", output);
         return;
+      }
+      if (data.article?.revision !== article.revision) {
+        await refreshStaleImageEditor(dialog, id, identity.publisher_image_url, output); return;
       }
       const image = data.changes?.image;
       if (!image) {
@@ -3010,7 +3242,7 @@
         try {
           const saved = await request(`articles/${id}/metadata/apply`, {
             method: "PUT", idempotent: "metadata", body: {
-              expected_revision: data.article.revision,
+              expected_revision: article.revision,
               expected_current_image_url: image.current,
               expected_proposed_image_url: image.proposed,
               replace_existing_image: image.replacement_required,
@@ -3022,11 +3254,17 @@
           await refreshOpenArticle(dialog, id, "Publisher image URL saved. You can now upload the retained copy.", output);
           void renderArticles(false);
         } catch (error) {
+          if (error.message === "article_revision_changed" || error.message === "metadata_article_changed") {
+            await refreshStaleImageEditor(dialog, id, identity.publisher_image_url, output); return;
+          }
           apply.disabled = false;
           output.querySelector("[data-operator-image-apply-message]").innerHTML = message(metadataReason(error.message), "error");
         }
       });
     } catch (error) {
+      if (error.message === "article_revision_changed") {
+        await refreshStaleImageEditor(dialog, id, identity.publisher_image_url, output); return;
+      }
       output.innerHTML = message(metadataReason(error.message), "error");
     } finally { preview.disabled = false; }
   }

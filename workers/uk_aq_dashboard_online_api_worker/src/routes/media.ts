@@ -3,20 +3,14 @@ import type { WorkerEnv } from '../lib/upstream';
 
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_LOCAL_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024;
-const BROWSER_IMAGE_CACHE_CONTROL = 'private, max-age=604800, immutable';
-const EDGE_IMAGE_CACHE_CONTROL = 'public, max-age=2592000';
 const ARTICLE_IMAGE_PATH = /^\/api\/media\/articles\/[1-9]\d*\/image$/;
 const ARTICLE_LOCAL_IMAGE_PATH = /^\/api\/media\/articles\/[1-9]\d*\/local-image$/;
-const LOCAL_IMAGE_VERSION = /^[a-f0-9]{64}$/;
+const ARTICLE_IMAGE_SELECTION_UPLOAD_PATH = /^\/api\/media\/articles\/[1-9]\d*\/image-selection\/upload$/;
 const IMAGE_CACHE_HEADER = 'X-UK-AQ-Media-Image-Cache';
 
 export type MediaExecutionContext = {
   waitUntil(promise: Promise<unknown>): void;
 };
-
-function mediaImageCache(): Cache {
-  return (caches as CacheStorage & { default: Cache }).default;
-}
 
 const ROUTES: Array<{ pattern: RegExp; methods: ReadonlySet<string> }> = [
   { pattern: /^\/api\/media\/syndication$/, methods: new Set(['GET']) },
@@ -34,6 +28,7 @@ const ROUTES: Array<{ pattern: RegExp; methods: ReadonlySet<string> }> = [
   { pattern: /^\/api\/media\/articles\/[1-9]\d*$/, methods: new Set(['GET']) },
   { pattern: /^\/api\/media\/articles\/[1-9]\d*\/image$/, methods: new Set(['GET']) },
   { pattern: ARTICLE_LOCAL_IMAGE_PATH, methods: new Set(['PUT', 'DELETE']) },
+  { pattern: ARTICLE_IMAGE_SELECTION_UPLOAD_PATH, methods: new Set(['PUT']) },
   { pattern: /^\/api\/media\/articles\/[1-9]\d*\/publish$/, methods: new Set(['POST']) },
   { pattern: /^\/api\/media\/articles\/[1-9]\d*\/(approve|reject|hide|unhide)$/, methods: new Set(['POST']) },
   { pattern: /^\/api\/media\/articles\/[1-9]\d*\/author$/, methods: new Set(['PUT']) },
@@ -84,13 +79,6 @@ function mediaBaseUrl(env: WorkerEnv): string | null {
   } catch { return null; }
 }
 
-function browserImageResponse(response: Response, cacheStatus: 'HIT' | 'MISS'): Response {
-  const headers = new Headers(response.headers);
-  headers.set('Cache-Control', BROWSER_IMAGE_CACHE_CONTROL);
-  headers.set(IMAGE_CACHE_HEADER, cacheStatus);
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-}
-
 async function readBoundedBody(request: Request, maxBytes: number): Promise<ArrayBuffer | null> {
   const declared = Number(request.headers.get('Content-Length') || 0);
   if (declared > maxBytes) return null;
@@ -122,7 +110,7 @@ async function readBoundedBody(request: Request, maxBytes: number): Promise<Arra
 }
 
 export async function handleMediaRoute(request: Request, env: WorkerEnv,
-  ctx: MediaExecutionContext): Promise<Response> {
+  _ctx: MediaExecutionContext): Promise<Response> {
   const incoming = new URL(request.url);
   const route = ROUTES.find(candidate => candidate.pattern.test(incoming.pathname));
   if (!route) return errorEnvelope('NOT_FOUND', 'Media API route not found', 404);
@@ -135,23 +123,8 @@ export async function handleMediaRoute(request: Request, env: WorkerEnv,
   if (!base || !token) {
     return errorEnvelope('MEDIA_ADMIN_NOT_CONFIGURED', 'Media admin is unavailable', 503);
   }
-  const imageVersion = (incoming.searchParams.get('v') || '').trim();
-  const hasImageVersion = method === 'GET' && ARTICLE_IMAGE_PATH.test(incoming.pathname)
-    && imageVersion.length > 0;
-  const isLocalImage = hasImageVersion && LOCAL_IMAGE_VERSION.test(imageVersion);
-  const isVersionedRemoteImage = hasImageVersion && !isLocalImage;
-  let imageCacheKey: Request | null = null;
-  if (isVersionedRemoteImage) {
-    const cacheUrl = new URL(incoming.origin + incoming.pathname);
-    cacheUrl.searchParams.set('v', imageVersion);
-    imageCacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
-    try {
-      const cached = await mediaImageCache().match(imageCacheKey);
-      if (cached) return browserImageResponse(cached, 'HIT');
-    } catch {
-      // Cache API availability must not prevent the authenticated upstream fetch.
-    }
-  }
+  // Media must resolve current selection, rights and domain policy on every
+  // image request. A bridge cache hit cannot establish that authority.
   const explicitPaths: Record<string, string> = {
     '/api/media/articles/bulk-approve': '/admin/articles/bulk/approve',
     '/api/media/articles/bulk-publish': '/admin/articles/bulk/publish',
@@ -159,24 +132,23 @@ export async function handleMediaRoute(request: Request, env: WorkerEnv,
   const upstreamPath = explicitPaths[incoming.pathname]
     || incoming.pathname.replace(/^\/api\/media/, '/admin');
   const upstreamUrl = new URL(`${base}${upstreamPath}`);
-  incoming.searchParams.forEach((value, name) => {
-    if (!(hasImageVersion && name === 'v')) {
-      upstreamUrl.searchParams.append(name, value);
-    }
-  });
+  incoming.searchParams.forEach((value, name) => upstreamUrl.searchParams.append(name, value));
   const target = upstreamUrl.toString();
   const headers = new Headers({ Authorization: `Bearer ${token}`, Accept: request.headers.get('Accept') || '*/*' });
   const contentType = request.headers.get('Content-Type');
   const contentLength = request.headers.get('Content-Length');
   const idempotency = request.headers.get('Idempotency-Key');
   const ifMatch = request.headers.get('If-Match');
+  const imageSelection = request.headers.get('X-Media-Image-Selection');
   if (contentType) headers.set('Content-Type', contentType);
   if (contentLength) headers.set('Content-Length', contentLength);
   if (idempotency) headers.set('Idempotency-Key', idempotency);
   if (ifMatch) headers.set('If-Match', ifMatch);
+  if (imageSelection) headers.set('X-Media-Image-Selection', imageSelection);
   let body: ArrayBuffer | undefined;
   if (!['GET', 'HEAD'].includes(method)) {
-    const maxBodyBytes = method === 'PUT' && ARTICLE_LOCAL_IMAGE_PATH.test(incoming.pathname)
+    const maxBodyBytes = method === 'PUT' && (ARTICLE_LOCAL_IMAGE_PATH.test(incoming.pathname) ||
+      ARTICLE_IMAGE_SELECTION_UPLOAD_PATH.test(incoming.pathname))
       ? MAX_LOCAL_IMAGE_UPLOAD_BYTES : MAX_BODY_BYTES;
     const boundedBody = await readBoundedBody(request, maxBodyBytes);
     if (boundedBody === null) {
@@ -198,16 +170,6 @@ export async function handleMediaRoute(request: Request, env: WorkerEnv,
   responseHeaders.set('X-Content-Type-Options', 'nosniff');
   const response = new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText,
     headers: responseHeaders });
-  const upstreamContentType = (upstream.headers.get('Content-Type') || '').toLowerCase();
-  const upstreamNoStore = /(?:^|,)\s*no-store(?:\s*(?:,|$))/.test(
-    (upstream.headers.get('Cache-Control') || '').toLowerCase());
-  if (imageCacheKey && upstream.ok && upstreamContentType.startsWith('image/') && !upstreamNoStore) {
-    const cachedResponse = response.clone();
-    cachedResponse.headers.set('Cache-Control', EDGE_IMAGE_CACHE_CONTROL);
-    cachedResponse.headers.delete(IMAGE_CACHE_HEADER);
-    ctx.waitUntil(mediaImageCache().put(imageCacheKey, cachedResponse).catch(() => undefined));
-    return browserImageResponse(response, 'MISS');
-  }
   if (ARTICLE_IMAGE_PATH.test(incoming.pathname)) response.headers.set(IMAGE_CACHE_HEADER, 'BYPASS');
   return response;
 }
