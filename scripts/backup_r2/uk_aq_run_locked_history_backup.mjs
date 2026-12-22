@@ -5,6 +5,8 @@ import { resolveR2HistoryIndexConfig } from "../../workers/shared/uk_aq_r2_histo
 import { createPruneOriginalOperation } from "../operations/lib/uk_aq_prune_original_operation.mjs";
 import { resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
 import { assertHistoryBackupSource, assertHistoryBackupDestination, assertHistoryBackupRemotes } from "./lib/history_backup_targets.mjs";
+import fs from "node:fs";
+import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
@@ -69,8 +71,16 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
     packPublisherReportOut: null,
     retirementMirrorJournal: null,
     retirementMirrorSha256: null,
+    retirementMirrorJournalSha256: null,
     retirementContinuationReceipt: null,
     retirementContinuationSha256: null,
+    retirementCleanupReceipt: null,
+    retirementCleanupSha256: null,
+    retirementCheckpointEvidenceOut: null,
+    retirementPreparationEvidence: null,
+    retirementPreparationSha256: null,
+    retirementFinalResumeEvidence: null,
+    retirementFinalResumeSha256: null,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -113,8 +123,16 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
       else if (flag === "--backup-report-out") args.backupReportOut = value;
       else if (flag === "--retirement-mirror-journal") args.retirementMirrorJournal = value;
       else if (flag === "--retirement-mirror-sha256") args.retirementMirrorSha256 = value;
+      else if (flag === "--retirement-mirror-journal-sha256") args.retirementMirrorJournalSha256 = value;
       else if (flag === "--retirement-continuation-receipt") args.retirementContinuationReceipt = value;
       else if (flag === "--retirement-continuation-sha256") args.retirementContinuationSha256 = value;
+      else if (flag === "--retirement-cleanup-receipt") args.retirementCleanupReceipt = value;
+      else if (flag === "--retirement-cleanup-sha256") args.retirementCleanupSha256 = value;
+      else if (flag === "--retirement-checkpoint-evidence-out") args.retirementCheckpointEvidenceOut = value;
+      else if (flag === "--retirement-preparation-evidence") args.retirementPreparationEvidence = value;
+      else if (flag === "--retirement-preparation-sha256") args.retirementPreparationSha256 = value;
+      else if (flag === "--retirement-final-resume-evidence") args.retirementFinalResumeEvidence = value;
+      else if (flag === "--retirement-final-resume-sha256") args.retirementFinalResumeSha256 = value;
       else if (flag === "--pack-publisher-report-out") {
         args.packPublisherReportOut = value;
       }
@@ -143,10 +161,11 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
   if (args.generation !== null && !["v2", "v3"].includes(args.generation)) {
     throw new Error("--generation must be exactly v2 or v3");
   }
-  const hasMirrorReceipt = !!args.retirementMirrorJournal || !!args.retirementMirrorSha256;
+  const hasMirrorReceipt = !!args.retirementMirrorJournal || !!args.retirementMirrorSha256 || !!args.retirementMirrorJournalSha256;
   const hasContinuationReceipt = !!args.retirementContinuationReceipt || !!args.retirementContinuationSha256;
   if (hasMirrorReceipt || hasContinuationReceipt) {
-    if (!args.retirementMirrorJournal || !/^[a-f0-9]{64}$/.test(args.retirementMirrorSha256 ?? "") || args.dryRun ||
+    if (!args.retirementMirrorJournal || !/^[a-f0-9]{64}$/.test(args.retirementMirrorSha256 ?? "") ||
+      !/^[a-f0-9]{64}$/.test(args.retirementMirrorJournalSha256 ?? "") || args.dryRun ||
       args.forcePruneRecheck || args.timeseriesBindingPacksOnly || args.maxDaysPerRun !== "0" ||
       (hasContinuationReceipt && (!args.retirementContinuationReceipt || !/^[a-f0-9]{64}$/.test(args.retirementContinuationSha256 ?? "")))) {
       throw new Error("Retirement checkpoint convergence requires the completed linked receipts and a full normal backup");
@@ -156,6 +175,20 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
   if (!args.pruneStaleParquet && (!args.retirementMirrorJournal || args.retirementContinuationReceipt)) {
     throw new Error("--no-prune-stale-parquet is reserved for pre-continuation manifest convergence with the original mirror receipt");
   }
+  for (const [receipt, sha] of [[args.retirementCleanupReceipt, args.retirementCleanupSha256],
+    [args.retirementPreparationEvidence, args.retirementPreparationSha256],
+    [args.retirementFinalResumeEvidence, args.retirementFinalResumeSha256]]) {
+    if ((receipt || sha) && (!hasMirrorReceipt || !receipt || !/^[a-f0-9]{64}$/.test(sha ?? ""))) {
+      throw new Error("Retirement evidence requires paired path and SHA-256 and the mirror journal");
+    }
+  }
+  if (hasMirrorReceipt && (!args.retirementCheckpointEvidenceOut ||
+    (args.pruneStaleParquet && Boolean(args.retirementCleanupReceipt) === Boolean(args.retirementContinuationReceipt)) ||
+    (!args.pruneStaleParquet && (args.retirementCleanupReceipt || args.retirementFinalResumeEvidence)) ||
+    (args.pruneStaleParquet && args.retirementPreparationEvidence))) {
+    throw new Error("Retirement requires a new checkpoint evidence output and the applicable independent cleanup receipt");
+  }
+  if (args.retirementCheckpointEvidenceOut && !hasMirrorReceipt) throw new Error("Checkpoint evidence requires retirement authority");
   assertExperimentalPackOnlyDestination({
     mode: args.timeseriesBindingBackupMode,
     destRoot: args.destRoot,
@@ -345,9 +378,16 @@ export function buildDropboxSyncArguments(args) {
     "--report-out", args.backupReportOut,
     ...(args.pruneStaleParquet === false ? ["--no-prune-stale-parquet"] : []),
     ...(args.retirementMirrorJournal ? ["--retirement-mirror-journal", args.retirementMirrorJournal,
-      "--retirement-mirror-sha256", args.retirementMirrorSha256] : []),
+      "--retirement-mirror-sha256", args.retirementMirrorSha256, "--retirement-mirror-journal-sha256", args.retirementMirrorJournalSha256] : []),
     ...(args.retirementContinuationReceipt ? ["--retirement-continuation-receipt", args.retirementContinuationReceipt,
       "--retirement-continuation-sha256", args.retirementContinuationSha256] : []),
+    ...(args.retirementCleanupReceipt ? ["--retirement-cleanup-receipt", args.retirementCleanupReceipt] : []),
+    ...(args.retirementCleanupSha256 ? ["--retirement-cleanup-sha256", args.retirementCleanupSha256] : []),
+    ...(args.retirementCheckpointEvidenceOut ? ["--retirement-checkpoint-evidence-out", args.retirementCheckpointEvidenceOut] : []),
+    ...(args.retirementPreparationEvidence ? ["--retirement-preparation-evidence", args.retirementPreparationEvidence] : []),
+    ...(args.retirementPreparationSha256 ? ["--retirement-preparation-sha256", args.retirementPreparationSha256] : []),
+    ...(args.retirementFinalResumeEvidence ? ["--retirement-final-resume-evidence", args.retirementFinalResumeEvidence] : []),
+    ...(args.retirementFinalResumeSha256 ? ["--retirement-final-resume-sha256", args.retirementFinalResumeSha256] : []),
     ...(args.dryRun ? ["--dry-run"] : []),
     ...(args.forcePruneRecheck ? ["--force-prune-recheck"] : []),
     ...(args.allowExperimentalPackOnly ? ["--allow-experimental-pack-only"] : []),
@@ -355,8 +395,20 @@ export function buildDropboxSyncArguments(args) {
   ];
 }
 
+export function assertRetirementOutputPaths(args) {
+  if (args.retirementMirrorJournal) {
+    const outputs = [args.inventoryReportOut, args.backupReportOut, args.packPublisherReportOut,
+      args.retirementCheckpointEvidenceOut].filter(Boolean).map(filename => path.resolve(filename));
+    if (new Set(outputs).size !== outputs.length || outputs.some(filename =>
+      fs.realpathSync(path.dirname(filename)) !== path.dirname(filename) || fs.lstatSync(filename, { throwIfNoEntry: false }))) {
+      throw new Error("Retirement reports and checkpoint evidence require separate new canonical output files");
+    }
+  }
+}
+
 export async function main({ argv = process.argv.slice(2), env = process.env } = {}) {
   const args = parseLockedHistoryBackupArgs(argv, env);
+  assertRetirementOutputPaths(args);
   assertHistoryBackupSource(args.sourceRoot, env);
   assertHistoryBackupDestination(args.destRoot, env);
   assertHistoryBackupRemotes({ env, rcloneBin: env.UK_AQ_R2_HISTORY_BACKUP_RCLONE_BIN || "rclone" });

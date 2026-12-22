@@ -14,6 +14,7 @@ import {
   collectDiagnostics, createOrigin, readPlan, safeOutput, saveJson, startProgress,
 } from "./uk_aq_retire_connector_observation_history.mjs";
 import { mirrorTransport } from "./uk_aq_converge_retirement_mirror.mjs";
+import { assertDistinctEvidenceFiles, canonicalEvidenceFile } from "./lib/uk_aq_retirement_mirror.mjs";
 import { dropboxTransport } from "./lib/uk_aq_inactive_history_transport.mjs";
 import {
   applyMirrorContinuation, authenticateContinuationPlan, planMirrorContinuation,
@@ -23,6 +24,7 @@ import {
 const usage = `Usage (selected v3 history backup profile)
   plan --mirror-journal PATH --mirror-approved-sha256 SHA --mirror-journal-sha256 SHA --output-dir PATH [--settlement-evidence REF]
       [--prior-continuation-journal PATH --prior-continuation-journal-sha256 SHA]
+      [--preparation-evidence PATH --preparation-sha256 SHA]
   apply --plan PATH --approved-sha256 SHA --execution-approval REF --journal-dir PATH
       --mirror-journal PATH --mirror-journal-sha256 SHA
   recover --plan PATH --approved-sha256 SHA --journal PATH [--settlement-evidence REF]
@@ -31,7 +33,7 @@ const usage = `Usage (selected v3 history backup profile)
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
   const flags = ["mirror-journal", "mirror-approved-sha256", "mirror-journal-sha256", "output-dir",
-    "plan", "approved-sha256", "execution-approval", "journal-dir", "journal", "settlement-evidence", "prior-continuation-journal", "prior-continuation-journal-sha256"];
+    "plan", "approved-sha256", "execution-approval", "journal-dir", "journal", "settlement-evidence", "prior-continuation-journal", "prior-continuation-journal-sha256", "preparation-evidence", "preparation-sha256"];
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true,
     options: { help: { type: "boolean" }, ...Object.fromEntries(flags.map(flag => [flag, { type: "string" }])) } });
   if (values.help) { console.log(usage); return; }
@@ -44,7 +46,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   };
   if (positionals.length !== 1 || !modes[mode]?.every(flag => values[flag]?.trim()) ||
     Object.keys(values).some(flag => !modes[mode].includes(flag) && !(flag === "settlement-evidence" && ["plan", "recover"].includes(mode)) &&
-      !(mode === "plan" && ["prior-continuation-journal", "prior-continuation-journal-sha256"].includes(flag)))) throw new Error(usage);
+      !(mode === "plan" && ["prior-continuation-journal", "prior-continuation-journal-sha256", "preparation-evidence", "preparation-sha256"].includes(flag)))) throw new Error(usage);
   if (["apply", "recover", "verify"].includes(mode) && !/^[a-f0-9]{64}$/.test(values["approved-sha256"] ?? "")) {
     throw new Error("--approved-sha256 must be a SHA-256 digest");
   }
@@ -63,9 +65,12 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const mirrorApprovedSha256 = mode === "plan" ? values["mirror-approved-sha256"] : plan.original_mirror.approved_sha256;
   const mirrorJournalSha256 = mode === "plan" ? values["mirror-journal-sha256"] :
     values["mirror-journal-sha256"] ?? plan.original_mirror.journal_sha256;
-  if (["recover", "verify"].includes(mode) && values.journal === mirrorJournalPath) {
-    throw new Error("--journal must identify the continuation journal, not the original mirror journal");
-  }
+  await canonicalEvidenceFile(mirrorJournalPath);
+  if (mode !== "plan") await assertDistinctEvidenceFiles(values.plan, mirrorJournalPath, values.journal);
+  const preparationEvidence = values["preparation-evidence"] ? {
+    path: await canonicalEvidenceFile(values["preparation-evidence"]), sha256: values["preparation-sha256"] } : null;
+  if (!!preparationEvidence !== !!values["preparation-sha256"] ||
+    (preparationEvidence && !/^[a-f0-9]{64}$/.test(preparationEvidence.sha256 ?? ""))) throw new Error(usage);
   if (mode === "apply" && (path.resolve(plan.original_mirror.journal_path) !== mirrorJournalPath ||
     plan.original_mirror.journal_sha256 !== mirrorJournalSha256)) throw new Error("Continuation plan links to a different mirror journal");
   if (mode !== "plan" && (plan.original_mirror.approved_sha256 !== mirrorApprovedSha256 ||
@@ -93,7 +98,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           const origin = createOrigin(r2, publicationTrackingEnabled(env), target, lock, diagnostics, "verify", progress);
           if (mode === "plan") {
             const { report, approvedSha256 } = await planMirrorContinuation({ origin, mirror, api,
-              mirrorJournalPath, mirrorApprovedSha256, mirrorJournalSha256, diagnostics, settlement: values["settlement-evidence"] ?? null, previous: prior });
+              mirrorJournalPath, mirrorApprovedSha256, mirrorJournalSha256, diagnostics, settlement: values["settlement-evidence"] ?? null, previous: prior, preparationEvidence });
             const directory = await safeOutput(path.resolve(values["output-dir"]), report.archive_root);
             result = { report, approvedSha256 };
             result.evidence_path = await saveJson(directory, `retirement-continuation-plan-${approvedSha256.slice(0, 12)}.json`, result);
@@ -101,7 +106,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           }
           if (mode === "verify") return await verifyMirrorContinuation({ origin, mirror, api, envelope,
             approvedSha256: values["approved-sha256"], journalPath: path.resolve(values.journal), planPath: path.resolve(values.plan),
-            outputDirectory: await safeOutput(path.resolve(values["output-dir"]), plan.archive_root), saveJson, diagnostics });
+            outputDirectory: await safeOutput(path.resolve(values["output-dir"]), plan.archive_root), saveJson, diagnostics,
+            verificationOperation: { owner, run_id: runId, lock: { ...identity, backend_pid: session } } });
           const writerGitSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: new URL("../..", import.meta.url), encoding: "utf8" }).trim();
           const operation = { ...v3PublicationOperation({ owner, runId, writerGitSha, nonce: `${runId}:${session}` }),
             lock: { ...identity, backend_pid: session } };

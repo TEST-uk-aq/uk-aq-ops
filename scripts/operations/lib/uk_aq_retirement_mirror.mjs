@@ -6,7 +6,10 @@ import { createInterface } from "node:readline";
 import { isDeepStrictEqual as equal } from "node:util";
 
 import { assertSelectedBackupState, observationMonthStateShardKey, sha256Hex, stateMonthEntry, validateHierarchicalStateRoot, validateObservationMonthState } from "../../backup_r2/lib/hierarchical_backup_v2.mjs";
+import { validateR2HistoryV2ObservationsAggregateManifest } from "../../../workers/shared/uk_aq_r2_observations_manifest_hierarchy.mjs";
 import { observationPruneAuditMonthShardKey, validateObservationPruneAuditMonthState } from "../../backup_r2/lib/observation_prune_audit.mjs";
+import { protectedCheckpoint, verifyProtectedCheckpointShards } from "../../backup_r2/lib/retired_observation_checkpoint.mjs";
+import { fileHash, readJson } from "./uk_aq_inactive_history_scope.mjs";
 import { collectManifestParquetReferences } from "../../backup_r2/lib/stale_parquet_prune.mjs";
 import { assertAuthorityCurrent, createJournal, generation, readRecoveryJournal, verifyRetirement } from "./uk_aq_connector_history_retirement.mjs";
 
@@ -19,10 +22,6 @@ const sha = /^[a-f0-9]{64}$/;
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 const digest = value => sha256Hex(JSON.stringify(value));
 const keyOrder = (a, b) => a.key.localeCompare(b.key);
-const protectedCheckpoint = state => {
-  const { observations: _observations, global_units: { observations_timeseries_latest: _latest, ...globals }, ...domains } = state;
-  return digest({ ...domains, global_units: globals });
-};
 function coveredByListing(key, bases) {
   for (let slash = key.lastIndexOf("/"); slash !== -1; slash = key.lastIndexOf("/", slash - 1)) {
     if (bases.has(key.slice(0, slash))) return true;
@@ -64,6 +63,7 @@ export async function mirrorFileIdentity(filename, { diagnostics, stamps } = {})
 async function retirementEvidence(origin, input, verification) {
   origin.progress?.stage("mirror_retirement_evidence");
   let { journal_path, approved_sha256 } = input;
+  journal_path = await canonicalEvidenceFile(journal_path);
   const latest = await readRecoveryJournal(journal_path, approved_sha256, { allowCompleted: true });
   requireThat((latest.completed || latest.verifiedCleanup) && verification?.ok === true &&
     verification.approved_sha256 === approved_sha256 && equal(verification.target, origin.target) &&
@@ -83,7 +83,7 @@ async function retirementEvidence(origin, input, verification) {
   while (prior.plan.recovery) {
     requireThat(chain.length < 32, "Retirement recovery journal chain exceeds its bound");
     const link = prior.plan.recovery;
-    journal_path = link.journal_path;
+    journal_path = await canonicalEvidenceFile(link.journal_path);
     approved_sha256 = link.source_sha256;
     prior = await readRecoveryJournal(journal_path, approved_sha256);
     requireThat(prior.journalSha256 === link.journal_sha256, "Retirement recovery source journal changed");
@@ -108,6 +108,16 @@ export function mirrorListingIdentities(rows, base) {
     entries.set(key, { key, byte_size: row.Size, modified: row.ModTime, dropbox_hash: row.Hashes.dropbox });
   }
   return entries;
+}
+
+function assertCompleteProviderInventory(base, inventory) {
+  if (!inventory) return;
+  const all = [inventory.root, ...inventory.entries];
+  const directories = new Set(all.filter(row => row.type === "directory").map(row => row.key));
+  requireThat(inventory.root.key === base && inventory.root.type === "directory" &&
+    new Set(all.map(row => row.key)).size === all.length && new Set(all.map(row => row.id)).size === all.length &&
+    inventory.entries.every(row => row.key.startsWith(base + "/") && directories.has(path.posix.dirname(row.key))),
+  `Incomplete or ambiguous provider inventory: ${base}`);
 }
 
 async function readMirrorPins(mirror) {
@@ -217,7 +227,16 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
   }
   const deletes = [], deferred = [], retainedKeys = [], settledQuarantine = [];
   const preservationSnapshots = new Map(), observedObsolete = new Set();
-  const affectedListings = {}, keptListings = {};
+  const affectedListings = {}, keptListings = {}, providerInventories = {};
+  const destinationRootId = mirror.api ? (await mirror.api.rootIdentity()).folder_id : null;
+  const providerPins = mirror.api ? {
+    canonical_root: await mirror.api.head(rootKey, true), latest_global: await mirror.api.head(latestKey, true),
+    checkpoint: await mirror.api.head(mirrorCheckpointKey, true),
+  } : null;
+  const knownDirectories = new Set();
+  for (const key of [...changes.keys(), ...obsolete.keys()]) {
+    for (let parent = path.posix.dirname(key); parent !== "."; parent = path.posix.dirname(parent)) knownDirectories.add(parent);
+  }
   const inspect = async object => {
     const { key } = object;
     origin.progress?.advance("keys_processed");
@@ -244,6 +263,18 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
   for (const base of [...bases].sort()) {
     await origin.assertOwned();
     const listing = [...mirrorListingIdentities(await mirror.list(base), base).values()].sort(keyOrder);
+    if (mirror.api) {
+      const inventory = await mirror.api.inventoryFolder(base);
+      assertCompleteProviderInventory(base, inventory);
+      const files = (inventory?.entries ?? []).filter(row => row.type !== "directory").sort(keyOrder);
+      requireThat(files.length === listing.length && files.every((row, index) => row.key === listing[index].key &&
+        row.size === listing[index].byte_size && row.hash === listing[index].dropbox_hash),
+      `Provider and mirror listings differ: ${base}`);
+      for (const directory of [inventory?.root, ...(inventory?.entries ?? []).filter(row => row.type === "directory")].filter(Boolean)) {
+        requireThat(knownDirectories.has(directory.key), `Unexpected Dropbox directory: ${directory.key}`);
+      }
+      providerInventories[base] = inventory ? { root: inventory.root, entries: inventory.entries.sort(keyOrder) } : null;
+    }
     const kept = [];
     for (const entry of listing) {
       if (!await inspect(entry)) kept.push(entry);
@@ -284,8 +315,8 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
   deletes.sort((left, right) => order.indexOf(left.kind) - order.indexOf(right.kind) || keyOrder(left, right));
   await assertMirrorCheckpoint(mirror, predecessor.checkpoint_sha256, "Dropbox checkpoint changed during planning");
   await assertAuthorityCurrent(origin, source, "R2 retirement authority changed during mirror planning");
-  const report = { schema_version: 2, kind: "retirement_mirror", input, source, chain, verification: verificationProof,
-    destination: mirror.target, predecessor, prior_checkpoint: checkpoint_text, target: origin.target,
+  const report = { schema_version: 2, kind: "retirement_mirror", observation_generation: generation.version, input, source, chain, verification: verificationProof,
+    destination: mirror.target, ...(mirror.api ? { destination_root_id: destinationRootId, predecessor_provider_pins: providerPins, provider_inventories: providerInventories } : {}), predecessor, prior_checkpoint: checkpoint_text, target: origin.target,
     archive: { root: original.archive.root, objects: [...archived.values()].sort(keyOrder) },
     quarantine_root, settlement: settlement ?? null, units, prior_checkpoint_shards: priorCheckpointShards,
     affected_listings: affectedListings, kept_listings: keptListings, absent_ancestor_bases: absentAncestorBases,
@@ -411,7 +442,74 @@ export async function verifyMirrorSourceEvidence(origin, plan) {
   return { graph, chain };
 }
 
-export async function verifyMirror({ origin, mirror, plan }) {
+export async function verifyMirrorCleanup({ origin, mirror, plan }) {
+  requireThat(!plan.deferred.length, "Deferred keys require independent continuation verification");
+  await verifyMirrorSourceEvidence(origin, plan);
+  if (plan.predecessor_provider_pins) requireThat(equal(plan.predecessor_provider_pins, {
+    canonical_root: await mirror.api.head(rootKey, true), latest_global: await mirror.api.head(latestKey, true),
+    checkpoint: await mirror.api.head(mirrorCheckpointKey, true),
+  }), "Original mirror checkpoint/root/latest provider identities changed");
+  await assertMirrorCheckpoint(mirror, plan.predecessor.checkpoint_sha256, "Checkpoint changed before independent cleanup verification");
+  await verifyMirrorBeforeBackup(plan, { list: key => mirror.list(key), read: key => mirror.read(key), stat: key => mirror.stat(key) });
+  const inventories = {};
+  const deleted = new Set(plan.deletes.map(row => row.key));
+  const known = new Set();
+  for (const entry of [...plan.deletes, ...plan.archive.objects, ...plan.settled_quarantine, ...plan.successor_manifests]) {
+    for (let parent = path.posix.dirname(entry.key); parent !== "."; parent = path.posix.dirname(parent)) known.add(parent);
+  }
+  for (const base of Object.keys(plan.affected_listings)) {
+    const actual = await mirror.api.inventoryFolder(base);
+    assertCompleteProviderInventory(base, actual);
+    const approved = plan.provider_inventories?.[base];
+    if (plan.provider_inventories) requireThat(equal(actual?.root ?? null, approved?.root ?? null) &&
+      equal((actual?.entries ?? []).sort(keyOrder), (approved?.entries ?? []).filter(row => !deleted.has(row.key))),
+    `Scoped provider inventory differs after mirror cleanup: ${base}`);
+    else for (const row of [actual?.root, ...(actual?.entries ?? [])].filter(Boolean)) {
+      requireThat(row.type === "directory" ? known.has(row.key) : plan.retained_file_keys.includes(row.key),
+        `Unexplained provider inventory identity: ${row.key}`);
+    }
+    inventories[base] = actual ? { root: actual.root, entries: actual.entries.sort(keyOrder) } : null;
+  }
+  await checkMirrorSource(origin, plan);
+  return { ok: true, checkpoint_converged: false, inventories };
+}
+
+export async function readMirrorCleanupReceipt(filename, approvedSha256, mirrorJournal) {
+  await assertDistinctEvidenceFiles(filename, mirrorJournal.journal_path);
+  const receipt = await readJson(filename, 512 * 1024 * 1024);
+  const { plan, header, journal_path, journal_sha256 } = mirrorJournal;
+  const report = receipt.report;
+  requireThat(sha.test(approvedSha256 ?? "") && receipt.approvedSha256 === approvedSha256 && digest(report) === approvedSha256,
+    "Original cleanup receipt digest differs");
+  await assertDistinctEvidenceFiles(filename, report.plan_path, mirrorJournal.journal_path, ...plan.chain.map(entry => entry.path));
+  requireThat(report.plan_path === await canonicalEvidenceFile(report.plan_path) &&
+    equal(authenticateMirrorPlan(await readJson(report.plan_path, 512 * 1024 * 1024), report.plan_sha256), plan),
+    "Original cleanup verification links to a different mirror plan file");
+  requireThat(report.kind === "retirement_mirror_cleanup_verification" && report.schema_version === 1 &&
+    report.observation_generation === generation.version &&
+    report.ok === true && report.checkpoint_converged === false && report.plan_sha256 === digest(plan) &&
+    report.journal_path === journal_path && report.journal_sha256 === journal_sha256 &&
+    equal(report.operation, header.original_operation) && equal(report.r2_retirement_evidence, { input: plan.input, chain: plan.chain }) &&
+    report.destination === plan.destination && equal(report.target, plan.target) && equal(report.source, plan.source) &&
+    report.checkpoint_sha256 === plan.predecessor.checkpoint_sha256 && typeof report.destination_root_id === "string" &&
+    report.inventories && equal(Object.keys(report.inventories).sort(), Object.keys(plan.affected_listings).sort()) &&
+    report.verification_operation?.owner === "observation_retirement_mirror" && report.verification_operation.run_id &&
+    report.verification_operation.lock &&
+    report.current_root_identity?.key === rootKey && report.current_latest_identity?.key === latestKey &&
+    (!plan.destination_root_id || plan.destination_root_id === report.destination_root_id) &&
+    (!plan.predecessor_provider_pins || (equal(report.current_root_identity, plan.predecessor_provider_pins.canonical_root) &&
+      equal(report.current_latest_identity, plan.predecessor_provider_pins.latest_global))),
+  "Independent mirror cleanup receipt does not authenticate its approved operation");
+  if (plan.provider_inventories) {
+    const deleted = new Set(plan.deletes.map(row => row.key));
+    const expected = Object.fromEntries(Object.entries(plan.provider_inventories).map(([base, inventory]) =>
+      [base, inventory ? { root: inventory.root, entries: inventory.entries.filter(row => !deleted.has(row.key)) } : null]));
+    requireThat(equal(report.inventories, expected), "Original cleanup receipt contains contradictory scoped provider inventory");
+  }
+  return report;
+}
+
+export async function verifyMirror({ origin, mirror, plan, checkpointEvidence, cleanupInventories, inventory }) {
   requireThat(plan.schema_version === 2, "Earlier mirror approval requires a newly reviewed scoped plan");
   requireThat(equal(mirror.target, plan.destination), "Retirement mirror destination changed");
   requireThat(equal(origin.target, plan.target), "Retirement mirror R2 target changed");
@@ -423,13 +521,32 @@ export async function verifyMirror({ origin, mirror, plan }) {
   const { checkpoint, checkpoint_sha256, root_sha256, latest_sha256 } = await readMirrorPins(mirror);
   requireThat(root_sha256 === plan.source.canonical_root.sha256 && latest_sha256 === plan.source.latest_global.sha256,
     "Dropbox backup has not converged to the retirement root and latest");
-  requireThat(protectedCheckpoint(checkpoint) === plan.protected_checkpoint_sha256, "Unrelated Dropbox checkpoint authority changed");
+  requireThat(protectedCheckpoint(checkpoint) === (checkpointEvidence?.protected_checkpoint_sha256 ?? plan.protected_checkpoint_sha256), "Unrelated Dropbox checkpoint authority changed");
+  if (checkpointEvidence) await verifyProtectedCheckpointShards(checkpoint, key => mirror.read(key));
   const touchedDays = new Set([...plan.units.days, ...plan.successor_manifests.map(entry => scopeDay(entry.key)).filter(Boolean)]);
   const prior = JSON.parse(plan.prior_checkpoint);
+  requireThat(equal(checkpoint.observations.years.map(year => year.year).sort(),
+    prior.observations.years.map(year => year.year).filter(year => !plan.units.years.includes(year)).sort()),
+  "Unexpected checkpoint year membership after retirement");
+  if (inventory) {
+    requireThat(inventory.observations.source_root_hash === plan.source.root_content_hash &&
+      inventory.global_units.observations_timeseries_latest.sha256 === plan.source.latest_global.sha256 &&
+      checkpoint.observations.years.every(year => {
+        const sourceYear = inventory.observations.years.find(item => item.year === year.year);
+        return sourceYear?.content_hash === year.processed_source_year_hash && year.months.every(month =>
+          sourceYear.months.find(item => item.month === month.month)?.content_hash === month.processed_source_month_hash);
+      }), "Final checkpoint processed source identities differ from authenticated inventory");
+  }
+  const expectedPeriods = prior.observations.years.flatMap(year => year.months.map(month => `${year.year}-${month.month}`))
+    .filter(period => !plan.units.months.includes(period) && !plan.units.years.includes(period.slice(0, 4))).sort();
+  requireThat(equal(checkpoint.observations.years.flatMap(year => year.months.map(month => `${year.year}-${month.month}`)).sort(), expectedPeriods),
+    "Unexpected checkpoint year/month membership after retirement");
   for (const year of prior.observations.years) for (const month of year.months) {
     const period = `${year.year}-${month.month}`;
     if (!Object.hasOwn(plan.prior_checkpoint_shards, period)) requireThat(
       equal(stateMonthEntry(checkpoint, year.year, month.month), month), `Unaffected month checkpoint changed: ${period}`);
+    if (checkpointEvidence && !Object.hasOwn(plan.prior_checkpoint_shards, period)) requireThat(
+      sha256Hex(await mirror.read(month.state_shard_key)) === month.state_shard_hash, `Unaffected month checkpoint body changed: ${period}`);
   }
   for (const period of new Set([...Object.keys(plan.prior_checkpoint_shards), ...plan.units.days.map(day => day.slice(0, 7))])) {
     const [year, month] = period.split("-");
@@ -444,6 +561,19 @@ export async function verifyMirror({ origin, mirror, plan }) {
         state.processed_source_month_hash === pointer.processed_source_month_hash), `Current month checkpoint body differs: ${period}`);
       requireThat(state.days.every(item => !days.has(item.day_utc)), `Retired day remains in checkpoint: ${period}`);
       const currentDays = new Map(state.days.map(day => [day.day_utc, day]));
+      const expectedDays = (plan.prior_checkpoint_shards[period]?.state.days ?? []).filter(day => !days.has(day.day_utc))
+        .map(day => day.day_utc).sort();
+      requireThat(equal([...currentDays.keys()].sort(), expectedDays), `Unexpected retained checkpoint membership: ${period}`);
+      if (inventory && pointer) {
+        const sourceMonth = inventory.observations.years.find(item => item.year === year)?.months.find(item => item.month === month);
+        requireThat(sourceMonth, `Retained checkpoint month is absent from source inventory: ${period}`);
+        const manifest = validateR2HistoryV2ObservationsAggregateManifest(
+          JSON.parse((await origin.get(sourceMonth.manifest_key)).body.toString("utf8")), { basePrefix: prefix });
+        requireThat(manifest.content_hash === sourceMonth.content_hash &&
+          equal(manifest.children.map(item => ({ day_utc: item.day_utc, manifest_hash: item.manifest_hash })),
+            state.days.map(item => ({ day_utc: item.day_utc, manifest_hash: item.manifest_hash }))),
+        `Retained checkpoint day identities differ from canonical source manifest: ${period}`);
+      }
       for (const day of plan.prior_checkpoint_shards[period]?.state.days ?? []) {
         if (!touchedDays.has(day.day_utc)) requireThat(equal(currentDays.get(day.day_utc), day),
           `Unaffected day checkpoint changed: ${day.day_utc}`);
@@ -460,15 +590,33 @@ export async function verifyMirror({ origin, mirror, plan }) {
 
   origin.progress?.stage("verify_mirror_selected_objects");
   const retained = new Set(plan.retained_file_keys);
+  const observed = new Map();
   const bases = new Set(Object.keys(plan.affected_listings));
   for (const base of bases) {
     await origin.assertOwned();
-    for (const key of mirrorListingIdentities(await mirror.list(base), base).keys()) {
+    for (const [key, row] of mirrorListingIdentities(await mirror.list(base), base)) {
+      observed.set(key, row);
       requireThat(retained.delete(key), `Unexpected destination payload after backup: ${key}`);
     }
     origin.progress?.advance("paths_processed");
   }
   requireThat(!retained.size, "Retained destination membership changed after backup");
+  if (cleanupInventories) {
+    const changed = new Set(plan.successor_manifests.map(entry => entry.key));
+    for (const [base, inventory] of Object.entries(cleanupInventories)) {
+      const actual = await mirror.api.inventoryFolder(base);
+      assertCompleteProviderInventory(base, actual);
+      const expected = new Map([inventory?.root, ...(inventory?.entries ?? [])].filter(Boolean).map(row => [row.key, row]));
+      for (const row of [actual?.root, ...(actual?.entries ?? [])].filter(Boolean)) {
+        const prior = expected.get(row.key);
+        requireThat(prior && (equal(row, prior) || (changed.has(row.key) && row.type !== "directory" && row.id === prior.id &&
+          prior.hash !== row.hash && observed.get(row.key)?.dropbox_hash === row.hash && observed.get(row.key)?.byte_size === row.size)),
+          `Unexpected post-backup provider identity: ${row.key}`);
+        expected.delete(row.key);
+      }
+      requireThat(!expected.size, `Post-backup provider inventory is incomplete: ${base}`);
+    }
+  }
   for (const entry of plan.successor_manifests) {
     if (entry.key !== rootKey) requireThat(sha256Hex(await mirror.read(entry.key)) === entry.sha256,
       `Changed destination manifest did not converge: ${entry.key}`);
@@ -495,45 +643,140 @@ export async function verifyMirror({ origin, mirror, plan }) {
   return { ok: true, source: plan.source, destination: plan.destination, checkpoint_converged: true };
 }
 
-export async function readMirrorReceipt(filename, approvedSha256) {
-  const stat = await lstat(filename);
-  requireThat(stat.isFile() && stat.size > 0 && stat.size < 768 * 1024 * 1024, "Invalid mirror journal file");
-  let plan, completed = false;
-  const verified = new Set();
-  const input = createReadStream(filename);
-  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
-    const record = JSON.parse(line);
-    if (!plan) {
-      requireThat(record.event === "approved_schedule" && record.original_operation?.lock && record.execution_approval,
-        "Missing mirror operation approval and lock evidence");
-      plan = authenticateMirrorPlan(record.plan, approvedSha256);
-    } else if (record.event === "mirror_delete_verified") verified.add(record.key);
-    else if (record.event === "mirror_completed") completed = record.approved_sha256 === approvedSha256;
-    else if (record.event === "mirror_failed") completed = false;
-  }
-  requireThat(completed && verified.size === plan.deletes.length && plan.deletes.every(entry => verified.has(entry.key)),
-    "Mirror journal does not prove complete exact cleanup");
-  return plan;
+// Evidence files must have a single canonical name and a stable regular-file identity.
+export async function canonicalEvidenceFile(filename) {
+  const canonical = path.resolve(filename);
+  const info = await lstat(canonical);
+  requireThat(info.isFile() && info.nlink === 1 && await realpath(canonical) === canonical,
+    "Evidence must be a canonical, unaliased regular file");
+  return canonical;
 }
 
-export async function verifyMirrorBeforeBackup(plan, { list, read, continuationReady = false, continuation = null, preservationStamps = null }) {
+export async function assertDistinctEvidenceFiles(...filenames) {
+  const seen = new Set();
+  for (const filename of filenames.filter(Boolean)) {
+    const canonical = await canonicalEvidenceFile(filename);
+    const info = await lstat(canonical);
+    const identity = `${info.dev}:${info.ino}`;
+    requireThat(!seen.has(identity), "Evidence files alias one another");
+    seen.add(identity);
+  }
+}
+
+export function assertJournalFields(record, fields) {
+  requireThat(equal(Object.keys(record).sort(), ["at_utc", "event", ...fields].sort()),
+    `Malformed journal record: ${record.event}`);
+}
+
+export async function readMirrorJournal(filename, approvedSha256) {
+  filename = await canonicalEvidenceFile(filename);
+  const before = await lstat(filename);
+  requireThat(before.size > 0 && before.size < 768 * 1024 * 1024, "Invalid mirror journal file");
+  let plan, header, terminal, index = 0, stage = "start", lastByte;
+  const hash = createHash("sha256");
+  const input = createReadStream(filename);
+  input.on("data", chunk => { hash.update(chunk); lastByte = chunk.at(-1); });
+  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+    const record = JSON.parse(line);
+    requireThat(record && typeof record.at_utc === "string" && Number.isFinite(Date.parse(record.at_utc)) && !terminal,
+      "Invalid or post-terminal mirror journal record");
+    if (!plan) {
+      assertJournalFields(record, ["journal_schema_version", "plan", "execution_approval", "original_operation"]);
+      requireThat(record.event === "approved_schedule" && record.journal_schema_version === 1 &&
+        record.original_operation?.lock && typeof record.execution_approval === "string" && record.execution_approval.trim(),
+        "Missing mirror operation approval and lock evidence");
+      plan = authenticateMirrorPlan(record.plan, approvedSha256);
+      header = record;
+      continue;
+    }
+    const entry = plan.deletes[index];
+    switch (record.event) {
+      case "mirror_preserved":
+        assertJournalFields(record, ["key", "identity"]);
+        requireThat(entry?.key === record.key && entry.preservation.kind === "quarantine" &&
+          stage === "start" && record.identity?.byte_size === entry.byte_size &&
+          record.identity?.dropbox_hash === entry.dropbox_hash && sha.test(record.identity?.sha256 ?? ""),
+        "Invalid mirror preservation record");
+        stage = "preserved";
+        break;
+      case "mirror_delete_attempt":
+        assertJournalFields(record, ["key"]);
+        requireThat(entry?.key === record.key && stage === (entry.preservation.kind === "quarantine" ? "preserved" : "start"),
+          "Invalid mirror deletion intent");
+        stage = "attempt";
+        break;
+      case "mirror_delete_verified":
+        assertJournalFields(record, ["key"]);
+        requireThat(entry?.key === record.key && stage === "attempt", "Invalid mirror deletion verification");
+        index++;
+        stage = "start";
+        break;
+      case "mirror_completed":
+        assertJournalFields(record, ["approved_sha256"]);
+        requireThat(index === plan.deletes.length && stage === "start" && record.approved_sha256 === approvedSha256,
+          "Mirror completion does not account for the exact approved schedule");
+        terminal = record.event;
+        break;
+      case "mirror_failed":
+        assertJournalFields(record, ["key", "error"]);
+        requireThat(typeof record.error === "string" && (record.key === null ||
+          record.key === entry?.key || record.key === plan.deletes[index - 1]?.key), "Invalid mirror failure record");
+        terminal = record.event;
+        break;
+      default: throw new Error("Unknown mirror journal event");
+    }
+  }
+  const after = await lstat(filename);
+  requireThat(header && lastByte === 10 && equal(fileStamp(before), fileStamp(after)),
+    "Mirror journal is truncated or changed while reading");
+  return { plan, header, terminal, journal_path: filename, journal_sha256: hash.digest("hex") };
+}
+
+export async function verifyMirrorJournalChain(plan) {
+  requireThat(Array.isArray(plan.chain) && plan.chain.length > 0 && plan.chain.length <= 32 &&
+    plan.chain[0].path === plan.input.journal_path && plan.chain[0].plan_sha256 === plan.input.approved_sha256,
+  "Mirror journal lacks its upstream retirement authority");
+  await assertDistinctEvidenceFiles(...plan.chain.map(link => link.path));
+  for (const link of plan.chain) {
+    requireThat(link.path === await canonicalEvidenceFile(link.path), "Noncanonical upstream journal reference");
+    requireThat(await fileHash(link.path, 768 * 1024 * 1024) === link.sha256, "Upstream retirement journal changed");
+  }
+}
+
+export async function readMirrorReceipt(filename, approvedSha256) {
+  const journal = await readMirrorJournal(filename, approvedSha256);
+  requireThat(journal.terminal === "mirror_completed", "Mirror journal does not prove complete exact cleanup");
+  return journal.plan;
+}
+
+export function approvedProviderSuccessor(actual, expected, evidence) {
+  const observed = evidence?.observed.get(actual.key);
+  return expected && actual.type !== "directory" && actual.id === expected.id && actual.hash !== expected.hash &&
+    evidence?.manifestStates.get(actual.key) === "successor" &&
+    observed?.byte_size === actual.size && observed.dropbox_hash === actual.hash;
+}
+
+export async function verifyMirrorBeforeBackup(plan, { list, read, stat, continuationReady = false, continuation = null, preservationStamps = null }) {
   if (continuation) requireThat(continuation.plan?.original_mirror?.approved_sha256 === digest(plan) &&
     continuation.plan?.original_mirror?.plan_sha256 === digest(plan) &&
     digest(continuation.plan?.r2_retirement_evidence) === digest({ input: plan.input, chain: plan.chain }),
   "Retirement continuation receipt is linked to a different mirror operation");
+  const authorityStates = new Map();
   for (const [key, before, after] of [
     [rootKey, plan.predecessor.root_sha256, plan.source.canonical_root.sha256],
     [latestKey, plan.predecessor.latest_sha256, plan.source.latest_global.sha256],
   ]) {
     const current = sha256Hex(await read(key));
     requireThat(current === after || current === before, `Destination authority changed before backup: ${key}`);
+    authorityStates.set(key, current === before ? "predecessor" : "successor");
   }
   const deferred = new Map(plan.deferred.map(entry => [entry.key, entry]));
   const retained = new Set(plan.retained_file_keys);
   const changed = new Map(plan.successor_manifests.map(entry => [entry.key, entry]));
-  const unaffected = [];
+  const unaffected = [], observed = new Map(), manifestStates = new Map();
   for (const folder of Object.keys(plan.affected_listings)) {
     for (const [key, actual] of mirrorListingIdentities(await list(folder), folder)) {
+      observed.set(key, actual);
       const entry = deferred.get(key);
       if (entry) {
         if (continuation) throw new Error(`Retirement continuation receipt contradicts present deferred Parquet: ${key}`);
@@ -552,6 +795,7 @@ export async function verifyMirrorBeforeBackup(plan, { list, read, continuationR
     const text = await read(entry.key);
     const hash = sha256Hex(text);
     requireThat(hash === entry.sha256 || hash === entry.predecessor_sha256, `Destination manifest drift before backup: ${entry.key}`);
+    manifestStates.set(entry.key, hash === entry.predecessor_sha256 ? "predecessor" : "successor");
     if (continuation || continuationReady) {
       // A legitimate predecessor aggregate/connector manifest may remain until
       // normal backup. Only a direct Parquet reference requires prior copy.
@@ -568,10 +812,29 @@ export async function verifyMirrorBeforeBackup(plan, { list, read, continuationR
     requireThat(archive.sha256 === preservation.sha256 && archive.byte_size === byte_size && archive.dropbox_hash === dropbox_hash,
       `Deferred mirror Parquet preservation changed: ${key}`);
   }
+  for (const entry of plan.deletes) {
+    requireThat(await realpath(entry.preservation.path) === entry.preservation.path, `Preservation path changed: ${entry.key}`);
+    const preserved = await mirrorFileIdentity(entry.preservation.path);
+    requireThat(preserved.byte_size === entry.byte_size && preserved.dropbox_hash === entry.dropbox_hash &&
+      (!entry.preservation.sha256 || entry.preservation.sha256 === preserved.sha256),
+    `Independent mirror preservation changed: ${entry.key}`);
+  }
+  for (const { key, path: filename, ...expected } of plan.settled_quarantine) {
+    requireThat(await realpath(filename) === filename && equal(await mirrorFileIdentity(filename), expected), `Quarantine evidence changed: ${key}`);
+  }
+  const scheduled = new Set([...plan.deletes, ...plan.deferred].map(entry => entry.key));
+  for (const entry of plan.archive?.objects ?? []) if (!scheduled.has(entry.key)) await verifyArchiveRecord(entry, plan.archive.root);
+  if (stat) {
+    const bases = new Set(Object.keys(plan.affected_listings));
+    for (const entry of [...plan.deletes, ...plan.settled_quarantine]) if (!coveredByListing(entry.key, bases)) {
+      requireThat(!await stat(entry.key), `Retired mirror object remains: ${entry.key}`);
+    }
+  }
   for (const base of plan.absent_ancestor_bases) {
     if (!Object.hasOwn(plan.affected_listings, base)) requireThat(!(await list(base)).length,
       `Retired destination aggregate is not absent: ${base}`);
   }
+  return { observed, manifestStates, authorityStates };
 }
 
 export { generation };

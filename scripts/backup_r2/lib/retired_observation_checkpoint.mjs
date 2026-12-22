@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { isDeepStrictEqual as equal } from "node:util";
 import {
-  observationMonthStateShardKey, setStateRootProcessedHash, stateMonthEntry,
+  stableJson, sha256Hex, observationMonthStateShardKey, setStateRootProcessedHash, stateMonthEntry,
   validateObservationMonthInventoryShard, validateObservationMonthState,
 } from "./hierarchical_backup_v2.mjs";
 import {
@@ -11,6 +13,85 @@ import { validateR2HistoryV2ObservationsAggregateManifest } from "../../../worke
 
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+export function protectedCheckpoint(state) {
+  const { observations: _observations, global_units: { observations_timeseries_latest: _latest, ...globals }, ...domains } = state;
+  return digest({ ...domains, global_units: globals });
+}
+
+// Record the precise intended root before publication. The ordinary backup
+// owner is the sole producer; an operator retains and supplies its digest.
+// A crash after publication can therefore be admitted by exact readback.
+export function writeRetirementCheckpointEvidence(filename, report) {
+  const canonical = path.resolve(filename);
+  requireThat(fs.realpathSync(path.dirname(canonical)) === path.dirname(canonical),
+    "Checkpoint evidence directory must be canonical");
+  const envelope = { report, approvedSha256: digest(report) };
+  const file = fs.openSync(canonical, "wx", 0o600);
+  try {
+    fs.writeFileSync(file, JSON.stringify(envelope) + "\n");
+    fs.fsyncSync(file);
+  } finally { fs.closeSync(file); }
+  const directory = fs.openSync(path.dirname(canonical), "r");
+  try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+  return { path: canonical, sha256: envelope.approvedSha256 };
+}
+
+export function readRetirementCheckpointEvidence(reference, { plan, mirrorOperation, destinationRootId, inventory,
+  checkpointSha256, phase = "preparation", cleanup = null, depth = 0, allowPending = false }) {
+  requireThat(depth < 32, "Retirement preparation evidence chain exceeds its bound");
+  requireThat(reference && /^[a-f0-9]{64}$/.test(reference.sha256 ?? ""), "Authenticated retirement checkpoint evidence is required");
+  const filename = path.resolve(reference.path);
+  const before = fs.lstatSync(filename);
+  requireThat(filename === reference.path && fs.realpathSync(filename) === filename && before.isFile() && before.nlink === 1 &&
+    before.size <= 16 * 1024 * 1024, "Invalid checkpoint evidence file identity");
+  const envelope = JSON.parse(fs.readFileSync(filename, "utf8"));
+  const after = fs.lstatSync(filename);
+  const report = envelope.report;
+  requireThat(equal([before.dev, before.ino, before.size, before.mtimeMs, before.ctimeMs],
+    [after.dev, after.ino, after.size, after.mtimeMs, after.ctimeMs]) &&
+    envelope.approvedSha256 === reference.sha256 && digest(report) === reference.sha256 &&
+    report.kind === "retirement_checkpoint_publication" && report.schema_version === 1 && report.phase === phase &&
+    equal(report.original_mirror, mirrorOperation) &&
+    equal(report.r2_retirement_evidence, { input: plan.input, chain: plan.chain }) &&
+    report.predecessor_checkpoint_sha256 === plan.predecessor.checkpoint_sha256 &&
+    equal(report.target, plan.target) && equal(report.source, plan.source) && report.destination === plan.destination &&
+    report.destination_root_id === destinationRootId && report.generation === "v3" &&
+    report.operation?.owner === "r2_history_dropbox_backup" && report.operation?.acquired === true &&
+    report.operation?.outcome === "held" && report.operation?.run_id && report.operation?.logical_identity &&
+    (report.checkpoint_sha256 === checkpointSha256 || (allowPending && report.retirement_converged !== true &&
+      (report.input_checkpoint_sha256 === checkpointSha256 || report.observed_checkpoint_sha256 === checkpointSha256))) &&
+    report.checkpoint_state && sha256Hex(stableJson(report.checkpoint_state)) === report.checkpoint_sha256 &&
+    /^[a-f0-9]{64}$/.test(report.protected_checkpoint_sha256 ?? "") &&
+    (!inventory || report.inventory_sha256 === sha256Hex(stableJson(inventory))) &&
+    equal(report.cleanup, cleanup),
+  "Retirement checkpoint publication evidence differs from the approved operation or current authority");
+  requireThat(report.input_checkpoint_sha256 === plan.predecessor.checkpoint_sha256 || report.previous_preparation || report.previous_final,
+    "Checkpoint publication lacks authenticated predecessor progress");
+  if (report.previous_final) {
+    requireThat(phase === "final", "Preparation cannot consume a final backup publication");
+    const previous = readRetirementCheckpointEvidence(report.previous_final, { plan, mirrorOperation, destinationRootId,
+      inventory, checkpointSha256: report.input_checkpoint_sha256, phase: "final", cleanup, depth: depth + 1 });
+    requireThat(!previous.retirement_converged && equal(previous.previous_preparation, report.previous_preparation),
+      "Final backup continuation changed its preparation authority");
+  } else if (report.previous_preparation) {
+    readRetirementCheckpointEvidence(report.previous_preparation, { plan, mirrorOperation, destinationRootId,
+      inventory, checkpointSha256: report.input_checkpoint_sha256, depth: depth + 1 });
+  }
+  return report;
+}
+
+export async function verifyProtectedCheckpointShards(stateRoot, read) {
+  const pointers = [stateRoot.global_units.observation_run_manifests, stateRoot.core,
+    ...(stateRoot.timeseries_binding?.ranges ?? []), ...(stateRoot.timeseries_binding_packs?.ranges ?? [])].filter(Boolean);
+  const seen = new Set();
+  for (const { state_shard_key: key, state_shard_hash: sha } of pointers) {
+    if (!sha) continue;
+    requireThat(key && !seen.has(key) && sha256Hex(await read(key)) === sha,
+      `Protected checkpoint shard differs from its authenticated pointer: ${key}`);
+    seen.add(key);
+  }
+}
 
 const yearMap = root => new Map((root?.observations?.years ?? []).map(year => [year.year, year]));
 const monthMap = year => new Map((year?.months ?? []).map(month => [month.month, month]));
@@ -30,10 +111,9 @@ function successorManifestHashes(plan) {
 
 export async function validateExplainedRetirementCheckpointProgress({ plan, stateRoot, stateRootPrefix,
   loadCheckpointMonth, inventory = null, loadInventoryMonth = null, loadSourceMonthManifest = null,
-  observationsPrefix = null }) {
+  observationsPrefix = null, preparation = null, verifyAllShards = false }) {
   const predecessor = JSON.parse(plan.prior_checkpoint);
-  const { observations: _observations, global_units: { observations_timeseries_latest: _latest, ...globals }, ...domains } = stateRoot;
-  requireThat(digest({ ...domains, global_units: globals }) === plan.protected_checkpoint_sha256,
+  requireThat(protectedCheckpoint(stateRoot) === (preparation?.protected_checkpoint_sha256 ?? plan.protected_checkpoint_sha256),
     "Unexplained non-observation checkpoint progress during retirement continuation");
   const previousHash = predecessor.observations.processed_source_root_hash;
   requireThat([null, previousHash].includes(stateRoot.observations.processed_source_root_hash),
@@ -46,7 +126,10 @@ export async function validateExplainedRetirementCheckpointProgress({ plan, stat
       currentLatest.processed_source_sha256 === sha256 && currentLatest.byte_size === byteSize),
   "Checkpoint latest-timeseries progress is outside the approved predecessor and retirement source");
 
+  if (preparation || verifyAllShards) await verifyProtectedCheckpointShards(stateRoot, loadCheckpointMonth);
   const priorRoot = yearMap(predecessor), currentRoot = yearMap(stateRoot);
+  requireThat(equal([...priorRoot.keys()].sort(), [...currentRoot.keys()].sort()),
+    "Checkpoint year membership changed before retirement finalisation");
   const sourceYears = new Map((inventory?.observations?.years ?? []).map(year => [year.year, year]));
   const sourceMonths = new Map((inventory?.observations?.years ?? []).flatMap(year =>
     year.months.map(month => [`${year.year}-${month.month}`, month])));
@@ -91,6 +174,10 @@ export async function validateExplainedRetirementCheckpointProgress({ plan, stat
       [...retiredMonths].some(period => period.startsWith(`${year}-`));
     if (!scoped) {
       requireThat(equal(currentYear, priorYear), `Unaffected checkpoint year changed: ${year}`);
+      if (preparation || verifyAllShards) for (const month of currentYear?.months ?? []) {
+        requireThat(sha256Hex(await loadCheckpointMonth(month.state_shard_key)) === month.state_shard_hash,
+          `Unaffected checkpoint shard changed: ${year}-${month.month}`);
+      }
       continue;
     }
     requireThat(Boolean(currentYear) === Boolean(priorYear) ||
@@ -101,8 +188,8 @@ export async function validateExplainedRetirementCheckpointProgress({ plan, stat
     requireThat([priorYear?.processed_source_year_hash ?? null, sourceYearHash, null].includes(currentYear.processed_source_year_hash),
       `Checkpoint year progress is unexplained: ${year}`);
     const priorMonths = monthMap(priorYear), currentMonths = monthMap(currentYear);
-    for (const [month, priorSummary] of priorMonths) requireThat(currentMonths.has(month),
-      `Checkpoint month disappeared before retirement finalisation: ${year}-${month}`);
+    requireThat(equal([...priorMonths.keys()].sort(), [...currentMonths.keys()].sort()),
+      `Checkpoint month membership changed before retirement finalisation: ${year}`);
     for (const [month, currentSummary] of currentMonths) {
       const period = `${year}-${month}`;
       const priorSummary = priorMonths.get(month) ?? null;
@@ -110,6 +197,8 @@ export async function validateExplainedRetirementCheckpointProgress({ plan, stat
       const periodScoped = affectedPeriods.has(period) || retiredMonths.has(period) || retiredYears.has(year);
       if (!periodScoped) {
         requireThat(equal(currentSummary, priorSummary), `Unaffected checkpoint month changed: ${period}`);
+        if (preparation || verifyAllShards) requireThat(sha256Hex(await loadCheckpointMonth(currentSummary.state_shard_key)) === currentSummary.state_shard_hash,
+          `Unaffected checkpoint shard changed: ${period}`);
         continue;
       }
       requireThat(priorSummary || sourceMonth || retiredMonths.has(period) || retiredYears.has(year),
@@ -134,7 +223,7 @@ export async function validateExplainedRetirementCheckpointProgress({ plan, stat
       const previousState = priorShard ? validateObservationMonthState(priorShard, year, month) :
         validateObservationMonthState(null, year, month);
       const previousDays = new Map(previousState.days.map(day => [day.day_utc, day]));
-      requireThat([...previousDays.keys()].every(day => currentState.days.some(item => item.day_utc === day)),
+      requireThat(previousDays.size === currentState.days.length && [...previousDays.keys()].every(day => currentState.days.some(item => item.day_utc === day)),
         `Predecessor checkpoint day disappeared before retirement finalisation: ${period}`);
       const sourceInfo = sourceMonthStates.get(period);
       const sourceDays = sourceInfo?.days ?? new Map();
@@ -149,8 +238,9 @@ export async function validateExplainedRetirementCheckpointProgress({ plan, stat
         if (previousDay && day.manifest_hash === previousDay.manifest_hash) {
           requireThat(day.copied_at === previousDay.copied_at, `Unaffected checkpoint day changed: ${day.day_utc}`);
         }
-        if (day.manifest_hash !== previousDay?.manifest_hash) requireThat(Boolean(day.copied_at),
-          `Changed checkpoint day lacks copied-at evidence: ${day.day_utc}`);
+        if (day.manifest_hash !== previousDay?.manifest_hash) requireThat(Boolean(day.copied_at) &&
+          successor.days.has(day.day_utc) && (!previousDay || inventoryDay),
+          `Changed checkpoint day lacks approved successor evidence: ${day.day_utc}`);
         if (inventory && !inventoryDay) requireThat(retiredDays.has(day.day_utc) || retiredMonths.has(period) || retiredYears.has(year),
           `Checkpoint contains a day absent from source inventory and retirement scope: ${day.day_utc}`);
       }
@@ -174,23 +264,23 @@ export async function validateExplainedRetirementCheckpointProgress({ plan, stat
 }
 
 export async function validateRetiredCheckpointAdmission({ plan, inventory, stateRoot, checkpointSha256, loadMonth,
-  loadCheckpointMonth, loadSourceMonthManifest, continuation = null, stateRootPrefix, observationsPrefix }) {
+  loadCheckpointMonth, loadSourceMonthManifest, preparation = null, stateRootPrefix, observationsPrefix }) {
   const { units, source, predecessor } = plan;
-  const currentHash = stateRoot.observations.processed_source_root_hash;
   requireThat(inventory.observations.source_root_hash === source.root_content_hash &&
     inventory.global_units.observations_timeseries_latest.sha256 === source.latest_global.sha256,
   "Retirement receipt does not match current backup inventory authority");
-  const explainedContinuationProgress = continuation?.plan?.original_mirror?.approved_sha256 === digest(plan) &&
-    digest(continuation.plan.r2_retirement_evidence) === digest({ input: plan.input, chain: plan.chain }) &&
-    continuation.plan.checkpoint?.sha256 === checkpointSha256 &&
-    continuation.plan.checkpoint.processed_source_root_hash === currentHash &&
-    continuation.plan.checkpoint.processed_latest_sha256 === stateRoot.global_units.observations_timeseries_latest?.processed_source_sha256;
-  const explainedPartialProgress = checkpointSha256 !== predecessor.checkpoint_sha256 && !explainedContinuationProgress &&
-    await validateExplainedRetirementCheckpointProgress({ plan, stateRoot, stateRootPrefix, loadCheckpointMonth,
-      inventory, loadInventoryMonth: loadMonth, loadSourceMonthManifest, observationsPrefix });
   requireThat(checkpointSha256 && (checkpointSha256 === predecessor.checkpoint_sha256 ||
-    explainedContinuationProgress || explainedPartialProgress),
-  "Dropbox checkpoint drifted from the approved retirement predecessor or linked continuation progress");
+    preparation?.checkpoint_sha256 === checkpointSha256),
+  "Dropbox checkpoint drifted from the approved retirement predecessor or authenticated preparation");
+  const advanced = checkpointSha256 !== predecessor.checkpoint_sha256 || Boolean(preparation);
+  const scopedInputsAvailable = Boolean(loadCheckpointMonth && plan.prior_checkpoint);
+  // Verify affected child shards whenever the scoped inputs are available.
+  // Advanced progress always requires validation, even if an input is missing:
+  // the validator must still fail closed. Only advanced progress needs the full scan.
+  if (scopedInputsAvailable || advanced) {
+    await validateExplainedRetirementCheckpointProgress({ plan, stateRoot, stateRootPrefix, loadCheckpointMonth,
+      inventory, loadInventoryMonth: loadMonth, loadSourceMonthManifest, observationsPrefix, preparation, verifyAllShards: advanced });
+  }
   const months = new Map(inventory.observations.years.flatMap(year => year.months.map(month => [`${year.year}-${month.month}`, month])));
   const years = new Set(inventory.observations.years.map(item => item.year));
   for (const year of units.years) requireThat(!years.has(year), `Retired year remains in inventory: ${year}`);
