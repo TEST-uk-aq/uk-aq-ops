@@ -157,6 +157,8 @@ class DelegationClient:
         timings = {}
         baseline = observe(self.operator, task["repo"], request.get("files", []), request.get("read_files", []),
                            timings=timings)
+        from overnight_toolbox_source import require_selected_docs_revision
+        require_selected_docs_revision(baseline["docs_revision"], request.get("docs_revision"))
         request_id = fingerprint([request, baseline, self.config["client"]])
         if persist is not None:
             persist(request_id, request)
@@ -179,6 +181,8 @@ class DelegationClient:
         timings = {}
         baseline = observe(self.operator, task["repo"], request.get("files", []), request.get("read_files", []),
                            timings=timings)
+        from overnight_toolbox_source import require_selected_docs_revision
+        require_selected_docs_revision(baseline["docs_revision"], request.get("docs_revision"))
         result = self.call("automatic_admit", {"job": job, "sha256": sha256, "baseline": baseline})
         prior_performance = result.get("performance")
         if not isinstance(prior_performance, dict):

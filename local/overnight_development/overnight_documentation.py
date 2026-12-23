@@ -22,7 +22,8 @@ from overnight_queue import (TERMINAL, cancel, enqueue_run, execution_capacity, 
                              reprioritize, require_settled_handover)
 from overnight_runner import Runner
 from overnight_state import lock, write_atomic
-from overnight_toolbox_source import permitted_source, safe_text
+from overnight_toolbox_source import (permitted_source, safe_text, approved_revision, current_docs_revision,
+                                      registered_docs_git)
 from overnight_workspace import MAX_FILE
 
 ACTIONS = {"list", "read", "write", "edit", "check", "complete", "block"}
@@ -173,26 +174,50 @@ def committed(root, revision, name):
     return data
 
 
-def baseline(config, catalogue, policy, docs_revision, documents):
+def baseline(store, config, catalogue, policy, docs_revision, documents, *, recorded=None):
     resolved = catalogue.get("toolbox", {}).get("resolved_catalogue", {})
-    docs = resolved["system_docs"]
-    if docs["owner"] != config["test_owner"] or docs["repository"] != config["docs_repo"]:
-        raise PolicyError("System Docs registration differs from the approved TEST identity")
-    root, identity = checkout_identity(docs["root"], docs["owner"], docs["repository"])
-    if git(root, "rev-parse", "HEAD^{commit}").decode().strip() != docs_revision:
-        raise PolicyError("Requested committed System Docs baseline is stale")
+    reader = registered_docs_git(catalogue, config, store.root)
+    head = (current_docs_revision(reader, docs_revision) if recorded is None else
+            approved_revision(reader.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip()))
+    if recorded is not None and head != docs_revision:
+        try:
+            reader.run("merge-base", "--is-ancestor", docs_revision, head, limit=32)
+        except PolicyError:
+            raise PolicyError("Pinned documentation proposal is outside current System Docs ancestry") from None
     sources = {}
     bodies = {}
     docs_paths = sorted(set(policy["contract_reads"]) | set(documents))
-    docs_instructions = instructions(root, identity, {}, docs_paths, archive=True, current=True)
+    applicable = {"AGENTS.md", "AGENTS.override.md"}
     for name in docs_paths:
+        for directory in Path(name).parents:
+            applicable.update(str(directory / filename) for filename in ("AGENTS.md", "AGENTS.override.md"))
+    docs_instructions = {}
+    for name, blob in reader.exact_committed_many(docs_revision, sorted(applicable)).items():
+        if blob.state == "present":
+            docs_instructions[name] = blob.digest
+        elif blob.state != "missing" or name == "AGENTS.md":
+            raise PolicyError("Committed documentation instruction authority is unavailable")
+    if recorded is not None:
+        recorded_sources = recorded.get("sources")
+        recorded_instructions = recorded.get("docs_instructions")
+        if not isinstance(recorded_sources, dict) or not isinstance(recorded_instructions, dict):
+            raise PolicyError("Recorded documentation pin evidence is unavailable")
+        if docs_instructions != recorded_instructions:
+            raise PolicyError("Pinned documentation instructions differ from the recorded authority")
+    for name, blob in reader.exact_committed_many(docs_revision, docs_paths).items():
+        if blob.state != "present":
+            raise PolicyError("Pinned documentation source is unavailable")
         key = "docs/" + name
-        body = committed(root, docs_revision, name)
-        bodies[key] = body
-        sources[key] = {"revision": docs_revision, "sha256": content_digest(body), "path": name,
+        expected = (recorded.get("sources", {}).get(key, {}).get("sha256")
+                    if recorded is not None else None)
+        if recorded is not None and (expected is None or expected != blob.digest):
+            raise PolicyError("Pinned documentation contract differs from its recorded SHA-256")
+        bodies[key] = blob.data
+        sources[key] = {"revision": docs_revision, "sha256": blob.digest, "path": name,
                         "repository": config["docs_repo"]}
-    if git(root, "rev-parse", "HEAD^{commit}").decode().strip() != docs_revision:
-        raise PolicyError("System Docs advanced during baseline capture")
+    reader.validate_root()
+    if reader.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip() != head:
+        raise PolicyError("System Docs advanced during baseline capture; prepare again")
     for repo, paths in policy["source_reads"].items():
         entry = resolved["repositories"][repo]
         registration = entry["registration"]
@@ -200,7 +225,15 @@ def baseline(config, catalogue, policy, docs_revision, documents):
             raise PolicyError("Documentation source must be an approved TEST repository")
         source, source_identity = checkout_identity(entry["local_checkout"]["root"], registration["owner"], registration["repository"])
         with checkout_lock(source, shared=True):
-            revision = git(source, "rev-parse", "HEAD^{commit}").decode().strip()
+            current = git(source, "rev-parse", "HEAD^{commit}").decode().strip()
+            revision = current if recorded is None else recorded["sources"][f"source/{repo}/{paths[0]}"]["revision"]
+            if revision != current:
+                try:
+                    git(source, "merge-base", "--is-ancestor", revision, current, limit=32)
+                except PolicyError:
+                    raise PolicyError("Pinned documentation source is outside current TEST ancestry") from None
+            # Application-source instructions and current registered identity remain
+            # protected; only the admitted committed source revision is historical.
             authority = instructions(source, source_identity, {}, paths, archive=True, current=True)
             for name in paths:
                 if not permitted_source(name, entry["policy"]["read"]):
@@ -213,7 +246,7 @@ def baseline(config, catalogue, policy, docs_revision, documents):
                 bodies[key] = body
                 sources[key] = {"revision": revision, "sha256": content_digest(body), "repository": repo,
                                 "path": name, "instructions": authority}
-            if git(source, "rev-parse", "HEAD^{commit}").decode().strip() != revision:
+            if git(source, "rev-parse", "HEAD^{commit}").decode().strip() != current:
                 raise PolicyError("TEST source advanced during baseline capture")
     if sum(map(len, bodies.values())) > 3_000_000:
         raise PolicyError("Documentation source scope exceeds the bounded evidence budget")
@@ -243,7 +276,7 @@ def submit(store, operator, binding, request):
     with lock(store.root / "initial-launch.lock"), active(store, operator, binding) as (policy, config, catalogue, usage, policy_pin):
         if not set(documents) <= set(policy["documents"]):
             raise PolicyError("Requested documents exceed standing documentation authority")
-        pinned, bodies = baseline(config, catalogue, policy, request["docs_revision"], documents)
+        pinned, bodies = baseline(store, config, catalogue, policy, request["docs_revision"], documents)
         until = min(time.time()+policy["max_seconds"], policy["expires_epoch"])
         repo = config["docs_repo"]
         scope = {"binding": binding, "operator": str(operator.path), "policy": policy["id"],
@@ -278,14 +311,15 @@ def submit(store, operator, binding, request):
 
 
 @contextmanager
-def admission_authority(store, run):
+def admission_authority(store, run, *, initial=True):
     scope = run["manifest"]["documentation"]
     operator = Operator(scope["operator"])
     with active(store, operator, scope["binding"]) as (policy, config, catalogue, usage, digest):
         if (scope["policy_sha256"] != digest or config != run["config"] or usage != run["manifest"]["usage"]
                 or run["deadline"] > policy["expires_epoch"]):
             raise PolicyError("Queued documentation authority changed")
-        pinned, bodies = baseline(config, catalogue, policy, scope["docs_revision"], scope["documents"])
+        pinned, bodies = baseline(store, config, catalogue, policy, scope["docs_revision"], scope["documents"],
+                                  recorded=None if initial else scope["baseline"])
         if pinned != scope["baseline"]:
             raise PolicyError("Queued documentation baseline changed")
         yield bodies

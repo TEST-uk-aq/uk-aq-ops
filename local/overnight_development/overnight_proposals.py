@@ -78,28 +78,47 @@ def catalogue_review(config, catalogue, root, *, cache=False):
     return catalogue
 
 
-def resolve_catalogue(store, config, catalogue, *, cache=False, return_aliases=False):
+def resolve_catalogue(store, config, catalogue, *, cache=False, return_aliases=False,
+                      requested_docs_revision=None, contracts=()):
     config = validate_config(deepcopy(config), store.root, fill_tool_hashes=True)
     catalogue = deepcopy(catalogue)
     toolbox = catalogue.get("toolbox", {})
     resolved = toolbox.get("resolved_catalogue") if isinstance(toolbox, dict) else None
     aliases = reviewed_repository_aliases(resolved, catalogue, config["test_owner"])
+    docs_authority = None
+    # Legacy scratch-only manifests may have no registered documentation at all.
+    # A configured registration, overnight proposal, or explicit revision must
+    # resolve through the ordinary authoritative checkout.
+    if (resolved is not None or catalogue.get("local_system_docs") or config.get("docs_checkout")
+            or catalogue["defaults"]["mode"] == "overnight" or requested_docs_revision is not None):
+        from overnight_toolbox_source import capture_docs_authority, registered_docs_git
+        reader = registered_docs_git(catalogue, config, store.root)
+        docs_authority = capture_docs_authority(reader, requested_docs_revision, contracts)
+        catalogue["local_system_docs"] = docs_authority["root"]
+        catalogue["defaults"]["docs_revision"] = docs_authority["revision"]
+    else:
+        catalogue["defaults"].pop("docs_revision", None)
     # The local manager's standalone sources and promotion reviews convey no executor authority.
     catalogue.pop("toolbox", None)
     catalogue = catalogue_review(config, catalogue, store.root, cache=cache)
-    return (config, catalogue, aliases) if return_aliases else (config, catalogue)
+    return (config, catalogue, aliases, docs_authority) if return_aliases else (config, catalogue)
 
 
 def propose(store, config, catalogue, request):
     if "start_at" in request:
         raise PolicyError("Use prepare-run for scheduled initial startup")
-    config, catalogue, aliases = resolve_catalogue(store, config, catalogue, return_aliases=True)
+    config, catalogue, aliases, authority = resolve_catalogue(
+        store, config, catalogue, return_aliases=True, requested_docs_revision=request.get("docs_revision"))
     manifest = compile_manifest(config, catalogue, request, store.root, repository_aliases=aliases)
+    if authority is not None:
+        manifest["docs_authority"] = authority
+        from overnight_checkout import verify_prepared_docs
+        verify_prepared_docs(config, manifest)
     return save_proposal(store, config, catalogue, manifest)
 
 
 def compile_manifest(config, catalogue, request, root, *, provisional=False, prepared=None, repository_aliases=None):
-    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort", "start_at",
+    keys(request, ("repositories", "tasks"), ("operations", "deadline", "reserves", "reasoning_effort", "start_at", "docs_revision",
                                              *(("templates",) if prepared is not None else ())))
     defaults = catalogue["defaults"]
     keys(defaults, ("mode", "usage", "turns_per_task", "experiments_per_task", "max_tasks", "exclusions"),
@@ -195,12 +214,12 @@ def save_proposal(store, config, catalogue, manifest, *, ident=None, preflight=N
 
 
 def capability_fingerprint(config, catalogue, manifest):
-    if manifest.get("development_profile") != "daytime":
-        return fingerprint([config, catalogue])
-    # Current committed authority is pinned to the job, not to persistent
-    # machine permissions. Its ordinary advancement needs no capability review.
+    # Current committed authority is pinned to each proposal, independently of
+    # persistent machine capabilities.
     permissions = deepcopy(catalogue)
     permissions["defaults"].pop("docs_revision", None)
+    if manifest.get("development_profile") != "daytime":
+        return fingerprint([config, permissions])
     if "permission_ceiling" in manifest:
         repo = manifest["tasks"][0]["repo"]
         permissions["repositories"][repo]["policy"] = manifest["permission_ceiling"]
@@ -241,7 +260,10 @@ def summary(store, ident):
                 "scope": (SINGLE_OBJECTIVE_FINDINGS_SCOPE if manifest.get("development_profile") == "daytime" else
                           SHARED_FINDINGS_SCOPE if manifest.get("shared_findings") else "Disabled for this legacy proposal.")
             },
-            "usage": manifest["usage"], "docs_revision": manifest.get("docs_revision"), "objectives": manifest["tasks"], "exclusions": manifest["exclusions"],
+            "usage": manifest["usage"], "docs_revision": manifest.get("docs_revision"),
+            "docs_files": (direct["docs_files"] if direct and "docs_files" in direct
+                           else manifest.get("docs_authority", {}).get("files", {})),
+            "objectives": manifest["tasks"], "exclusions": manifest["exclusions"],
             "budgets": {key: manifest[key] for key in ("turns_per_task", "experiments_per_task", "max_tasks")},
             "repositories": {name: {key: spec[key] for key in ("branch", "git", "read", "write", "checks", "agents_sha256", "agents_files", "baseline_revision")
                                      if key in spec} for name, spec in manifest["repos"].items()},
@@ -272,6 +294,8 @@ def authorise(store, ident, digest, evidence_path=None, *, operator_confirmed=Fa
             raise PolicyError("Daytime proposals require exact launch-run and local operator confirmation")
         validate_config(config, store.root)
         validate_manifest(manifest, config, store.root)
+        from overnight_checkout import verify_prepared_docs
+        verify_prepared_docs(config, manifest)
         has_evidence = any(op["class"] == "evidence" for op in manifest["operations"].values())
         if daytime_boundary is not None:
             if (manifest.get("development_profile") != "daytime"

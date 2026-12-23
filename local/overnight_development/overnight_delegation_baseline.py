@@ -128,8 +128,10 @@ def _observe_locked(operator, repo, writes, read_files, *, recorded_archives=Non
                              current=True, timings=timings)
     if docs_authority is None:
         with _timed(timings, "docs_revision_verification_seconds"):
-            docs, _ = checkout_identity(docs_entry["root"], docs_entry["owner"], docs_entry["repository"])
-            docs_head = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+            from overnight_toolbox_source import current_docs_revision, registered_docs_git
+            reader = registered_docs_git(operator.catalogue(), local_repository_config(operator, __file__),
+                                         operator.path.parent)
+            docs_head = current_docs_revision(reader)
             authority_revision = docs_head
     else:
         with _timed(timings, "docs_revision_verification_seconds"):

@@ -657,7 +657,7 @@ def validate_check_rules(checks, config):
 def validate_manifest(manifest, config, root, *, provisional=False):
     keys(manifest, ("version", "mode", "deadline", "usage", "turns_per_task", "experiments_per_task",
                     "max_tasks", "repos", "operations", "tasks", "exclusions"),
-         ("docs_revision", "templates", "shared_findings", "reasoning_effort", "controller_sha256", "start_at", "baseline_policy",
+         ("docs_revision", "docs_authority", "templates", "shared_findings", "reasoning_effort", "controller_sha256", "start_at", "baseline_policy",
           "exhaustion_policy", "management_minutes", "historical_findings", "development_profile",
           "manager_client", "manager_account", "usage_phase", "direct_checkout", "codex_sha256",
           "air_baseline", "delegation_request_id", "permission_ceiling", "daytime_boundary_sha256",
@@ -674,6 +674,18 @@ def validate_manifest(manifest, config, root, *, provisional=False):
         (not provisional and not config.get("docs_checkout")) or not REVISION.fullmatch(manifest.get("docs_revision", ""))
     ):
         raise PolicyError("Pin an authoritative TEST System Docs revision and configure its checkout")
+    if "docs_authority" in manifest:
+        authority = manifest["docs_authority"]
+        keys(authority, ("root", "identity", "revision", "files"))
+        if (authority["revision"] != manifest.get("docs_revision") or
+                not REVISION.fullmatch(authority["revision"]) or not isinstance(authority["root"], str)
+                or not Path(authority["root"]).is_absolute() or not isinstance(authority["identity"], list)
+                or len(authority["identity"]) != 2 or not all(type(v) is int and v >= 0 for v in authority["identity"])
+                or not isinstance(authority["files"], dict) or not authority["files"]):
+            raise PolicyError("Incomplete recorded System Docs authority")
+        for name, digest in authority["files"].items():
+            if relative(name).parts[0] != "system_docs" or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise PolicyError("Invalid recorded System Docs contract identity")
     until = deadline(manifest["deadline"])
     if until <= time.time():
         raise PolicyError("Deadline has already passed")

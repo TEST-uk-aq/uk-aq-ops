@@ -37,6 +37,10 @@ class Drift(PolicyError):
     pass
 
 
+class StaleDocsRevision(Drift):
+    pass
+
+
 def safe_source_name(value):
     path = source_path(value)
     if any(part.casefold() in GENERATION or
@@ -503,6 +507,69 @@ class LocalGit:
         for item in ignore_files:
             regular_metadata(item, optional=True)
         return not bool(self.run("check-ignore", "--", name, success=(0, 1), extra_read=ignore_files, limit=2048))
+
+
+def registered_docs_git(catalogue, config, state, tick=lambda: None, *, metrics=None):
+    """Use the durable registration; historical revision fields convey no authority."""
+    root = catalogue.get("local_system_docs")
+    resolved = catalogue.get("toolbox", {}).get("resolved_catalogue")
+    if resolved is not None:
+        docs = resolved.get("system_docs")
+        if (not isinstance(docs, dict) or docs.get("owner") != config["test_owner"]
+                or docs.get("repository") != config["docs_repo"]
+                or root is not None and root != docs.get("root")):
+            raise PolicyError("Registered System Docs checkout differs from the approved TEST identity")
+        root = docs["root"]
+    elif root is None:
+        # Older explicit operator manifests used docs_checkout for the ordinary
+        # authoritative checkout. LocalGit still requires an ordinary verified
+        # repository, so an isolated bare cache cannot become revision authority.
+        root = config.get("docs_checkout")
+    return LocalGit(root, state, config["test_owner"], config["docs_repo"], tick,
+                    committed_only=True, metrics=metrics)
+
+
+def current_docs_revision(reader, requested=None):
+    revision = approved_revision(reader.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip())
+    for name, blob in reader.exact_committed_many(revision, ["AGENTS.md", "system_docs/SYSTEM_OVERVIEW.md"]).items():
+        if blob.state != "present":
+            raise PolicyError(f"Committed authoritative System Docs routing is unavailable: {name}")
+    reader.validate_root()
+    if reader.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip() != revision:
+        raise Drift("System Docs advanced during authority selection; prepare again")
+    require_selected_docs_revision(revision, requested)
+    return revision
+
+
+def require_selected_docs_revision(observed, requested=None):
+    observed = approved_revision(observed)
+    if requested is not None and approved_revision(requested) != observed:
+        raise StaleDocsRevision(f"Requested System Docs revision {requested} is stale; current committed HEAD is {observed}. Prepare again.")
+
+
+def capture_docs_authority(reader, requested=None, contracts=()):
+    revision = current_docs_revision(reader, requested)
+    if not isinstance(contracts, (list, tuple)) or len(contracts) > 8:
+        raise PolicyError("Select up to eight relevant contract paths")
+    paths = {"system_docs/SYSTEM_OVERVIEW.md", "system_docs/overnight_development/README.md",
+             "system_docs/overnight_development/contract.md",
+             "system_docs/overnight_development/two_mac_installation_and_delegation_contract.md"}
+    for name in contracts:
+        path = safe_source_name(name)
+        if (path.parts[0] != "system_docs" or path.suffix != ".md" or
+                any(re.search(r"(?i)(?:^|[-_])(drafts?|archives?|legacy|investigations?)(?:$|[-_.])", part)
+                    for part in path.parts[1:])):
+            raise PolicyError("Pin exact authoritative System Docs Markdown contracts")
+        paths.add(name)
+    files = {}
+    for name, blob in reader.exact_committed_many(revision, sorted(paths)).items():
+        if blob.state != "present":
+            raise PolicyError(f"Committed System Docs contract is unavailable: {name}")
+        files[name] = blob.digest
+    reader.validate_root()
+    if reader.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip() != revision:
+        raise Drift("System Docs advanced during proposal preparation; prepare again")
+    return {"root": str(reader.root), "identity": list(reader.identity), "revision": revision, "files": files}
 
 
 class RepoSource:

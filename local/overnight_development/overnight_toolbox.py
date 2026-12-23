@@ -24,7 +24,7 @@ from overnight_state import SHARED_OMISSION, LockBusy, shared_prose
 from overnight_toolbox_source import (
     MAX_SCOPE, Drift, LocalGit, RepoSource, Unavailable, approved_revision, change_kind,
     diff_lines, exact_paths, is_safe, line_stats, permitted_source, safe_text,
-    scope_label, utc_epoch,
+    scope_label, utc_epoch, registered_docs_git, current_docs_revision,
 )
 from overnight_usage import aggregate_usage, allowance_report
 from overnight_workspace import Workspace
@@ -40,12 +40,12 @@ OPERATIONS = {
     "repo_compare": "Compare TEST sources or an explicitly registered committed LIVE source.",
     "promotion_check": "Report complete-file promotion evidence against a registered LIVE revision.",
     "structural_check": "Run named isolated structural checks on reviewed exact TEST inputs.",
-    "contract_find": "Locate literal evidence in selected routes of pinned TEST System Docs.",
+    "contract_find": "Locate literal evidence in selected routes of current committed TEST System Docs; an explicit revision must match registered HEAD.",
     "config_compare": "Compare reviewed configuration templates and inventories by names and shape.",
     "dependency_find": "Find bounded static and literal source references.",
     "log_summary": "Summarise an operator-registered structured TEST report source.",
     "usage_status": "Report stored allowance and recorded day/week usage without starting Codex.",
-    "development_context": "Collect compact scoped evidence for a proposed TEST change.",
+    "development_context": "Collect compact scoped evidence for a proposed TEST change using current registered committed authority.",
 }
 
 _ACTIVE_READER_GUARD = ThreadLock()
@@ -898,7 +898,8 @@ class Toolbox:
         keys(review,("repository","test_revision","live_source","live_revision","files","kind",
                      "reviewed_at","test_acceptance","docs_revision","domain_gates","prior_live"),("receipt","run"))
         if (any(review[key] != request[key] for key in ("repository","test_revision","live_source","live_revision")) or
-                review["docs_revision"] != self.catalogue["defaults"]["docs_revision"] or
+                review["docs_revision"] != current_docs_revision(
+                    registered_docs_git(self.catalogue, self.config, self.store.root, self.tick)) or
                 set(files) != set(exact_paths(review["files"], maximum=40)) or
                 not 0 <= time.time() - utc_epoch(review["reviewed_at"]) <= 604800):
             return result
@@ -995,13 +996,9 @@ class Toolbox:
                     "evidence_kind":"isolated_structural_only"}
 
     def docs_data(self, request):
-        docs_repo = self.config["docs_repo"]
-        git = LocalGit(self.catalogue["local_system_docs"],self.store.root,
-                       self.config["test_owner"],docs_repo,self.tick,committed_only=True,
-                       metrics=self.request_metrics())
-        revision = approved_revision(git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip())
-        if request.get("revision") is not None and approved_revision(request["revision"]) != revision:
-            raise Drift("Requested System Docs authority is stale")
+        git = registered_docs_git(self.catalogue, self.config, self.store.root, self.tick,
+                                  metrics=self.request_metrics())
+        revision = current_docs_revision(git, request.get("revision"))
         router = ["system_docs/SYSTEM_OVERVIEW.md"]
         areas = self.settings.get("contract_areas",{})
         for area in request.get("areas",[]):
@@ -1062,7 +1059,9 @@ class Toolbox:
                                  "authority_label":line_authority,"excerpt":excerpt})
         if git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip() != revision:
             raise Drift("Authoritative System Docs advanced during this observation")
-        return {"revision":revision,"routes":router,"selected_paths":chosen,"match":"case-folded literal substring",
+        return {"revision":revision,"routes":router,"selected_paths":chosen,
+                "contract_hashes": {name: blob.digest for name, blob in committed.items() if blob.state == "present"},
+                "match":"case-folded literal substring",
                 "status":"truncated" if omitted else "incomplete" if unavailable else "observed",
                 **evidence_rows(rows,request["page"],coverage={"inspected":len(chosen)-unavailable,
                                                                "omitted_files":unavailable,"omitted_matches":omitted,

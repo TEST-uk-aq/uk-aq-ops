@@ -143,6 +143,8 @@ class ProposalRequest(Arguments):
                         AfterValidator(london_deadline)] | None = None
     reserves: Reserves | None = None
     reasoning_effort: Effort | None = None
+    docs_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")] | None = Field(
+        default=None, description="Omit to select current registered committed TEST System Docs HEAD.")
 
 
 class Propose(Arguments):
@@ -202,6 +204,9 @@ class RunRequest(Arguments):
     exhaustion_policy: Literal["manager_reviewed"] | None = None
     follow_up_templates: Annotated[list[FollowUpSelection], Field(max_length=24)] | None = None
     reasoning_effort: Effort | None = None
+    docs_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")] | None = Field(
+        default=None, description="Omit to select committed HEAD from the registered TEST System Docs checkout.")
+    contracts: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=240)]], Field(max_length=8)] | None = None
 
 
 class PrepareRun(Arguments):
@@ -233,7 +238,8 @@ class CandidateDiff(Arguments):
 class DocumentationSubmit(Arguments):
     request_id: Name
     objective: ObjectiveText
-    docs_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
+    docs_revision: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")] = Field(
+        description="Exact committed baseline; must match Pro's registered TEST System Docs HEAD.")
     documents: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=240)]], Field(min_length=1, max_length=12)]
     priority: Annotated[int, Field(ge=-1000, le=1000)] = 0
 
@@ -284,7 +290,7 @@ class Tool:
 
 
 TOOLS = {
-    "documentation_submit": Tool(DocumentationSubmit, "Queue an exact bounded TEST System Docs proposal under separate Pro-local authority. The private draft is never authoritative.", write=True, idempotent=True, documentation=True),
+    "documentation_submit": Tool(DocumentationSubmit, "Queue an exact bounded TEST System Docs proposal under separate Pro-local authority. The explicit baseline must match the registered Pro checkout's committed HEAD. The private draft is never authoritative.", write=True, idempotent=True, documentation=True),
     "documentation_list": Tool(DocumentationList, "List only documentation proposal tasks bound to this private adapter.", idempotent=True, documentation=True),
     "documentation_status": Tool(DocumentationTask, "Inspect this exact documentation proposal lifecycle and waiting reason.", idempotent=True, documentation=True),
     "documentation_result": Tool(DocumentationResult, "Retrieve paginated screened findings, source references and exact original/proposed document identities after settled execution. Follow next_page and verify the same result_sha256.", idempotent=True, documentation=True),
@@ -332,7 +338,7 @@ TOOLS = {
     "objectives": Tool(ObjectivePage, "List screened reusable objectives from the operator's reviewed catalogue.",
                        proposal=True, prepared=True),
     "prepare_run": Tool(PrepareRun, "Preflight and save an inert TEST proposal. Use reviewed objective IDs or bounded "
-                        "free-form objectives for exact local review. The operator approves and starts the run.",
+                        "free-form objectives for exact local review. System Docs authority is selected from registered committed HEAD unless an exact matching revision is supplied. The operator approves and starts the run.",
                         write=True, proposal=True, prepared=True),
     "preflight": Tool(Proposal, "Inspect checks recorded for a proposal prepared by this binding.",
                       proposal=True, prepared=True),
@@ -708,7 +714,9 @@ class Adapter:
             if response.keys() != {"id", "ok", "error"} or type(response["error"]) is not str:
                 raise ResponseError()
             error = response["error"]
-            raise AdapterError(error if error in SAFE_REJECTIONS else "Controller rejected the request. Review locally.")
+            stale_revision = isinstance(error, str) and re.fullmatch(
+                r"(?:Requested|Pinned) System Docs revision [0-9a-f]{40} is stale; current committed HEAD is [0-9a-f]{40}\. Prepare again\.", error)
+            raise AdapterError(error if error in SAFE_REJECTIONS or stale_revision else "Controller rejected the request. Review locally.")
         if response.keys() != {"id", "ok", "result"}:
             raise ResponseError()
         if review_params is not None:

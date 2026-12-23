@@ -273,13 +273,11 @@ def compile_request(catalogue, request, ident, *, test_owner=None, repository_al
     if profile_name and catalogue["defaults"]["mode"] != "overnight":
         raise PolicyError("Development profiles require a reviewed TEST Git catalogue")
     daytime = profile_name == "daytime"
-    if not daytime and any(field in request for field in ("files", "read_files", "allow_dirty", "contracts", "evidence_queries")):
-        raise PolicyError("Exact local checkout files and contracts belong to the direct daytime profile")
+    if not daytime and any(field in request for field in ("files", "read_files", "allow_dirty", "evidence_queries")):
+        raise PolicyError("Exact local checkout files belong to the direct daytime profile")
     if daytime and (not isinstance(request["objectives"], list) or len(request["objectives"]) != 1 or any(
             key in request for key in ("start_at", "exhaustion_policy", "follow_up_templates"))):
         raise PolicyError("Daytime requires a single objective and immediate, autonomous execution")
-    if "docs_revision" in request and request["docs_revision"] != catalogue["defaults"].get("docs_revision"):
-        raise PolicyError("Requested System Docs revision differs from the reviewed catalogue")
     if profile_name:
         if catalogue["defaults"]["usage"].get("mode") != "required":
             raise PolicyError("Development profiles require included-only allowance monitoring")
@@ -499,6 +497,12 @@ def verify_docs(git, manifest, *, synchronise=False, progress=lambda _: None):
             git.cache_main(cache, repo, main, log=progress)
         git.cache_reviewed_commit(cache, repo, revision, log=progress)
         git.git(cache, "cat-file", "-e", f"{revision}:system_docs/overnight_development/contract.md", timeout=10)
+        from overnight_policy import content_digest
+        from overnight_workspace import MAX_FILE
+        for name, expected in manifest.get("docs_authority", {}).get("files", {}).items():
+            body = git.git(cache, "cat-file", "blob", f"{revision}:{name}", exact=True, limit=MAX_FILE, timeout=10)
+            if content_digest(body) != expected:
+                raise PolicyError(f"Pinned overnight System Docs cache differs: {name}")
     return str(git.cache_path(repo))
 
 
@@ -541,7 +545,10 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
         daytime = profile == "daytime"
         needs_git = catalogue_overnight and not daytime
         if needs_git or daytime:
-            config.pop("docs_checkout", None)
+            legacy_docs_root = config.pop("docs_checkout", None)
+            if legacy_docs_root and not catalogue.get("local_system_docs") and (
+                    catalogue.get("toolbox", {}).get("resolved_catalogue") is None):
+                catalogue["local_system_docs"] = legacy_docs_root
         if daytime:
             config.pop("git_credentials", None)
             queries = request.get("evidence_queries", {})
@@ -551,8 +558,9 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
             if any(name not in available or available[name]["class"] != "evidence" for name in queries):
                 raise PolicyError("Select only registered read-only TEST evidence operations")
             catalogue["operations"] = {name: available[name] for name in queries}
-        config, catalogue, repository_aliases = resolve_catalogue(
-            store, config, catalogue, cache=needs_git or daytime, return_aliases=True)
+        config, catalogue, repository_aliases, docs_authority = resolve_catalogue(
+            store, config, catalogue, cache=needs_git or daytime, return_aliases=True,
+            requested_docs_revision=request.get("docs_revision"), contracts=request.get("contracts", []))
         standing = boundary = limits = None
         if daytime and manager_client is not None and not queries:
             from overnight_daytime_policy import current, execution_limits, inherit_execution
@@ -579,12 +587,23 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
         compiled = compile_request(catalogue, request, ident, test_owner=config["test_owner"],
                                    repository_aliases=repository_aliases)
         options = {}
+        if not daytime and docs_authority is not None:
+            options["docs_authority"] = docs_authority
         if daytime:
             repo = compiled["tasks"][0]["repo"]
             if remote_baseline is not None:
                 from overnight_delegation_baseline import compare, observe
                 local_baseline = observe(operator, repo, request.get("files", []), request.get("read_files", []),
                                          timings=delegation_timings)
+                from overnight_toolbox_source import require_selected_docs_revision
+                require_selected_docs_revision(local_baseline["docs_revision"], docs_authority["revision"])
+                if not isinstance(remote_baseline, dict):
+                    raise PolicyError("Air preparation requires exact shared checkout evidence")
+                if remote_baseline.get("docs_revision") != local_baseline["docs_revision"]:
+                    from overnight_toolbox_source import approved_revision
+                    air_revision = approved_revision(remote_baseline.get("docs_revision"))
+                    raise PolicyError(f"Air System Docs HEAD {air_revision} differs from "
+                                      f"Pro HEAD {local_baseline['docs_revision']}; prepare again after sync")
                 if compare(remote_baseline, local_baseline)["status"] != "matched":
                     raise PolicyError("Air and Pro scoped TEST checkout baselines differ")
                 options["air_baseline"] = remote_baseline
@@ -593,7 +612,7 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                 options["delegation_request_id"] = remote_request_id
             progress("Reviewing the bounded TEST working-tree and index baseline")
             direct, reads, writes = prepare_checkout(catalogue, config, repo, request,
-                                                     timings=delegation_timings)
+                                                     docs_authority=docs_authority, timings=delegation_timings)
             options["direct_checkout"] = direct
             if queries:
                 options["daytime_evidence_queries"] = queries
@@ -615,7 +634,6 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                        for kind in ("python", "markdown")):
                     raise PolicyError("Python and Markdown edits need their applicable reviewed structural checks")
                 catalogue["repositories"][repo]["policy"]["checks"] = selected
-            catalogue["defaults"]["docs_revision"] = direct["docs_revision"]
             catalogue["defaults"].update(mode="local", experiments_per_task=1, max_tasks=1)
             catalogue["repositories"][repo]["policy"].update(
                 read=reads if direct.get("source_mode") == "repository" else reads + sorted(direct["instructions"]),
@@ -728,6 +746,8 @@ def prepare_run(store, operator, request, *, manager_client=None, remote_baselin
                 observed_main[name] = main
             config["docs_checkout"] = verify_docs(git, manifest, synchronise=True, progress=progress)
         validate_manifest(manifest, config, store.root)
+        from overnight_checkout import verify_prepared_docs
+        verify_prepared_docs(config, manifest)
         capability = capability_fingerprint(config, catalogue, manifest)
         state = "not_applicable"
         if "daytime_evidence_queries" in manifest:
@@ -881,6 +901,8 @@ def bind_oscar(store, operator, run_id, *, activate=True):
 
 def recheck_sources(store, config, manifest, until, *, progress=lambda _: None, check=None,
                     cache_event=lambda _: None):
+    from overnight_checkout import verify_prepared_docs
+    verify_prepared_docs(config, manifest)
     git = transport(store, config, until, check=check or (lambda: None), cache_event=cache_event)
     allow_advance = allows_baseline_advance(manifest)
     observed = {}
@@ -991,16 +1013,13 @@ def current_queue_authority(store, run, *, initial):
     """Keep active policy stable through the admission transition, reusing exact proposal evidence."""
     if "documentation" in run["manifest"]:
         from overnight_documentation import admission_authority
-        with admission_authority(store, run) as evidence:
+        with admission_authority(store, run, initial=initial) as evidence:
             yield evidence
         return
     require_daytime_launch(store, run)
-    if initial and (direct := run["manifest"].get("direct_checkout")):
-        from overnight_checkout import verify_docs_pin
-        if "docs_revision" in direct:
-            config = run["config"]
-            verify_docs_pin(direct["docs_root"], config["test_owner"], config["docs_repo"], direct["docs_revision"],
-                            direct["docs_files"], identity=direct["docs_identity"], require_current=True)
+    if initial:
+        from overnight_checkout import verify_prepared_docs
+        verify_prepared_docs(run["config"], run["manifest"])
     receipt = store.one("SELECT message FROM events WHERE run=? AND kind='automatic_daytime_admission'", run["id"])
     if not receipt or not initial:
         yield
@@ -1024,6 +1043,8 @@ def current_queue_authority(store, run, *, initial):
             writes = [] if broad else manifest["repos"][repo]["write"]
             reads = [] if broad else sorted(set(direct["files"]) - set(writes))
             observed = _observe_locked(operator, repo, writes, reads)
+            from overnight_toolbox_source import require_selected_docs_revision
+            require_selected_docs_revision(observed["docs_revision"], manifest["docs_revision"])
             if compare(manifest["air_baseline"], observed)["status"] != "matched":
                 raise PolicyError("Queued Air and Pro scoped baselines no longer match")
         yield
@@ -1063,6 +1084,9 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
             eligible(store, operator, standing, boundary, row, manifest, automatic_client, manager_transport)
             if "air_baseline" in manifest:
                 if remote_baseline is None or remote_baseline != manifest["air_baseline"]:
+                    if isinstance(remote_baseline, dict):
+                        from overnight_toolbox_source import require_selected_docs_revision
+                        require_selected_docs_revision(remote_baseline.get("docs_revision"), manifest["docs_revision"])
                     raise PolicyError("Air scoped baseline changed after preparation")
                 from overnight_delegation_baseline import compare, observe
                 direct = manifest["direct_checkout"]
@@ -1071,6 +1095,8 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
                 reads = [] if broad else sorted(set(direct["files"]) - set(writes))
                 observed = observe(operator, manifest["tasks"][0]["repo"], writes, reads,
                                    timings=delegation_timings)
+                from overnight_toolbox_source import require_selected_docs_revision
+                require_selected_docs_revision(observed["docs_revision"], manifest["docs_revision"])
                 if compare(remote_baseline, observed)["status"] != "matched":
                     raise PolicyError("Air and Pro scoped TEST checkout baselines differ at admission")
         elif daytime:
@@ -1108,6 +1134,8 @@ def launch_run(store, operator, ident, digest, spawn, *, caffeinate, automatic_c
         # Only overnight source preparation needs the controller execution lock.
         submission_scope = (nullcontext() if daytime else lock(store.root / "controller.lock", shared=True))
         with submission_scope:
+            from overnight_checkout import verify_prepared_docs
+            verify_prepared_docs(config, manifest)
             if daytime:
                 # The worker repeats exact validation after it owns the exclusive
                 # checkout reservation, which allows safe queued work.

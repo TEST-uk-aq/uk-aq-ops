@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -652,8 +653,12 @@ def main():
                         raise PolicyError("Unsupported documentation-only method")
                     answer = documentation_request(store, operator, args.binding, payload["method"], payload["params"])
                     print(json.dumps({"id": ident, "ok": True, "result": answer}, ensure_ascii=True), flush=True)
-                except (PolicyError, ValueError, KeyError, TypeError, OSError, sqlite3.Error):
-                    print(json.dumps({"id": ident, "ok": False, "error": "Documentation request unavailable or outside reviewed authority"}), flush=True)
+                except (PolicyError, ValueError, KeyError, TypeError, OSError, sqlite3.Error) as error:
+                    from overnight_toolbox_source import Drift
+                    message = str(error) if isinstance(error, Drift) and re.fullmatch(
+                        r"Requested System Docs revision [0-9a-f]{40} is stale; current committed HEAD is [0-9a-f]{40}\. Prepare again\.",
+                        str(error)) else "Documentation request unavailable or outside reviewed authority"
+                    print(json.dumps({"id": ident, "ok": False, "error": message}), flush=True)
             return 0
         elif args.command.startswith("daytime-policy-"):
             from overnight_daytime_policy import activate, disable, policy_review, status
@@ -719,6 +724,16 @@ def main():
             manifest = validate_manifest(load_json(args.manifest), config, root)
             if any(op["class"] == "evidence" for op in manifest["operations"].values()):
                 raise PolicyError("Evidence capabilities require exact proposal authorisation")
+            if manifest["mode"] == "overnight":
+                from overnight_toolbox_source import capture_docs_authority, registered_docs_git
+                catalogue = Operator(args.operator).catalogue() if args.operator.is_file() else {}
+                reader = registered_docs_git(catalogue, config, store.root)
+                authority = capture_docs_authority(reader, manifest["docs_revision"])
+                if manifest.get("docs_authority", authority) != authority:
+                    raise PolicyError("Raw overnight manifest authority differs from the registered committed checkout")
+                if config["docs_checkout"] != authority["root"]:
+                    raise PolicyError("Raw overnight preparation requires the registered System Docs checkout path")
+                manifest["docs_authority"] = authority
             run_id = store.prepare(config, manifest)
             json_output({"run": run_id, "scope_sha256": store.run(run_id)["scope_hash"],
                          "directory": str(root / run_id)})

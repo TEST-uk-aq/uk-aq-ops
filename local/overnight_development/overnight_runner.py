@@ -256,7 +256,10 @@ class Runner:
                               "AND stop_reason IS NULL AND paused=0", time.time(), self.id)
             return 75
         except (PolicyError, ProtocolError, TimeoutError, OSError) as exc:
-            rejected = "admission_prerequisite_failed" if self.log is None else None
+            from overnight_toolbox_source import StaleDocsRevision
+            if self.log is None:
+                rejected = ("system_docs_context_stale" if isinstance(exc, StaleDocsRevision)
+                            else "admission_prerequisite_failed")
             self.store.event(self.id, "admission_unavailable", clean(exc, 500))
             return 75
         finally:

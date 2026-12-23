@@ -63,7 +63,8 @@ class DaytimeRequest(Arguments):
     allow_dirty: Files = Field(default_factory=list)
     contracts: Annotated[list[FilePath], Field(max_length=8)] = Field(default_factory=list)
     baseline_revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{40}$")] | None = None
-    docs_revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{40}$")] | None = None
+    docs_revision: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{40}$")] | None = Field(
+        default=None, description="Omit to select current registered committed TEST System Docs HEAD; an explicit revision must match.")
     model: Name | None = Field(default=None, description="Omit to inherit the active standing policy model.")
     reasoning_effort: DaytimeSetting | None = Field(default=None, description="Omit to inherit the active policy default (normally high). Medium or xhigh may be selected if permitted by standing policy.")
     speed: DaytimeSetting | None = Field(default=None, description="Omit to inherit the standing policy speed.")
@@ -133,7 +134,7 @@ class Reprioritize(Job):
 
 
 TOOLS = {
-    "prepare_daytime": Tool(Prepare, "Prepare one exact inert TEST objective for Luna. Normally omit routine execution parameters to inherit active standing defaults and limits (normally High reasoning). Explicit proposal and objective overrides must comply; Medium or Extra High may be selected when permitted. Preparation validates policy compatibility; admission independently verifies current eligibility.", write=True),
+    "prepare_daytime": Tool(Prepare, "Prepare one exact inert TEST objective for Luna. Normally omit routine execution parameters to inherit active standing defaults and limits (normally High reasoning). Explicit proposal and objective overrides must comply; Medium or Extra High may be selected when permitted. Preparation selects the registered committed System Docs HEAD and validates policy compatibility; initial admission revalidates exact authority and current eligibility.", write=True),
     "automatic_admit": Tool(Admit, "Independently check current standing authority, allowance and execution eligibility for one exact prepared daytime proposal. Preparation does not guarantee admission. On durable submission the dispatcher independently admits eligible work. Call job_wait with that job and up to 1800 seconds.", write=True),
     "daytime_policy_status": Tool(CapabilitySelection, "Read effective standing daytime authority: active status, defaults, permitted execution values, limits, reserve/buffer minima and included allowance monitoring. For a named TEST repository discover standing provider reads and reviewed local execution.", idempotent=True),
     "prepare_receipt": Tool(Receipt, "Look up one exact Air preparation identity after an uncertain response.", idempotent=True),

@@ -44,14 +44,13 @@ In the private catalogue, make these additions while retaining the existing defa
 
 | Where | Field | Reviewed value |
 | --- | --- | --- |
-| Catalogue | `local_system_docs` | Absolute local TEST System Docs checkout. |
-| Catalogue defaults | `docs_revision` | `e208caa2c2962732243199aeca86730c055ffcfd` for this amendment, or the exact later authority you review. The commit must already be available locally. |
+| Registration | `system_docs` and compatible `local_system_docs` | Canonical ordinary TEST System Docs checkout. New work independently selects committed HEAD on each Mac. |
 | Repository entry | `review.revision` and `review.paths` | Local commit with the reviewed root and applicable nested AGENTS files, plus their relative paths. The working-tree instruction bytes must match. |
 | Repository entry | `local_checkout` | For example `{"root":"/absolute/path/to/TEST-uk-aq-ops","archive_writes":true,"archive_exempt":[],"archive_required":[]}`. The final two arrays are optional disjoint exact-path overrides reviewed against that repo's rules. |
 | Repository policy | `read`, `write`, `checks` | Version 1 uses reviewed source path limits and exact requested files. Version 2 uses `source_mode: repository` with reviewed checks and optional file hints. |
 | Catalogue | `usage_profiles` | Optional `daytime` and `overnight` entries. Each may raise a `weekly` or `five_hour` reserve or buffer above the catalogue minimum. |
 
-Register an ordinary checkout with its own `.git` directory and a matching TEST origin. The direct profile reads local Git metadata and pinned instructions. The working tree, including explicitly reviewed dirty files, is the source baseline.
+Register an ordinary checkout with its own `.git` directory and a matching TEST origin. The external System Docs sync process supplies committed updates. Omit `docs_revision` for new preparation or supply the exact current committed revision. A stale explicit context or Air/Pro disagreement requires fresh preparation after sync. Existing catalogue revision fields are compatibility data. Ordinary documentation advancement requires no catalogue update, registration refresh or standing policy reactivation. Initial admission rechecks current authority. Admitted work and handover retain their immutable original revision and contract hashes. The direct profile reads local Git metadata and pinned instructions. The working tree, including explicitly reviewed dirty files, is the source baseline.
 
 ```sh
 luna boundary

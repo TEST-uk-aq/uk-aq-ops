@@ -455,7 +455,7 @@ def register(catalogue, config, repo):
     return entry, local, *identity
 
 
-def prepare_checkout(catalogue, config, repo, request, *, timings=None):
+def prepare_checkout(catalogue, config, repo, request, *, docs_authority, timings=None):
     entry, local, path, identity = register(catalogue, config, repo)
     broad = entry["policy"].get("source_mode") == "repository"
     if broad:
@@ -497,26 +497,14 @@ def prepare_checkout(catalogue, config, repo, request, *, timings=None):
             raise PolicyError("Requested HEAD differs from the registered checkout")
         if writes and not entry.get("daytime_checks"):
             raise PolicyError("Register reviewed direct daytime structural checks for edited source")
-    docs_root = catalogue.get("local_system_docs")
-    docs, docs_identity = checkout_identity(docs_root, config["test_owner"], config["docs_repo"])
-    revision = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
-    if not isinstance(revision, str) or not REVISION.fullmatch(revision):
-        raise PolicyError("Pin the reviewed local TEST System Docs revision")
-    if request.get("docs_revision") is not None and request["docs_revision"] != revision:
-        raise PolicyError("Requested System Docs authority is stale; prepare a new proposal")
-    contracts = request.get("contracts", [])
-    if not isinstance(contracts, list) or len(contracts) > 8:
-        raise PolicyError("Select up to eight relevant contract paths")
-    allowed = {"system_docs/SYSTEM_OVERVIEW.md", "system_docs/overnight_development/README.md",
-               "system_docs/overnight_development/contract.md"}
-    for name in contracts:
-        if not relative(name).parts[0] == "system_docs" or not name.endswith(".md") or contains_secret(name):
-            raise PolicyError("Pin named Markdown files from authoritative System Docs")
-        allowed.add(name)
-    docs_pins = {name: content_digest(screened_source(git(docs, "show", f"{revision}:{name}", limit=MAX_FILE)))
-                 for name in sorted(allowed)}
-    if git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip() != revision:
-        raise PolicyError("System Docs advanced during proposal preparation")
+    if docs_authority is None:
+        raise PolicyError("Register the authoritative TEST System Docs checkout")
+    docs = docs_authority["root"]
+    docs_identity = docs_authority["identity"]
+    revision = docs_authority["revision"]
+    docs_pins = docs_authority["files"]
+    verify_docs_pin(docs, config["test_owner"], config["docs_repo"], revision, docs_pins,
+                    identity=docs_identity, require_current=True)
     with checkout_lock(path, shared=True):
         if checkout_header(path, identity) != header:
             raise PolicyError("Checkout changed during proposal preparation")
@@ -544,8 +532,9 @@ def verify_docs_pin(root, owner, repository, revision, hashes, *, identity=None,
     if identity is not None and observed_identity != identity:
         raise PolicyError("Registered System Docs checkout identity changed")
     head = git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
-    if require_current and head != revision:
-        raise PolicyError("Current committed System Docs changed before initial admission")
+    if require_current:
+        from overnight_toolbox_source import require_selected_docs_revision
+        require_selected_docs_revision(head, revision)
     try:
         if git(docs, "cat-file", "-t", revision, limit=32) != b"commit\n":
             raise PolicyError("Pinned System Docs commit is unavailable")
@@ -561,12 +550,33 @@ def verify_docs_pin(root, owner, repository, revision, hashes, *, identity=None,
                 or not isinstance(pinned, str) or not re.fullmatch(r"[0-9a-f]{64}", pinned)):
             raise PolicyError("Recorded System Docs contract identity is invalid")
         try:
+            row = git(docs, "ls-tree", "-z", revision, "--", name, limit=2048)
+            if (not row.startswith((b"100644 blob ", b"100755 blob ")) or
+                    row.split(b"\t", 1)[-1] != name.encode() + b"\0"):
+                raise PolicyError("Pinned System Docs path is not a regular committed source")
             body = git(docs, "show", f"{revision}:{name}", limit=MAX_FILE)
         except PolicyError:
             raise PolicyError("Pinned System Docs contract object is unavailable") from None
         if content_digest(screened_source(body)) != pinned:
             raise PolicyError("Pinned System Docs contract hash differs from the recorded authority")
+    if require_current:
+        require_selected_docs_revision(git(docs, "rev-parse", "--verify", "HEAD^{commit}").decode().strip(), revision)
     return head
+
+
+def verify_prepared_docs(config, manifest):
+    """Revalidate fresh proposal authority without changing any recorded pin."""
+    authority = manifest.get("docs_authority")
+    if authority is None:
+        direct = manifest.get("direct_checkout", {})
+        if "docs_revision" not in direct:
+            return  # historical manifest without local authority evidence
+        authority = {"root": direct["docs_root"], "identity": direct["docs_identity"],
+                     "revision": direct["docs_revision"], "files": direct["docs_files"]}
+    if authority["revision"] != manifest["docs_revision"]:
+        raise PolicyError("Recorded System Docs authority differs from the proposal revision")
+    verify_docs_pin(authority["root"], config["test_owner"], config["docs_repo"], authority["revision"],
+                    authority["files"], identity=authority["identity"], require_current=True)
 
 
 def validate_checkout(run, *, snapshots=(), initial_admission=False, timings=None,

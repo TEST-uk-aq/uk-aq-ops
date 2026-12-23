@@ -14,7 +14,7 @@ Compatible read-only checkout inspections use shared local advisory locks; archi
 
 Keep the existing `repositories` entries, their `local_checkout` roots, reviewed instruction revisions, `policy.read` and `policy.write` scopes, and named `policy.checks`. The new optional `toolbox` object sits at the top level of that same catalogue. Its registrations are local manager authority. Executor proposals exclude this object.
 
-The following example is an excerpt to merge into the private catalogue. Replace every example repository, path, hash and timestamp with actual reviewed values. Update `defaults.docs_revision` to the exact reviewed TEST System Docs revision available in `local_system_docs`. The approval for this implementation is pinned to `b6f3ec19cc91034b546fd2af268b0b9f4353ae86`.
+The following example is an excerpt to merge into the private catalogue. Replace every example repository, path, hash and timestamp with actual reviewed values. Register the ordinary authoritative TEST System Docs checkout. Contract discovery and development context resolve its committed HEAD directly. Legacy `defaults.docs_revision` values are ignored for new context selection. Supply an explicit revision only when it matches the current registered checkout. Promotion acceptance records still pin the exact revision reviewed for that acceptance.
 
 ```json
 {
@@ -130,7 +130,7 @@ For CLI calls, use the `luna` wrapper from the installation guide. Pass a small 
 | `dependency_find` | `dependency-find` | `repository`, exact seed `files`, optional `paths`, `symbols`, `direction` and bounded `depth`. |
 | `log_summary` | `log-summary` | Registered `source`, optional dates, `status`, exact producer `record` or approved `job` as applicable. |
 | `usage_status` | `usage-status` | Stored account-level allowance and day/week recorded use. An optional `job` selects its own usage evidence. |
-| `development_context` | `development-context` | `repository`, exact `paths`, `docs_revision`, plus optional `areas`, `terms`, `symbols`, `baseline` or `job`, and `snippets`. |
+| `development_context` | `development-context` | `repository`, exact `paths`, plus optional `docs_revision`, `areas`, `terms`, `symbols`, `baseline` or `job`, and `snippets`. |
 
 Endpoint names are `head`, `index`, `worktree` and exact approved commit IDs. File comparison also accepts `archive:YYYY-MM-DD` for a TEST archive with an existing exact receipt. LIVE comparisons require exact committed IDs on both sides. Diff pages preserve original line endings and whitespace. Unknown or screened bytes have limited metadata. A truncated scope can be narrowed using explicit paths.
 
@@ -153,7 +153,6 @@ Example context request:
 {
   "repository": "uk-aq-ops",
   "paths": ["tools/check.py"],
-  "docs_revision": "b6f3ec19cc91034b546fd2af268b0b9f4353ae86",
   "areas": ["controller"],
   "terms": ["structural check"],
   "snippets": false

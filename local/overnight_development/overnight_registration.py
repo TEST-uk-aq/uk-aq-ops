@@ -13,7 +13,8 @@ from overnight_checkout import checkout_lock
 from overnight_policy import PolicyError, canonical
 from overnight_preparation import private_parent, private_path
 from overnight_state import LockBusy, lock
-from overnight_toolbox_source import LocalGit, RepoSource, approved_revision, is_safe, permitted_source, safe_source_name
+from overnight_toolbox_source import (LocalGit, RepoSource, approved_revision, current_docs_revision,
+                                      is_safe, permitted_source, safe_source_name)
 
 MAX_REGISTRATION_TEXT_BYTES = 128_000_000
 EXCLUDED = {".git", ".venv", "venv", "node_modules", "dist", "build", "generated", "__pycache__",
@@ -464,7 +465,7 @@ def status(local_path, policy_path, state, repository=None, *, inventory=False):
             expected = entry if ident == "test-system-docs" else entry["registration"]
             identity_ok = entry.get("root", entry.get("local_checkout", {}).get("root")) == root
             if ident == "test-system-docs":
-                current = approved_revision(git.run("rev-parse", "--verify", "HEAD^{commit}", limit=64).decode().strip())
+                current = current_docs_revision(git)
                 permission_ok = entry.get("owner") == spec["owner"] and entry.get("repository") == spec["repository"]
             else:
                 current = git.header()["head"]
@@ -571,7 +572,6 @@ def apply(local_path, policy_path, state, review_path, sha256):
             resolved["system_docs"] = {"root": root, "owner": spec["owner"], "repository": spec["repository"],
                                         "revision": row["head"], "instruction_files": row["instruction_files"]}
             catalogue["local_system_docs"] = root
-            catalogue["defaults"]["docs_revision"] = row["head"]
             continue
         archive_enabled = local["registrations"].get(row["id"], {}).get("archive_enabled") is True
         entry = {"local_checkout": {"root": root, "archive_writes": archive_enabled},

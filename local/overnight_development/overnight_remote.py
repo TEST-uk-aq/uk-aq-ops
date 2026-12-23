@@ -424,15 +424,19 @@ class Git(GitTransport):
                     main = self.repository_main(repo, require_protection=False)
                     self.cache_main(cache, repo, main, attempts=2, log=self.log)
                     self.cache_reviewed_commit(cache, repo, revision, log=self.log)
-                body = self.git(cache, "show", f"{revision}:{path}")
+                data = self.git(cache, "show", f"{revision}:{path}", exact=True)
         else:
             if not directory.is_dir() or not (directory / ".git").is_dir():
                 raise PolicyError("Authoritative System Docs checkout is unavailable")
             remote = self.git(directory, "config", "--local", "--no-includes", "--get", "remote.origin.url")
             if remote != self.url(repo):
                 raise PolicyError("Authoritative System Docs checkout has an unexpected origin")
-            body = self.git(directory, "show", f"{revision}:{path}")
-        return {"path": name, "revision": revision, "text": redact(body)}
+            data = self.git(directory, "show", f"{revision}:{path}", exact=True)
+        from overnight_policy import content_digest
+        expected = self.run["manifest"].get("docs_authority", {}).get("files", {}).get(name)
+        if expected is not None and content_digest(data) != expected:
+            raise PolicyError("Pinned overnight System Docs content differs from its recorded authority")
+        return {"path": name, "revision": revision, "text": redact(data.decode("utf-8").rstrip("\n"))}
 
     def prepare(self, repo):
         started = time.monotonic()
