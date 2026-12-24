@@ -519,7 +519,10 @@ test("residual planning explains missing directories only from exact prior folde
 
 test("supervised Dropbox validation aborts in-flight requests and refuses further calls", async t => {
   const signals = new EventEmitter();
-  const lock = createSupervisedDropboxLockAdapter(signals);
+  const capability = { assertHeld: async () => 42, close() {} };
+  await assert.rejects(createSupervisedDropboxLockAdapter(new EventEmitter()).assertOwned(),
+    /original-session capability is unavailable/);
+  const lock = createSupervisedDropboxLockAdapter(signals, { originalOperation: capability });
   t.after(() => lock.close());
   assert.doesNotThrow(lock.assertHeld);
   let requestSignal;
@@ -541,12 +544,12 @@ test("supervised Dropbox validation aborts in-flight requests and refuses furthe
   await assert.rejects(request, /SIGTERM/);
   assert.equal(requestSignal.aborted, true);
   assert.throws(lock.assertHeld, /SIGTERM/);
-  assert.throws(lock.assertOwned, /SIGTERM/);
+  await assert.rejects(lock.assertOwned(), /SIGTERM/);
   await assert.rejects(api.rootIdentity(), /SIGTERM/);
   lock.close();
   assert.equal(signals.listenerCount("SIGTERM"), 0);
   assert.equal(signals.listenerCount("SIGINT"), 0);
-  const interrupted = createSupervisedDropboxLockAdapter(signals);
+  const interrupted = createSupervisedDropboxLockAdapter(signals, { originalOperation: { assertHeld: async () => 42 } });
   signals.emit("SIGINT");
   assert.throws(interrupted.assertHeld, /SIGINT/);
   interrupted.close();

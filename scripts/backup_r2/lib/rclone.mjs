@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { recordRcloneInvocation } from "./provider_request_log.mjs";
 
 export function normalizePrefix(rawPrefix) {
   return String(rawPrefix || "").trim().replace(/^\/+|\/+$/g, "");
@@ -34,6 +35,7 @@ export function sha256Hex(value) {
 }
 
 export function runRclone(rcloneBin, rcloneArgs, options = {}) {
+  recordRcloneInvocation(rcloneArgs);
   const result = spawnSync(rcloneBin, rcloneArgs, {
     encoding: "utf8",
     env: process.env,

@@ -142,6 +142,7 @@ export function dropboxTransport(destination, env, lock, progress) {
   const prefix = root.toLowerCase() + "/";
   let token, expiresAt;
   const request = async (url, options, consume, dispatch = false, operationSignal = lock.signal) => {
+    if (lock.requireLiveOwnership) await lock.assertOwned();
     lock.assertHeld();
     progress.dropbox_requests++;
     const signal = AbortSignal.any([operationSignal, AbortSignal.timeout(45_000)]);
@@ -305,6 +306,13 @@ export function dropboxTransport(destination, env, lock, progress) {
       const entries = [];
       for await (const entry of listAt(key, folder.id, true)) entries.push(entry);
       return { root: folder, entries };
+    },
+    // Direct child folders only, to record and re-check retained siblings.
+    async listChildFolders(key) {
+      if (!await this.lookupFolder(key)) return null;
+      const folders = [];
+      for await (const entry of listAt(key)) if (entry.type === "directory") folders.push(entry);
+      return folders;
     },
     async deleteFolder(reviewed) {
       requireThat(reviewed && safeKey(reviewed.key) && reviewed.key === reviewed.key.toLowerCase() &&

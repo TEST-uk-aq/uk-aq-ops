@@ -1,13 +1,24 @@
 #!/usr/bin/env node
 
+import { installProviderRequestCounting } from "./lib/provider_request_log.mjs";
 import { resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes, assertObservationHistoryGenerationKey } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
-import { assertHistoryBackupSource, assertHistoryBackupDestination, assertHistoryBackupRemotes } from "./lib/history_backup_targets.mjs";
+import { assertHistoryBackupSource, assertHistoryBackupDestination, assertHistoryBackupRemotes, resolveHistoryBackupR2 } from "./lib/history_backup_targets.mjs";
 import fs from "node:fs";
-import { readMirrorJournal, readMirrorCleanupReceipt, verifyMirrorJournalChain, verifyMirrorBeforeBackup, approvedProviderSuccessor, canonicalEvidenceFile, assertDistinctEvidenceFiles } from "../operations/lib/uk_aq_retirement_mirror.mjs";
-import { readMirrorContinuationReceipt, verifyObservedSchedule } from "../operations/lib/uk_aq_retirement_mirror_continuation.mjs";
+import { readMirrorJournal, readMirrorCleanupReceipt, verifyMirrorJournalChain, verifyMirrorBeforeBackup, approvedProviderSuccessor, canonicalEvidenceFile, assertDistinctEvidenceFiles,
+  authenticateCombinedPlan, readCombinedJournal, appendCombinedJournal, mirrorCheckpointKey, persistCombinedPayload,
+  combinedCheckpointAuditPeriods, combinedAllowedCheckpointChildKeys, collectCheckpointStatePointers,
+  authenticateCombinedEvidenceBundle, assertCombinedJournalExecutionContext,
+  combinedCodeIdentity } from "../operations/lib/uk_aq_retirement_mirror.mjs";
+import { appendCombinedJournalSync } from "../operations/lib/uk_aq_retirement_mirror.mjs";
+import { createPruneOriginalOperation } from "../operations/lib/uk_aq_prune_original_operation.mjs";
+import { readMirrorContinuationReceipt, verifyObservedSchedule, applyUnifiedCleanup } from "../operations/lib/uk_aq_retirement_mirror_continuation.mjs";
 import { dropboxTransport } from "../operations/lib/uk_aq_inactive_history_transport.mjs";
+import { createOrigin } from "../operations/uk_aq_retire_connector_observation_history.mjs";
+import { assertAuthorityCurrent } from "../operations/lib/uk_aq_connector_history_retirement.mjs";
+import { publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { isDeepStrictEqual as equal } from "node:util";
-import { validateRetiredCheckpointAdmission, finishRetiredCheckpoint, readRetirementCheckpointEvidence, writeRetirementCheckpointEvidence, protectedCheckpoint } from "./lib/retired_observation_checkpoint.mjs";
+import { requireThat } from "../operations/lib/uk_aq_inactive_history_scope.mjs";
+import { validateRetiredCheckpointAdmission, finishRetiredCheckpoint, readRetirementCheckpointEvidence, writeRetirementCheckpointEvidence, protectedCheckpoint, protectedCheckpointOfPublished } from "./lib/retired_observation_checkpoint.mjs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -225,6 +236,10 @@ export function parseDropboxSyncArgs(argv, env = process.env) {
     force_prune_recheck: false,
     dry_run: false,
     report_out: DEFAULT_REPORT_OUT,
+    retirement_combined_plan: null,
+    retirement_combined_sha256: null,
+    retirement_combined_journal: null,
+    retirement_execution_approval: null,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -248,7 +263,9 @@ export function parseDropboxSyncArgs(argv, env = process.env) {
       "--retirement-continuation-receipt", "--retirement-continuation-sha256",
       "--retirement-cleanup-receipt", "--retirement-cleanup-sha256", "--retirement-checkpoint-evidence-out",
       "--retirement-preparation-evidence", "--retirement-preparation-sha256",
-      "--retirement-final-resume-evidence", "--retirement-final-resume-sha256"].includes(arg)) {
+      "--retirement-final-resume-evidence", "--retirement-final-resume-sha256",
+      "--retirement-combined-plan", "--retirement-combined-sha256", "--retirement-combined-journal",
+      "--retirement-execution-approval"].includes(arg)) {
       const value = argv[index + 1];
       if (!value?.trim() || value.startsWith("--")) throw new Error(`${arg} requires a value`);
       const field = arg.slice(2).replaceAll("-", "_");
@@ -399,6 +416,15 @@ export function parseDropboxSyncArgs(argv, env = process.env) {
     throw new Error("Retirement requires a new checkpoint evidence output and the applicable independent cleanup receipt");
   }
   if (args.retirement_checkpoint_evidence_out && !args.retirement_mirror_journal) throw new Error("Checkpoint evidence requires retirement authority");
+  const combined = Boolean(args.retirement_combined_plan || args.retirement_combined_sha256 || args.retirement_combined_journal ||
+    args.retirement_execution_approval);
+  if (combined && (!args.retirement_combined_plan || !/^[a-f0-9]{64}$/.test(args.retirement_combined_sha256 ?? "") ||
+      !args.retirement_combined_journal || !args.retirement_execution_approval?.trim() || args.dry_run || args.force_prune_recheck ||
+      args.timeseries_binding_packs_only || args.max_days_per_run !== 0 || args.retirement_mirror_journal ||
+      args.retirement_continuation_receipt || args.retirement_cleanup_receipt || args.retirement_preparation_evidence ||
+      args.retirement_final_resume_evidence || resolveObservationHistoryGeneration(env).version !== "v3")) {
+    throw new Error("Combined retirement requires a full selected v3 backup and cannot use legacy retirement receipts");
+  }
   if (args.force_prune_recheck && !args.prune_stale_parquet) {
     throw new Error("--force-prune-recheck cannot be combined with --no-prune-stale-parquet");
   }
@@ -444,16 +470,23 @@ function readJsonRequired(
   }
 }
 
+let combinedCheckpointBuffer = null;
+
+function combinedRelativePath(relativePath) {
+  return String(relativePath || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+}
+
 function readJsonMaybe(
   rcloneBin,
   root,
   relativePath,
   retryOptions = null,
 ) {
-  const normalizedPath = String(relativePath || "")
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "");
+  const normalizedPath = combinedRelativePath(relativePath);
+  if (combinedCheckpointBuffer?.has(normalizedPath)) {
+    const buffered = combinedCheckpointBuffer.get(normalizedPath);
+    return { text: buffered.text, parsed: JSON.parse(buffered.text) };
+  }
   const parentRelativePath = path.posix.dirname(normalizedPath);
   const fileName = path.posix.basename(normalizedPath);
   const parentPath = joinTargetPath(
@@ -507,6 +540,23 @@ function uploadJson({
   const text = stableJson(payload);
   const hash = sha256Hex(text);
   const targetPath = joinTargetPath(root, relativePath);
+  if (combinedCheckpointBuffer && !dryRun) {
+    const key = combinedRelativePath(relativePath);
+    const previous = combinedCheckpointBuffer.get(key);
+    const existing = previous
+      ? { found: previous.existingFound, text: previous.existingText }
+      : rcloneCatMaybe(rcloneBin, targetPath, DROPBOX_READ_RETRY);
+    const changed = !existing.found || existing.text !== text;
+    combinedCheckpointBuffer.set(key, {
+      text,
+      hash,
+      size: Buffer.byteLength(text, "utf8"),
+      existingFound: existing.found,
+      existingText: existing.text,
+      changed: !existing.found || existing.text !== text,
+    });
+    return { text, hash, size: Buffer.byteLength(text, "utf8"), changed, written: false };
+  }
   const existing = rcloneCatMaybe(
     rcloneBin,
     targetPath,
@@ -1022,7 +1072,8 @@ function copyAndVerifyObservationDay({
   });
 
   let prune = null;
-  if (args.prune_stale_parquet) {
+  const pruneDeferred = Boolean(args.prune_stale_parquet && args.combinedRetirementDeferredPrune);
+  if (args.prune_stale_parquet && !pruneDeferred) {
     prune = pruneStaleParquetForUnit({
       rcloneBin: args.rclone_bin,
       manifestRootPath: sourceDayPath,
@@ -1036,7 +1087,7 @@ function copyAndVerifyObservationDay({
   }
 
   if (args.dry_run) {
-    return { verified: false, dry_run: true, prune, parquet };
+    return { verified: false, dry_run: true, prune, parquet, prune_deferred: pruneDeferred };
   }
   const destinationManifestPath = joinTargetPath(
     args.dest_root,
@@ -1057,7 +1108,7 @@ function copyAndVerifyObservationDay({
       + `expected=${day.manifest_hash} destination=${destinationHash}`,
     );
   }
-  return { verified: true, dry_run: false, prune, parquet };
+  return { verified: true, dry_run: false, prune, parquet, prune_deferred: pruneDeferred };
 }
 
 function copyAndVerifyCoreDay({ args, day }) {
@@ -1404,30 +1455,68 @@ function runForcedObservationPruneRecheck(
 }
 
 // The coordinator and child supervisor own live PostgreSQL lock enforcement.
-// This grandchild has only the startup lock context. Convert supervisor
-// termination into cancellation of in-flight Dropbox requests and reject
-// further requests once termination has been observed.
-export function createSupervisedDropboxLockAdapter(signalSource = process) {
+// In combined retirement, the supervised sync child has an operation-lifetime
+// IPC capability to that original-session owner and must assert it before
+// provider reads and mutations. Legacy supervised validation retains its
+// frozen signal-only adapter behaviour when explicitly requested.
+export function createSupervisedDropboxLockAdapter(signalSource = process
+  , { originalOperation = null, requireOriginalOperation = true, ownsOriginalOperation = true } = {}) {
   const controller = new AbortController();
-  const terminate = signal => controller.abort(new Error(`Supervised Dropbox backup stopping on ${signal}`));
-  const onSigterm = () => terminate("SIGTERM");
-  const onSigint = () => terminate("SIGINT");
+  let failure = null;
+  const terminate = reason => {
+    if (!failure) failure = reason instanceof Error ? reason : new Error(String(reason));
+    controller.abort(failure);
+  };
+  const onSigterm = () => terminate(`Supervised Dropbox backup stopping on SIGTERM`);
+  const onSigint = () => terminate(`Supervised Dropbox backup stopping on SIGINT`);
   signalSource.on("SIGTERM", onSigterm);
   signalSource.on("SIGINT", onSigint);
-  const assertRunning = () => controller.signal.throwIfAborted();
+  const assertRunning = () => {
+    if (failure) throw failure;
+    controller.signal.throwIfAborted();
+  };
+  const assertOwnedNow = async () => {
+    assertRunning();
+    if (!originalOperation) {
+      if (requireOriginalOperation) {
+        throw Object.assign(new Error("Supervised Dropbox original-session capability is unavailable"),
+          { code: "UK_AQ_PRUNE_ORIGINAL_OPERATION_LOST" });
+      }
+      return;
+    }
+    try {
+      await originalOperation.assertHeld("publication");
+    } catch (error) {
+      terminate(error);
+      throw failure;
+    }
+    assertRunning();
+  };
+  // The ownership channel admits one request at a time, so concurrent callers
+  // queue here. Every caller still gets its own fresh assertion, and after a real
+  // loss assertRunning rejects everything still queued.
+  let queue = Promise.resolve();
+  const assertOwned = () => {
+    const result = queue.then(assertOwnedNow);
+    queue = result.catch(() => {});
+    return result;
+  };
   return {
     signal: controller.signal,
+    requireLiveOwnership: Boolean(originalOperation) || requireOriginalOperation,
     assertHeld: assertRunning,
-    assertOwned: assertRunning,
+    assertOwned,
     close() {
       signalSource.off("SIGTERM", onSigterm);
       signalSource.off("SIGINT", onSigint);
-      controller.abort(new Error("Supervised Dropbox validation ended"));
+      if (ownsOriginalOperation) originalOperation?.close?.();
+      terminate("Supervised Dropbox validation ended");
     },
   };
 }
 
 async function main() {
+  installProviderRequestCounting();
   const args = parseDropboxSyncArgs(process.argv.slice(2));
   const configuredR2 = assertHistoryBackupSource(args.source_root);
   assertHistoryBackupDestination(args.dest_root);
@@ -1494,7 +1583,81 @@ async function main() {
   let checkpointPublication = null;
   let publicationReference = null;
   const retirementPreparation = Boolean(args.retirement_mirror_journal && !args.prune_stale_parquet);
-  if (args.retirement_mirror_journal) {
+  let combinedRetirement = null;
+  let combinedDeferredLatest = null;
+  const combinedDeferredPruneDays = [];
+  if (args.retirement_combined_plan) {
+    const planPath = await canonicalEvidenceFile(args.retirement_combined_plan);
+    const combinedEnvelope = JSON.parse(fs.readFileSync(planPath, "utf8"));
+    const combinedPlan = authenticateCombinedPlan(combinedEnvelope, args.retirement_combined_sha256);
+    requireThat(await combinedCodeIdentity() === combinedPlan.code_sha256,
+      "Code changed after the reviewed combined PLAN; make and review a new PLAN");
+    const journalPath = await canonicalEvidenceFile(args.retirement_combined_journal);
+    if (journalPath !== path.resolve(args.retirement_combined_journal)) {
+      throw new Error("Combined retirement journal must be a canonical path");
+    }
+    const journal = await readCombinedJournal(journalPath, combinedEnvelope, args.retirement_combined_sha256, planPath);
+    assertCombinedJournalExecutionContext({ journal, planPath, approvedSha256: args.retirement_combined_sha256,
+      executionApproval: args.retirement_execution_approval, lockContext: backupLock });
+    await authenticateCombinedEvidenceBundle({ plan: combinedPlan, planPath, journalPath });
+    const plan = combinedPlan.mirror;
+    if (generation.version !== "v3" || combinedPlan.observation_generation !== generation.version ||
+        plan.observation_generation !== generation.version ||
+        args.inventory_root_prefix !== generation.backup_inventory_prefix ||
+        args.state_root_prefix !== generation.backup_state_prefix ||
+        args.timeseries_binding_backup_mode !== combinedPlan.backup_profile.timeseries_binding_backup_mode ||
+        args.observation_parquet_copy_mode !== combinedPlan.backup_profile.observation_parquet_copy_mode ||
+        combinedPlan.destination !== args.dest_root || plan.destination !== args.dest_root ||
+        !equal(plan.target, { endpoint: configuredR2.endpoint, bucket: configuredR2.bucket, region: configuredR2.region }) ||
+        !equal(combinedPlan.source, plan.source) || !equal(combinedPlan.target, plan.target) ||
+        !existingStateResult || sha256Hex(existingStateResult.text) !== plan.predecessor.checkpoint_sha256 ||
+        inventoryRoot.observations.source_root_hash !== plan.source.root_content_hash ||
+        inventoryRoot.global_units.observations_timeseries_latest.sha256 !== plan.source.latest_global.sha256 ||
+        sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.source_root, generation.observations_root_key))) !== plan.source.canonical_root.sha256 ||
+        sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.source_root, generation.observations_timeseries_latest_key))) !== plan.source.latest_global.sha256) {
+      throw new Error("Combined retirement plan no longer matches selected R2, Dropbox or checkpoint authority");
+    }
+    if (!process.connected || typeof process.send !== "function") {
+      throw new Error("Combined retirement sync requires the live original-session assertion channel");
+    }
+    const originalOperation = createPruneOriginalOperation({ runId: backupLock.run_id, nonce: backupLock.nonce });
+    const lockAdapter = createSupervisedDropboxLockAdapter(process, { originalOperation });
+    try {
+      const diagnostics = { dropbox_requests: 0, r2_get_requests: 0, r2_head_requests: 0, r2_get_bytes: 0 };
+      const api = dropboxTransport(args.dest_root, process.env, lockAdapter, diagnostics);
+      const destinationRootId = (await api.rootIdentity()).folder_id;
+      if (destinationRootId !== combinedPlan.destination_root_id ||
+          !equal(plan.predecessor_provider_pins, { canonical_root: await api.head(generation.observations_root_key, true),
+            latest_global: await api.head(generation.observations_timeseries_latest_key, true),
+            checkpoint: await api.head(mirrorCheckpointKey, true) })) {
+        throw new Error("Combined retirement Dropbox root or predecessor identities changed after PLAN");
+      }
+      const origin = createOrigin(resolveHistoryBackupR2(process.env), publicationTrackingEnabled(process.env),
+        { endpoint: configuredR2.endpoint, bucket: configuredR2.bucket, region: configuredR2.region }, lockAdapter,
+        diagnostics, "verify", null);
+      await assertAuthorityCurrent(origin, { canonical_root: plan.source.canonical_root,
+        latest_global: plan.source.latest_global, control: plan.source.control },
+      "R2 root, latest registry or publication-control authority changed after combined PLAN");
+      retirement = await validateRetiredCheckpointAdmission({ plan, inventory: inventoryRoot, stateRoot,
+        stateRootPrefix: args.state_root_prefix, observationsPrefix: generation.observations_prefix,
+        checkpointSha256: sha256Hex(existingStateResult.text),
+        loadCheckpointMonth(key) { return rcloneCat(args.rclone_bin, joinTargetPath(args.dest_root, key), DROPBOX_READ_RETRY); },
+        loadMonth(month) {
+          const shard = validateObservationMonthInventoryShard(readJsonRequired(args.rclone_bin, args.source_root,
+            month.inventory_shard_key).parsed);
+          assertSelectedObservationInventoryShard(generation, shard);
+          return shard;
+        },
+        loadSourceMonthManifest(month) { return readJsonRequired(args.rclone_bin, args.source_root, month.manifest_key).parsed; },
+      });
+      combinedCheckpointBuffer = new Map();
+      args.combinedRetirementDeferredPrune = true;
+      combinedRetirement = { plan: combinedPlan, envelope: combinedEnvelope, planPath, journalPath, api, lockAdapter, diagnostics };
+    } catch (error) {
+      lockAdapter.close();
+      throw error;
+    }
+  } else if (args.retirement_mirror_journal) {
     const mirrorJournal = await readMirrorJournal(args.retirement_mirror_journal, args.retirement_mirror_sha256);
     if (mirrorJournal.terminal !== "mirror_completed" || mirrorJournal.journal_sha256 !== args.retirement_mirror_journal_sha256) {
       throw new Error("Mirror journal is incomplete or its approved file digest differs");
@@ -1513,7 +1676,7 @@ async function main() {
       evidenceOutput === path.resolve(args.report_out) || evidenceOutput.startsWith(plan.archive.root + path.sep)) {
       throw new Error("Retirement checkpoint evidence output must be a new canonical file outside the archive");
     }
-    const lockAdapter = createSupervisedDropboxLockAdapter();
+    const lockAdapter = createSupervisedDropboxLockAdapter(process, { requireOriginalOperation: false });
     try {
       const api = dropboxTransport(args.dest_root, process.env, lockAdapter, { dropbox_requests: 0 });
       const destinationRootId = (await api.rootIdentity()).folder_id;
@@ -1937,6 +2100,7 @@ async function main() {
         if (args.max_days_per_run > 0 && copiedDayBudget <= 0) break;
         report.observations.changed_days_selected.push(day.day_utc);
         try {
+          if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
           const result = copyAndVerifyObservationDay({
             args,
             day,
@@ -1977,6 +2141,7 @@ async function main() {
           if (args.dry_run) {
             report.observations.days_dry_run += 1;
           } else {
+            if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
             const copiedAt = new Date().toISOString();
             monthState = markObservationDayCopied(
               monthState,
@@ -1986,7 +2151,9 @@ async function main() {
             monthStateDirty = true;
             dirtyUnits += 1;
             report.observations.days_copied += 1;
-            if (result.verified && result.prune && !retirementPreparation) {
+            if (result.verified && result.prune_deferred && combinedRetirement) {
+              combinedDeferredPruneDays.push({ day, copiedAt });
+            } else if (result.verified && result.prune && !retirementPreparation) {
               pruneAuditStore.recordSuccess(day, copiedAt, "normal_copy");
             }
           }
@@ -2005,6 +2172,7 @@ async function main() {
       }
 
       if (!args.dry_run && monthStateIsComplete(monthState, inventoryShard)) {
+        if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
         copyAndVerifyJsonFile({
           rcloneBin: args.rclone_bin,
           sourceRoot: args.source_root,
@@ -2058,6 +2226,7 @@ async function main() {
     }
 
     if (!args.dry_run && yearIsComplete(stateRoot, inventoryYear)) {
+      if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
       copyAndVerifyJsonFile({
         rcloneBin: args.rclone_bin,
         sourceRoot: args.source_root,
@@ -2081,6 +2250,7 @@ async function main() {
 
   if (args.timeseries_binding_backup_mode !== "pack") {
     try {
+      if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
       const bindingSync = syncTimeseriesBindingsToDropbox({
         inventoryRoot,
         stateRoot,
@@ -2129,11 +2299,13 @@ async function main() {
 
   if (args.timeseries_binding_backup_mode !== "individual") {
     try {
+      if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
       const packSync = syncTimeseriesBindingPackDomain({
         args,
         inventoryRoot,
         stateRoot,
       });
+      if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
       report.timeseries_binding_packs = packSync.report;
       stateRootDirty = stateRootDirty || packSync.state_root_dirty;
     } catch (error) {
@@ -2152,6 +2324,7 @@ async function main() {
   }
 
   try {
+    if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
     const coreSync = syncCoreToDropbox({
       inventoryRoot,
       stateRoot,
@@ -2175,6 +2348,7 @@ async function main() {
       }),
       copyAndVerifyDay: (day) => copyAndVerifyCoreDay({ args, day }),
     });
+    if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
     report.core = coreSync.report;
     stateRootDirty = stateRootDirty || coreSync.state_root_dirty;
   } catch (error) {
@@ -2272,6 +2446,13 @@ async function main() {
     report.latest_timeseries.skipped = true;
     report.latest_timeseries.verification_status = "previously_verified";
     report.latest_timeseries.incomplete = false;
+  } else if (combinedRetirement) {
+    // Hold the latest registry at its predecessor until the combined
+    // publication plan is durable; it is copied as part of that plan.
+    combinedDeferredLatest = { latestInventory };
+    report.latest_timeseries.deferred_for_combined = true;
+    report.latest_timeseries.verification_status = "deferred_for_combined_publication";
+    report.latest_timeseries.incomplete = false;
   } else {
     try {
       const copy = copyAndVerifyJsonFile({
@@ -2328,11 +2509,13 @@ async function main() {
     verified: processedLatestState.verified,
   };
 
+  if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
   const verificationSync = syncVerificationDomain({
     args,
     inventoryRoot,
     stateRoot,
   });
+  if (combinedRetirement) await combinedRetirement.lockAdapter.assertOwned();
   report.verification = verificationSync.report;
   stateRootDirty = stateRootDirty || verificationSync.state_root_dirty;
 
@@ -2351,7 +2534,227 @@ async function main() {
       });
       report.observations.hierarchy_files_copied.push(inventoryRoot.observations.source_root_manifest_key);
     };
-    if (retirement && !retirementPreparation) {
+    if (retirement && !retirementPreparation && combinedRetirement) {
+      const combinedPlan = combinedRetirement.plan;
+      const plan = combinedPlan.mirror;
+      const journalPath = combinedRetirement.journalPath;
+      const approvedSha256 = args.retirement_combined_sha256;
+      const { api, lockAdapter, diagnostics } = combinedRetirement;
+      const allowedAuditPeriods = combinedCheckpointAuditPeriods(combinedPlan);
+      for (const { day } of combinedDeferredPruneDays) {
+        requireThat(allowedAuditPeriods.has(day.day_utc.slice(0, 7)),
+          `Copied day is outside the approved combined retirement checkpoint scope: ${day.day_utc}`);
+      }
+      await lockAdapter.assertOwned();
+      const combinedCleanup = await applyUnifiedCleanup({ plan: combinedPlan, api,
+        mirror: null, journalPath, lock: lockAdapter, diagnostics,
+        readSourceManifest: key => rcloneCat(args.rclone_bin, joinTargetPath(args.source_root, key)) });
+      for (const { day, copiedAt } of combinedDeferredPruneDays) {
+        await lockAdapter.assertOwned();
+        const prune = pruneStaleParquetForUnit({
+          rcloneBin: args.rclone_bin,
+          manifestRootPath: joinTargetPath(args.source_root, day.relative_path),
+          destUnitPath: joinTargetPath(args.dest_root, day.relative_path),
+          unitRelativePath: day.relative_path,
+          dryRun: false,
+          manifestReadListRetryOptions: null,
+          destinationReadListRetryOptions: DROPBOX_READ_RETRY,
+          deleteRetryOptions: DROPBOX_WRITE_RETRY,
+        });
+        await lockAdapter.assertOwned();
+        report.prune.deleted_count += Number(prune.prune_deleted_count || 0);
+        if (!retirementPreparation) pruneAuditStore.recordSuccess(day, copiedAt, "normal_copy");
+      }
+      pruneAuditStore.flush({ force: true });
+      if (combinedDeferredLatest) {
+        markLatestTimeseriesProcessed(stateRoot, combinedDeferredLatest.latestInventory, new Date().toISOString());
+        stateRootDirty = true;
+      }
+      await lockAdapter.assertOwned();
+      const checkpointKey = stateRootKey(args);
+      const actualCheckpointBefore = rcloneCatMaybe(args.rclone_bin,
+        joinTargetPath(args.dest_root, checkpointKey), DROPBOX_READ_RETRY);
+      if (!actualCheckpointBefore.found ||
+          sha256Hex(actualCheckpointBefore.text) !== plan.predecessor.checkpoint_sha256) {
+        throw new Error("Combined retirement checkpoint changed before durable publication planning");
+      }
+      const simulatedState = structuredClone(stateRoot);
+      const simulatedWrites = new Map();
+      let simulatedRoot = null;
+      finishRetiredCheckpoint({ retirement, stateRoot: simulatedState, stateRootPrefix: args.state_root_prefix,
+        sourceHash: inventoryRoot.observations.source_root_hash,
+        read: key => readJsonMaybe(args.rclone_bin, args.dest_root, key, DROPBOX_READ_RETRY)?.parsed ?? null,
+        write: (key, payload) => {
+          const text = stableJson(payload);
+          const hash = sha256Hex(text);
+          const size = Buffer.byteLength(text, "utf8");
+          simulatedWrites.set(key, { text, hash, size });
+          return { text, hash, size, changed: true, written: true };
+        },
+        copyRoot: () => {},
+        writeRoot: payload => {
+          const text = stableJson(payload);
+          simulatedRoot = { text, hash: sha256Hex(text), size: Buffer.byteLength(text, "utf8") };
+        } });
+      if (!simulatedRoot) throw new Error("Combined retirement checkpoint root payload was not produced");
+      const plannedProtectedCheckpointSha256 = protectedCheckpointOfPublished(simulatedRoot.text,
+        args.state_root_prefix, generation);
+      const pruneAuditPattern = /^_ops\/checkpoints\/r2_history_backup_state_v2\/observation_prune_audit\/year=\d{4}\/month=\d{2}\.json$/;
+      const isCheckpointChildKey = key => key !== checkpointKey &&
+        (key.startsWith(`${args.state_root_prefix}/`) || pruneAuditPattern.test(key));
+      const simulatedPointers = collectCheckpointStatePointers(simulatedState);
+      const priorPointers = collectCheckpointStatePointers(JSON.parse(existingStateResult.text));
+      const allowedChildKeys = combinedAllowedCheckpointChildKeys(combinedPlan, simulatedState);
+      const finalChildren = new Map();
+      for (const [key, entry] of combinedCheckpointBuffer ? combinedCheckpointBuffer.entries() : []) {
+        if (!isCheckpointChildKey(key)) continue;
+        requireThat(allowedChildKeys.has(key), `Unexpected buffered checkpoint child outside the simulated publication plan: ${key}`);
+        finalChildren.set(key, { text: entry.text, existingFound: entry.existingFound, existingText: entry.existingText });
+      }
+      for (const [key, entry] of simulatedWrites) {
+        if (!isCheckpointChildKey(key)) continue;
+        requireThat(allowedChildKeys.has(key), `Unexpected simulated checkpoint child outside the simulated publication plan: ${key}`);
+        const prior = finalChildren.get(key);
+        let existingFound, existingText;
+        if (prior) {
+          existingFound = prior.existingFound;
+          existingText = prior.existingText;
+        } else {
+          const existing = rcloneCatMaybe(args.rclone_bin,
+            joinTargetPath(args.dest_root, key), DROPBOX_READ_RETRY);
+          existingFound = existing.found;
+          existingText = existing.text;
+        }
+        finalChildren.set(key, { text: entry.text, existingFound, existingText });
+      }
+      for (const [key, hash] of simulatedPointers) {
+        const item = finalChildren.get(key);
+        if (item) {
+          requireThat(sha256Hex(item.text) === hash,
+            `Combined checkpoint child differs from its simulated root pointer: ${key}`);
+          const priorHash = priorPointers.get(key) ?? null;
+          if (priorHash !== null) {
+            requireThat(item.existingFound && sha256Hex(item.existingText) === priorHash,
+              `Combined checkpoint child drifted from the authenticated predecessor: ${key}`);
+          }
+        } else requireThat(priorPointers.get(key) === hash,
+          `Combined checkpoint publication plan omits a changed protected child: ${key}`);
+      }
+      const childPlans = [];
+      const childText = new Map();
+      for (const key of [...finalChildren.keys()].sort((left, right) => left.localeCompare(right))) {
+        const item = finalChildren.get(key);
+        const priorHash = simulatedPointers.has(key) ? (priorPointers.get(key) ?? null) : null;
+        const pointerChanged = simulatedPointers.has(key) && priorHash !== simulatedPointers.get(key);
+        if (!pointerChanged && item.existingFound && item.existingText === item.text) continue;
+        const payload = await persistCombinedPayload(journalPath, approvedSha256, item.text);
+        childText.set(key, item.text);
+        childPlans.push({ key, sha256: payload.sha256, payload_path: payload.payload_path,
+          payload_bytes: payload.byte_size,
+          previous_sha256: item.existingFound ? sha256Hex(item.existingText) : null });
+      }
+      const priorState = validateHierarchicalStateRoot(JSON.parse(plan.prior_checkpoint), args.state_root_prefix, generation);
+      if (plannedProtectedCheckpointSha256 !== protectedCheckpoint(priorState)) {
+        const priorProtectedPointers = collectCheckpointStatePointers(priorState);
+        for (const key of priorProtectedPointers.keys()) {
+          if (key.startsWith(`${args.state_root_prefix}/observations/`)) continue;
+          requireThat(simulatedPointers.has(key), `Unaffected protected checkpoint pointer disappeared: ${key}`);
+        }
+      }
+      const rootPayload = await persistCombinedPayload(journalPath, approvedSha256, simulatedRoot.text);
+      const rootPlan = { key: checkpointKey, sha256: rootPayload.sha256,
+        payload_path: rootPayload.payload_path, payload_bytes: rootPayload.byte_size,
+        previous_sha256: plan.predecessor.checkpoint_sha256 };
+      const rootSourcePlan = { key: generation.observations_root_key,
+        sha256: plan.source.canonical_root.sha256, byte_size: plan.source.canonical_root.byte_size,
+        previous_sha256: plan.predecessor.root_sha256 };
+      const latestSourcePlan = { key: generation.observations_timeseries_latest_key,
+        sha256: plan.source.latest_global.sha256, byte_size: plan.source.latest_global.byte_size,
+        previous_sha256: plan.predecessor.latest_sha256 };
+      await lockAdapter.assertOwned();
+      await appendCombinedJournal(journalPath, "checkpoint_publication_plan", {
+        children: childPlans, root: rootPlan, source_manifests: [rootSourcePlan, latestSourcePlan],
+        protected_checkpoint_sha256: plannedProtectedCheckpointSha256,
+      });
+      combinedCheckpointBuffer = null;
+      const copySourceManifest = async entry => {
+        await lockAdapter.assertOwned();
+        const sourceText = rcloneCat(args.rclone_bin, joinTargetPath(args.source_root, entry.key));
+        if (sha256Hex(sourceText) !== entry.sha256 ||
+            Buffer.byteLength(sourceText, "utf8") !== entry.byte_size) {
+          throw new Error(`Combined source manifest identity differs: ${entry.key}`);
+        }
+        const destination = rcloneCatMaybe(args.rclone_bin,
+          joinTargetPath(args.dest_root, entry.key), DROPBOX_READ_RETRY);
+        const destinationHash = destination.found ? sha256Hex(destination.text) : null;
+        if (destinationHash !== entry.sha256 && destinationHash !== entry.previous_sha256) {
+          throw new Error(`Combined destination source manifest changed unexpectedly: ${entry.key}`);
+        }
+        if (destinationHash !== entry.sha256) {
+          await lockAdapter.assertOwned();
+          const copy = copyAndVerifyJsonFile({ rcloneBin: args.rclone_bin, sourceRoot: args.source_root,
+            destRoot: args.dest_root, relativePath: entry.key, dryRun: false });
+          if (copy.source_hash !== entry.sha256 || copy.source_size !== entry.byte_size || !copy.verified) {
+            throw new Error(`Combined source manifest copy did not verify: ${entry.key}`);
+          }
+          if (sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.dest_root, entry.key), DROPBOX_READ_RETRY)) !== entry.sha256) {
+            throw new Error(`Combined source manifest readback differs: ${entry.key}`);
+          }
+        }
+      };
+      await copySourceManifest(rootSourcePlan);
+      await copySourceManifest(latestSourcePlan);
+      await appendCombinedJournal(journalPath, "checkpoint_source_manifests_verified", {
+        root_sha256: rootSourcePlan.sha256, latest_sha256: latestSourcePlan.sha256,
+      });
+      report.observations.hierarchy_files_copied.push(rootSourcePlan.key);
+      if (combinedDeferredLatest) {
+        report.latest_timeseries.copied = true;
+        report.latest_timeseries.verification_status = "verified";
+        report.latest_timeseries.incomplete = false;
+      }
+      for (const child of childPlans) {
+        await lockAdapter.assertOwned();
+        appendCombinedJournalSync(journalPath, "checkpoint_write_intent", {
+          key: child.key, sha256: child.sha256, payload_path: child.payload_path, payload_bytes: child.payload_bytes,
+        });
+        uploadFromTempFile(args.rclone_bin, joinTargetPath(args.dest_root, child.key), childText.get(child.key),
+          "uk_aq_hierarchical_state_", DROPBOX_WRITE_RETRY);
+        if (sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.dest_root, child.key), DROPBOX_READ_RETRY)) !== child.sha256) {
+          throw new Error(`Combined retirement checkpoint child readback differs: ${child.key}`);
+        }
+        await lockAdapter.assertOwned();
+        appendCombinedJournalSync(journalPath, "checkpoint_write_verified", { key: child.key, sha256: child.sha256 });
+      }
+      await lockAdapter.assertOwned();
+      appendCombinedJournalSync(journalPath, "checkpoint_root_intent", {
+        key: rootPlan.key, sha256: rootPlan.sha256, payload_path: rootPlan.payload_path, payload_bytes: rootPlan.payload_bytes,
+      });
+      uploadFromTempFile(args.rclone_bin, joinTargetPath(args.dest_root, rootPlan.key), simulatedRoot.text,
+        "uk_aq_hierarchical_state_", DROPBOX_WRITE_RETRY);
+      if (sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.dest_root, rootPlan.key), DROPBOX_READ_RETRY)) !== rootPlan.sha256) {
+        throw new Error("Combined retirement checkpoint root readback differs");
+      }
+      await lockAdapter.assertOwned();
+      appendCombinedJournalSync(journalPath, "checkpoint_root_verified", { key: rootPlan.key, sha256: rootPlan.sha256 });
+      await appendCombinedJournal(journalPath, "combined_completed", {
+        approved_sha256: approvedSha256, checkpoint_sha256: rootPlan.sha256,
+      });
+      stateRoot = simulatedState;
+      const finalLatestState = validateLatestTimeseriesState(stateRoot.global_units.observations_timeseries_latest);
+      report.latest_timeseries.processed_source_identity = {
+        source_path: finalLatestState.source_relative_path,
+        sha256: finalLatestState.processed_source_sha256,
+        byte_size: finalLatestState.byte_size,
+        copied_at: finalLatestState.copied_at,
+        verified: finalLatestState.verified,
+      };
+      report.retirement_checkpoint = { approved_sha256: approvedSha256,
+        combined_journal_path: journalPath, cleanup_inventory_sha256: combinedCleanup.inventory_sha256,
+        retired_units: retirement.units };
+      stateRootDirty = false;
+      lockAdapter.close();
+    } else if (retirement && !retirementPreparation) {
       const writeVerified = (key, payload) => {
         const result = uploadJson({ rcloneBin: args.rclone_bin, root: args.dest_root, relativePath: key, payload, dryRun: false });
         if (sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.dest_root, key), DROPBOX_READ_RETRY)) !== result.hash) {
@@ -2362,8 +2765,15 @@ async function main() {
       finishRetiredCheckpoint({ retirement, stateRoot, stateRootPrefix: args.state_root_prefix,
         sourceHash: inventoryRoot.observations.source_root_hash,
         read: key => readJsonMaybe(args.rclone_bin, args.dest_root, key, DROPBOX_READ_RETRY)?.parsed ?? null,
-        write: writeVerified, copyRoot, writeRoot: payload => publishStateRoot(payload, false, true) });
-      report.retirement_checkpoint = { approved_sha256: args.retirement_mirror_sha256, mirror_journal_sha256: args.retirement_mirror_journal_sha256,
+        write: writeVerified, copyRoot, writeRoot: payload => {
+          const rootHash = sha256Hex(stableJson(payload));
+          publishStateRoot(payload, false, true);
+          if (sha256Hex(rcloneCat(args.rclone_bin, joinTargetPath(args.dest_root, stateRootKey(args)), DROPBOX_READ_RETRY)) !== rootHash) {
+            throw new Error("Combined retirement checkpoint root readback differs");
+          }
+        } });
+      report.retirement_checkpoint = { approved_sha256: args.retirement_mirror_sha256,
+        mirror_journal_sha256: args.retirement_mirror_journal_sha256,
         cleanup_receipt_sha256: checkpointPublication.cleanup.sha256,
         continuation_receipt_sha256: args.retirement_continuation_sha256 ?? null, retired_units: retirement.units };
       stateRootDirty = false;

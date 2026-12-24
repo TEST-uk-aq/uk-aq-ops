@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 
+import { installProviderRequestCounting } from "./lib/provider_request_log.mjs";
 import { createV3PublicationState, publicationTrackingEnabled } from "../../workers/shared/uk_aq_observation_history_publication_state_v3.mjs";
 import { resolveR2HistoryIndexConfig } from "../../workers/shared/uk_aq_r2_history_index.mjs";
-import { createPruneOriginalOperation } from "../operations/lib/uk_aq_prune_original_operation.mjs";
+import { createPruneOriginalOperation, serveOriginalOperationAssertions } from "../operations/lib/uk_aq_prune_original_operation.mjs";
 import { resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
 import { assertHistoryBackupSource, assertHistoryBackupDestination, assertHistoryBackupRemotes } from "./lib/history_backup_targets.mjs";
+import { authenticateCombinedPlan, readCombinedJournal, canonicalEvidenceFile, authenticateCombinedEvidenceBundle, assertCombinedJournalExecutionContext } from "../operations/lib/uk_aq_retirement_mirror.mjs";
+import { isDeepStrictEqual as equal } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 import {
@@ -81,6 +84,10 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
     retirementPreparationSha256: null,
     retirementFinalResumeEvidence: null,
     retirementFinalResumeSha256: null,
+    retirementCombinedPlan: null,
+    retirementCombinedSha256: null,
+    retirementCombinedJournal: null,
+    retirementExecutionApproval: null,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
@@ -133,6 +140,10 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
       else if (flag === "--retirement-preparation-sha256") args.retirementPreparationSha256 = value;
       else if (flag === "--retirement-final-resume-evidence") args.retirementFinalResumeEvidence = value;
       else if (flag === "--retirement-final-resume-sha256") args.retirementFinalResumeSha256 = value;
+      else if (flag === "--retirement-combined-plan") args.retirementCombinedPlan = value;
+      else if (flag === "--retirement-combined-sha256") args.retirementCombinedSha256 = value;
+      else if (flag === "--retirement-combined-journal") args.retirementCombinedJournal = value;
+      else if (flag === "--retirement-execution-approval") args.retirementExecutionApproval = value;
       else if (flag === "--pack-publisher-report-out") {
         args.packPublisherReportOut = value;
       }
@@ -161,6 +172,12 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
   if (args.generation !== null && !["v2", "v3"].includes(args.generation)) {
     throw new Error("--generation must be exactly v2 or v3");
   }
+  const hasCombinedRetirement = Boolean(args.retirementCombinedPlan || args.retirementCombinedSha256 ||
+    args.retirementCombinedJournal || args.retirementExecutionApproval);
+  const selectedGeneration = hasCombinedRetirement || args.generation !== null
+    ? resolveObservationHistoryGeneration(args.generation == null ? env : {
+      ...env, UK_AQ_R2_HISTORY_VERSION: args.generation,
+    }) : null;
   const hasMirrorReceipt = !!args.retirementMirrorJournal || !!args.retirementMirrorSha256 || !!args.retirementMirrorJournalSha256;
   const hasContinuationReceipt = !!args.retirementContinuationReceipt || !!args.retirementContinuationSha256;
   if (hasMirrorReceipt || hasContinuationReceipt) {
@@ -189,6 +206,13 @@ export function parseLockedHistoryBackupArgs(argv, env = process.env) {
     throw new Error("Retirement requires a new checkpoint evidence output and the applicable independent cleanup receipt");
   }
   if (args.retirementCheckpointEvidenceOut && !hasMirrorReceipt) throw new Error("Checkpoint evidence requires retirement authority");
+  if (hasCombinedRetirement && (!args.retirementCombinedPlan || !/^[a-f0-9]{64}$/.test(args.retirementCombinedSha256 ?? "") ||
+      !args.retirementCombinedJournal || !args.retirementExecutionApproval?.trim() || args.dryRun || args.forcePruneRecheck ||
+      args.timeseriesBindingPacksOnly || args.maxDaysPerRun !== "0" || selectedGeneration.version !== "v3" ||
+      hasMirrorReceipt || hasContinuationReceipt || args.retirementCleanupReceipt || args.retirementPreparationEvidence ||
+      args.retirementFinalResumeEvidence)) {
+    throw new Error("Combined retirement requires one approved full v3 backup invocation without legacy retirement receipts");
+  }
   assertExperimentalPackOnlyDestination({
     mode: args.timeseriesBindingBackupMode,
     destRoot: args.destRoot,
@@ -241,13 +265,7 @@ export function requireLockedHistoryBackupMutation({
   });
 }
 
-export function runLockedHistoryBackup({
-  args,
-  env = process.env,
-  run = spawnSync,
-  log = (message) => console.log(message),
-  now = Date.now,
-} = {}) {
+function resolveLockedHistoryBackupContext({ args, env }) {
   const lock = requireObservationsGlobalOperationLockContext({
     env,
     expectedOwner: "r2_history_dropbox_backup",
@@ -277,7 +295,7 @@ export function runLockedHistoryBackup({
       (args.maxDaysPerRun !== "0" || args.timeseriesBindingPacksOnly)) {
     throw new Error("Selected non-default generation backup must cover the complete required scope");
   }
-  args = {
+  const normalized = {
     ...args,
     forcePruneMaxDaysPerRun: validateForcePruneMaxDays(
       args.forcePruneMaxDaysPerRun
@@ -294,35 +312,44 @@ export function runLockedHistoryBackup({
   };
   assertObservationHistoryGenerationPrefixes(generation, {
     indexPrefix: backupEnv.UK_AQ_R2_HISTORY_INDEX_V2_PREFIX || generation.index_root_prefix,
-    observationsPrefix: args.observationsPrefix, bindingPrefix: args.timeseriesBindingPrefix,
-    corePrefix: args.corePrefix, inventoryPrefix: args.inventoryRootPrefix,
-    statePrefix: args.stateRootPrefix, packPrefix: args.timeseriesBindingPackPrefix,
-    runsPrefix: args.runsPrefix,
+    observationsPrefix: normalized.observationsPrefix, bindingPrefix: normalized.timeseriesBindingPrefix,
+    corePrefix: normalized.corePrefix, inventoryPrefix: normalized.inventoryRootPrefix,
+    statePrefix: normalized.stateRootPrefix, packPrefix: normalized.timeseriesBindingPackPrefix,
+    runsPrefix: normalized.runsPrefix,
   });
-  if (args.runsPrefix !== generation.observations_runs_prefix || args.historyIndexVersion !== generation.version ||
-      args.corePrefix !== generation.core_prefix) throw new Error("Backup arguments contradict selected complete generation");
+  if (normalized.runsPrefix !== generation.observations_runs_prefix || normalized.historyIndexVersion !== generation.version ||
+      normalized.corePrefix !== generation.core_prefix) throw new Error("Backup arguments contradict selected complete generation");
+  return { lock, generation, backupEnv, args: normalized };
+}
+
+export function runLockedHistoryBackup({
+  args,
+  env = process.env,
+  run = spawnSync,
+  log = (message) => console.log(message),
+  now = Date.now,
+} = {}) {
+  const context = resolveLockedHistoryBackupContext({ args, env });
+  return runLockedHistoryBackupSyncStages({ context, run, log, now });
+}
+
+function runLockedHistoryBackupSyncStages({ context, run, log, now }) {
+  const { lock, generation, backupEnv } = context;
+  const args = context.args;
   const node = process.execPath;
   if (args.timeseriesBindingBackupMode !== "individual") {
-    const packStartedAtMs = reportStageStarted("building timeseries-binding packs", {
-      log,
-      now,
-    });
+    const packStartedAtMs = reportStageStarted("building timeseries-binding packs", { log, now });
     runRequired(node, [
       "scripts/backup_r2/publish_timeseries_binding_backup_packs.mjs",
       "--source-root", args.sourceRoot,
       "--binding-prefix", args.timeseriesBindingPrefix,
       "--pack-prefix", args.timeseriesBindingPackPrefix,
-      ...(args.packPublisherReportOut
-        ? ["--report-out", args.packPublisherReportOut]
-        : []),
+      ...(args.packPublisherReportOut ? ["--report-out", args.packPublisherReportOut] : []),
       args.dryRun ? "--dry-run" : "--write-r2",
     ], { env: backupEnv, run });
     reportStageComplete("timeseries-binding packs", packStartedAtMs, { log, now });
   }
-  const inventoryStartedAtMs = reportStageStarted("building backup inventory", {
-    log,
-    now,
-  });
+  const inventoryStartedAtMs = reportStageStarted("building backup inventory", { log, now });
   runRequired(node, [
     "scripts/backup_r2/build_backup_inventory.mjs",
     "--source-root", args.sourceRoot,
@@ -338,15 +365,115 @@ export function runLockedHistoryBackup({
     ...(args.dryRun ? ["--dry-run"] : []),
   ], { env: backupEnv, run });
   reportStageComplete("backup inventory", inventoryStartedAtMs, { log, now });
-  const syncStartedAtMs = reportStageStarted("syncing history to Dropbox", {
-    log,
-    now,
-  });
+  const syncStartedAtMs = reportStageStarted("syncing history to Dropbox", { log, now });
   runRequired(node, buildDropboxSyncArguments(args), { env: backupEnv, run });
   reportStageComplete("Dropbox sync", syncStartedAtMs, { log, now });
   return {
     ok: true,
     ...(args.pruneStaleParquet === false ? { retirement_preparation: true, complete: false } : {}),
+    generation: context.generation.version,
+    observations_global_operation_lock: {
+      owner: context.lock.owner,
+      run_id: context.lock.run_id,
+      logical_identity: context.lock.logical_identity,
+      acquired: context.lock.acquired,
+      wait_ms: context.lock.wait_ms,
+      outcome: context.lock.outcome,
+      boundary: "inventory_through_copy_verification_and_checkpoint_publication",
+    },
+  };
+}
+
+export async function runCombinedLockedHistoryBackup({ args, env = process.env, originalOperation,
+  log = (message) => console.log(message), now = Date.now } = {}) {
+  requireThatCombined(originalOperation, "Combined locked backup requires its live original-session operation");
+  const context = resolveLockedHistoryBackupContext({ args, env });
+  const { lock, generation, backupEnv } = context;
+  const normalized = context.args;
+  const node = process.execPath;
+  const assertOriginal = async () => {
+    const sessionPid = await originalOperation.assertHeld("publication");
+    requireThatCombined(Number.isSafeInteger(sessionPid) && sessionPid > 0,
+      "Combined locked backup original-session identity is missing");
+  };
+  await assertOriginal();
+  if (normalized.timeseriesBindingBackupMode !== "individual") {
+    const started = reportStageStarted("building timeseries-binding packs", { log, now });
+    await assertOriginal();
+    runRequired(node, [
+      "scripts/backup_r2/publish_timeseries_binding_backup_packs.mjs",
+      "--source-root", normalized.sourceRoot,
+      "--binding-prefix", normalized.timeseriesBindingPrefix,
+      "--pack-prefix", normalized.timeseriesBindingPackPrefix,
+      ...(normalized.packPublisherReportOut ? ["--report-out", normalized.packPublisherReportOut] : []),
+      normalized.dryRun ? "--dry-run" : "--write-r2",
+    ], { env: backupEnv });
+    await assertOriginal();
+    reportStageComplete("timeseries-binding packs", started, { log, now });
+  }
+  const inventoryStarted = reportStageStarted("building backup inventory", { log, now });
+  await assertOriginal();
+  runRequired(node, [
+    "scripts/backup_r2/build_backup_inventory.mjs",
+    "--source-root", normalized.sourceRoot,
+    "--observations-prefix", normalized.observationsPrefix,
+    "--runs-prefix", normalized.runsPrefix,
+    "--core-prefix", normalized.corePrefix,
+    "--timeseries-binding-prefix", normalized.timeseriesBindingPrefix,
+    "--timeseries-binding-backup-mode", normalized.timeseriesBindingBackupMode,
+    "--timeseries-binding-pack-prefix", normalized.timeseriesBindingPackPrefix,
+    "--history-index-version", normalized.historyIndexVersion,
+    "--inventory-root-prefix", normalized.inventoryRootPrefix,
+    "--report-out", normalized.inventoryReportOut,
+    ...(normalized.dryRun ? ["--dry-run"] : []),
+  ], { env: backupEnv });
+  await assertOriginal();
+  reportStageComplete("backup inventory", inventoryStarted, { log, now });
+  const syncStarted = reportStageStarted("syncing history to Dropbox", { log, now });
+  await assertOriginal();
+  const child = spawn(node, buildDropboxSyncArguments(normalized), {
+    env: backupEnv,
+    stdio: ["inherit", "inherit", "inherit", "ipc"],
+    detached: false,
+  });
+  let closeAssertions = null;
+  let forcedTimer = null;
+  let assertionFailure = null;
+  const stopChild = error => {
+    if (error && !assertionFailure) assertionFailure = error;
+    try { child.kill("SIGTERM"); } catch {}
+    forcedTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 10_000);
+    forcedTimer.unref?.();
+  };
+  closeAssertions = serveOriginalOperationAssertions({
+    channel: child,
+    runId: lock.run_id,
+    nonce: lock.nonce,
+    assertOwned: async () => {
+      try { return await originalOperation.assertHeld("publication"); }
+      catch (error) { assertionFailure ||= error; throw error; }
+    },
+    onFailure: () => stopChild(new Error("Combined Dropbox sync original-session assertion channel failed")),
+  });
+  const result = await new Promise((resolve, reject) => {
+    child.once("error", error => { reject(error); });
+    child.once("exit", (code, signal) => {
+      if (assertionFailure) reject(assertionFailure);
+      else if (signal) reject(new Error(`${node} terminated by ${signal}`));
+      else if (Number(code || 0) !== 0) {
+        const error = new Error(`${node} exited with status ${String(code)}`);
+        error.exitCode = Number(code || 1);
+        reject(error);
+      } else resolve({ code: Number(code || 0) });
+    });
+  }).finally(() => {
+    closeAssertions?.();
+    if (forcedTimer) clearTimeout(forcedTimer);
+  });
+  await assertOriginal();
+  reportStageComplete("Dropbox sync", syncStarted, { log, now });
+  return {
+    ok: true,
     generation: generation.version,
     observations_global_operation_lock: {
       owner: lock.owner,
@@ -358,6 +485,10 @@ export function runLockedHistoryBackup({
       boundary: "inventory_through_copy_verification_and_checkpoint_publication",
     },
   };
+}
+
+function requireThatCombined(condition, message) {
+  if (!condition) throw new Error(message);
 }
 
 export function buildDropboxSyncArguments(args) {
@@ -388,6 +519,10 @@ export function buildDropboxSyncArguments(args) {
     ...(args.retirementPreparationSha256 ? ["--retirement-preparation-sha256", args.retirementPreparationSha256] : []),
     ...(args.retirementFinalResumeEvidence ? ["--retirement-final-resume-evidence", args.retirementFinalResumeEvidence] : []),
     ...(args.retirementFinalResumeSha256 ? ["--retirement-final-resume-sha256", args.retirementFinalResumeSha256] : []),
+    ...(args.retirementCombinedPlan ? ["--retirement-combined-plan", args.retirementCombinedPlan,
+      "--retirement-combined-sha256", args.retirementCombinedSha256,
+      "--retirement-combined-journal", args.retirementCombinedJournal,
+      "--retirement-execution-approval", args.retirementExecutionApproval] : []),
     ...(args.dryRun ? ["--dry-run"] : []),
     ...(args.forcePruneRecheck ? ["--force-prune-recheck"] : []),
     ...(args.allowExperimentalPackOnly ? ["--allow-experimental-pack-only"] : []),
@@ -404,30 +539,72 @@ export function assertRetirementOutputPaths(args) {
       throw new Error("Retirement reports and checkpoint evidence require separate new canonical output files");
     }
   }
+  if (args.retirementCombinedPlan) {
+    const evidence = [args.inventoryReportOut, args.backupReportOut, args.retirementCombinedPlan, args.retirementCombinedJournal]
+      .filter(Boolean).map(filename => path.resolve(filename));
+    if (new Set(evidence).size !== evidence.length || evidence.some(filename =>
+      fs.realpathSync(path.dirname(filename)) !== path.dirname(filename))) {
+      throw new Error("Combined retirement plan, journal and backup reports require distinct canonical output paths");
+    }
+  }
 }
 
 export async function main({ argv = process.argv.slice(2), env = process.env } = {}) {
+  installProviderRequestCounting();
   const args = parseLockedHistoryBackupArgs(argv, env);
   assertRetirementOutputPaths(args);
-  assertHistoryBackupSource(args.sourceRoot, env);
+  const configuredR2 = assertHistoryBackupSource(args.sourceRoot, env);
   assertHistoryBackupDestination(args.destRoot, env);
   assertHistoryBackupRemotes({ env, rcloneBin: env.UK_AQ_R2_HISTORY_BACKUP_RCLONE_BIN || "rclone" });
+  let retainedOriginal = null;
   if (!args.timeseriesBindingPacksOnly && (args.generation ?? env.UK_AQ_R2_HISTORY_VERSION) === "v3" &&
-      publicationTrackingEnabled(env)) {
+      (publicationTrackingEnabled(env) || args.retirementCombinedPlan)) {
     const context = requireObservationsGlobalOperationLockContext({ env, expectedOwner: "r2_history_dropbox_backup" });
     const original = createPruneOriginalOperation({ runId: context.run_id, nonce: context.nonce });
     try {
-      await createV3PublicationState({
-        r2: resolveR2HistoryIndexConfig(env).r2,
-        assertOwned: () => original.assertHeld("publication"),
-      }).assertAcceptedAuthority();
-    } finally {
+      if (publicationTrackingEnabled(env) || !args.retirementCombinedPlan) {
+        await createV3PublicationState({
+          r2: resolveR2HistoryIndexConfig(env).r2,
+          assertOwned: () => original.assertHeld("publication"),
+        }).assertAcceptedAuthority();
+      } else {
+        await original.assertHeld("publication");
+      }
+      if (args.retirementCombinedPlan) {
+        const planPath = await canonicalEvidenceFile(args.retirementCombinedPlan);
+        const envelope = JSON.parse(fs.readFileSync(planPath, "utf8"));
+        const combinedPlan = authenticateCombinedPlan(envelope, args.retirementCombinedSha256);
+        const plan = combinedPlan.mirror;
+        if (combinedPlan.observation_generation !== "v3" || plan.observation_generation !== "v3" ||
+            args.stateRootPrefix && args.stateRootPrefix !== resolveObservationHistoryGeneration(env).backup_state_prefix ||
+            args.inventoryRootPrefix && args.inventoryRootPrefix !== resolveObservationHistoryGeneration(env).backup_inventory_prefix ||
+            args.timeseriesBindingBackupMode !== combinedPlan.backup_profile.timeseries_binding_backup_mode ||
+            args.observationParquetCopyMode !== combinedPlan.backup_profile.observation_parquet_copy_mode ||
+            combinedPlan.destination !== args.destRoot || plan.destination !== args.destRoot ||
+            !equal(plan.target, { endpoint: configuredR2.endpoint, bucket: configuredR2.bucket, region: configuredR2.region })) {
+          throw new Error("Combined retirement plan does not match the selected runner environment and backup profile");
+        }
+        const journalPath = await canonicalEvidenceFile(args.retirementCombinedJournal);
+        await authenticateCombinedEvidenceBundle({ plan: combinedPlan, planPath, journalPath });
+        const journal = await readCombinedJournal(journalPath, envelope, args.retirementCombinedSha256, planPath);
+        assertCombinedJournalExecutionContext({ journal, planPath, approvedSha256: args.retirementCombinedSha256,
+          executionApproval: args.retirementExecutionApproval, lockContext: context });
+        retainedOriginal = original;
+      } else original.close();
+    } catch (error) {
       original.close();
+      throw error;
     }
   }
-  const result = runLockedHistoryBackup({ args, env });
-  process.stdout.write(`${JSON.stringify(result)}\n`);
-  return 0;
+  try {
+    const result = args.retirementCombinedPlan
+      ? await runCombinedLockedHistoryBackup({ args, env, originalOperation: retainedOriginal })
+      : runLockedHistoryBackup({ args, env });
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return 0;
+  } finally {
+    retainedOriginal?.close();
+  }
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -14,9 +14,11 @@ import {
   validateObservationMonthInventoryShard,
 } from "../../backup_r2/lib/hierarchical_backup_v2.mjs";
 import { validateExplainedRetirementCheckpointProgress, readRetirementCheckpointEvidence } from "../../backup_r2/lib/retired_observation_checkpoint.mjs";
+import { collectManifestParquetReferences } from "../../backup_r2/lib/stale_parquet_prune.mjs";
 import {
   checkMirrorSource, readMirrorJournal, verifyMirrorJournalChain, verifyMirrorBeforeBackup, approvedProviderSuccessor, canonicalEvidenceFile, assertDistinctEvidenceFiles, assertJournalFields,
-  verifyMirrorSourceEvidence, generation, mirrorCheckpointKey as checkpointKey,
+  verifyMirrorSourceEvidence, generation, mirrorCheckpointKey as checkpointKey, mirrorFileIdentity, preserveQuarantine,
+  appendCombinedJournal, combinedActionSpecs, combinedPlanTargets, authenticateCombinedUpstreamAuthority,
 } from "./uk_aq_retirement_mirror.mjs";
 
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -240,6 +242,540 @@ export function exclusiveFolderActions(inventory, approved, owned, retained) {
       actions: eligible ? [{ root: node.folder, entries: all }] : descendants.flatMap(child => child.actions) };
   }
   return inspect(nodes.get(root.key)).actions.sort((left, right) => keyOrder(left.root, right.root));
+}
+
+// Build the deferred Parquet part of the simplified one-plan route from the
+// complete API inventories already collected by planMirror. This keeps the
+// recursive provider inventory authoritative and avoids a second enumeration.
+export function planUnifiedDeferredActions(plan) {
+  requireThat(plan?.provider_inventories && Array.isArray(plan.deferred),
+    "Unified retirement PLAN requires complete Dropbox provider inventories");
+  const groups = groupDeferredByBase(plan);
+  const owned = ancestorFolders([...plan.deferred, ...plan.deletes, ...plan.archive.objects,
+    ...(plan.settled_quarantine ?? []), ...(plan.absent_obsolete ?? [])].map(entry => entry.key));
+  const retained = ancestorFolders([...plan.retained_file_keys, ...plan.successor_manifests.map(entry => entry.key),
+    ...(plan.retained_source_keys ?? [])]);
+  const schedule = [], alreadyAbsent = [], folders = [];
+  // Approved exact deletions run before any folder action, so folders are planned
+  // against what remains after them. Any other file still blocks its folder.
+  const removedFirst = new Set(plan.deletes.map(entry => entry.key));
+  for (const [base, expected] of [...groups].sort(([left], [right]) => compare(left, right))) {
+    const inventory = plan.provider_inventories[base];
+    requireThat(Object.hasOwn(plan.provider_inventories, base), `Unified provider inventory is missing: ${base}`);
+    const found = new Map();
+    for (const row of [inventory?.root, ...(inventory?.entries ?? [])].filter(Boolean)) {
+      if (row.type === "directory") continue;
+      const entry = expected.get(row.key);
+      if (!entry) continue;
+      requireThat(row.size === entry.byte_size && row.hash === entry.dropbox_hash &&
+        typeof row.id === "string" && typeof row.rev === "string",
+      `Deferred Dropbox identity differs from its complete inventory: ${row.key}`);
+      found.set(row.key, { ...row, byte_size: entry.byte_size, dropbox_hash: entry.dropbox_hash,
+        preservation: entry.preservation });
+    }
+    for (const [key, entry] of expected) if (!found.has(key)) alreadyAbsent.push({ key,
+      byte_size: entry.byte_size, dropbox_hash: entry.dropbox_hash, preservation: entry.preservation });
+    const atFolderDeletion = inventory && { root: inventory.root,
+      entries: inventory.entries.filter(row => row.type === "directory" || !removedFirst.has(row.key)) };
+    for (const action of exclusiveFolderActions(atFolderDeletion, found, owned, retained)) {
+      folders.push({ root: action.root, directories: action.entries.filter(row => row.type === "directory"),
+        file_keys: action.entries.filter(row => row.type !== "directory").map(row => row.key) });
+    }
+    schedule.push(...found.values());
+  }
+  for (const row of plan.absent_obsolete ?? []) {
+    requireThat(safeKey(row.key) && row.key === row.key.toLowerCase() &&
+      Number.isSafeInteger(row.byte_size) && shaPattern.test(row.dropbox_hash ?? "") &&
+      row.preservation && typeof row.preservation === "object",
+    `Invalid absent obsolete approved object: ${row?.key}`);
+    alreadyAbsent.push({ key: row.key, byte_size: row.byte_size, dropbox_hash: row.dropbox_hash,
+      preservation: row.preservation });
+  }
+  schedule.sort(keyOrder);
+  alreadyAbsent.sort(keyOrder);
+  folders.sort((left, right) => keyOrder(left.root, right.root));
+  const folderKeys = new Set(folders.flatMap(folder => folder.file_keys));
+  const residual = schedule.filter(row => !folderKeys.has(row.key));
+  requireThat(new Set(alreadyAbsent.map(row => row.key)).size === alreadyAbsent.length &&
+    schedule.length + alreadyAbsent.length === plan.deferred.length + (plan.absent_obsolete?.length ?? 0),
+    "Unified deferred inventory does not account for every approved retirement object");
+  return { folders, schedule, residual, already_absent: alreadyAbsent };
+}
+
+function providerInventoryDigest(inventories) {
+  return digest(Object.fromEntries(Object.entries(inventories).sort(([a], [b]) => compare(a, b))
+    .map(([base, inventory]) => [base, inventory && { root: inventory.root, entries: [...inventory.entries].sort(keyOrder) }])));
+}
+
+function preservationStampMatches(filename, expected) {
+  return lstat(filename).then(async stat => stat.isFile() && await realpath(filename) === filename &&
+    equal([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs], expected)).catch(() => false);
+}
+
+const withinDirectory = (base, value) => {
+  const relative = path.relative(base, value);
+  return !relative || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
+};
+
+async function verifyUnifiedPreservation(entry, diagnostics, { plan, rehash = false } = {}) {
+  const preservation = entry.preservation;
+  requireThat(preservation && typeof preservation === "object", `Unified cleanup lacks independent preservation: ${entry.key}`);
+  if (preservation.kind === "archive") {
+    requireThat(typeof preservation.path === "string" && path.isAbsolute(preservation.path) &&
+      plan && withinDirectory(plan.mirror.archive.root, preservation.path) && shaPattern.test(preservation.sha256 ?? ""),
+    `Unified cleanup lacks valid archive preservation: ${entry.key}`);
+    if (!rehash && preservation.file_stamp && await preservationStampMatches(preservation.path, preservation.file_stamp)) return;
+    requireThat(await realpath(preservation.path) === preservation.path, `Preservation path changed: ${entry.key}`);
+    const actual = await mirrorFileIdentity(preservation.path, { diagnostics });
+    requireThat(actual.sha256 === preservation.sha256 && actual.byte_size === entry.byte_size &&
+      actual.dropbox_hash === entry.dropbox_hash, `Independent archive preservation differs: ${entry.key}`);
+    return;
+  }
+  if (preservation.kind === "quarantine") {
+    requireThat(plan && typeof plan.mirror.quarantine_root === "string" && path.isAbsolute(plan.mirror.quarantine_root) &&
+      preservation.path === path.resolve(plan.mirror.quarantine_root, entry.key) &&
+      withinDirectory(plan.mirror.quarantine_root, preservation.path),
+    `Unified cleanup lacks valid quarantine preservation path: ${entry.key}`);
+    requireThat(await realpath(preservation.path) === preservation.path, `Quarantine preservation is missing or changed: ${entry.key}`);
+    const actual = await mirrorFileIdentity(preservation.path, { diagnostics });
+    requireThat(actual.byte_size === entry.byte_size && actual.dropbox_hash === entry.dropbox_hash &&
+      (!preservation.sha256 || actual.sha256 === preservation.sha256),
+    `Independent quarantine preservation differs: ${entry.key}`);
+    return;
+  }
+  throw new Error(`Unknown unified preservation kind: ${entry.key}`);
+}
+
+async function verifyAllUnifiedPreservation(plan, diagnostics, { rehash = false } = {}) {
+  for (const entry of combinedPlanTargets(plan)) {
+    await verifyUnifiedPreservation(entry, diagnostics, { plan, rehash });
+  }
+}
+
+async function preserveActionQuarantine(plan, api, action, { presentKeys, allPresent }, diagnostics) {
+  const downloader = { async download(key, filename) {
+    const pin = await api.head(key, true);
+    await writeFile(filename, await api.read(key, pin), { flag: "wx", mode: 0o600 });
+  } };
+  for (const row of action.rows) {
+    const present = allPresent || presentKeys.has(row.key);
+    if (row.preservation?.kind === "quarantine" && present) {
+      await preserveQuarantine(downloader, row, plan.mirror.quarantine_root, diagnostics);
+    }
+  }
+  for (const row of action.rows) await verifyUnifiedPreservation(row, diagnostics, { plan });
+}
+
+function validateScopedFileIdentity(row, key, label) {
+  requireThat(row && row.key === key && row.type === undefined && typeof row.id === "string" && row.id.startsWith("id:") &&
+    typeof row.rev === "string" && /^[a-f0-9]{9,}$/.test(row.rev) && Number.isSafeInteger(row.size) && row.size >= 0 &&
+    /^[a-f0-9]{64}$/.test(row.hash ?? ""), `Invalid Dropbox file identity (${label}): ${key}`);
+}
+
+function validateScopedProviderInventory(base, inventory, predecessor, globalIds) {
+  requireThat(inventory && typeof inventory === "object" && !Array.isArray(inventory) &&
+    Array.isArray(inventory.entries), `Incomplete Dropbox provider inventory: ${base}`);
+  const { root, entries } = inventory;
+  requireThat(root?.key === base && root.type === "directory" && typeof root.id === "string" &&
+    root.id.startsWith("id:") && root.size === 0, `Invalid Dropbox provider inventory root: ${base}`);
+  if (predecessor?.root) requireThat(equal(root, predecessor.root),
+    `Approved Dropbox folder identity changed or was recreated: ${base}`);
+  const all = [root, ...entries];
+  const keys = new Set(), ids = new Set(), directories = new Set([base]);
+  for (const row of all) {
+    requireThat(row && safeKey(row.key) && row.key === row.key.toLowerCase() && typeof row.id === "string" &&
+      row.id.startsWith("id:") && !keys.has(row.key) && !ids.has(row.id),
+    `Invalid or duplicate Dropbox provider inventory identity: ${row?.key}`);
+    requireThat(row === root || row.key.startsWith(`${base}/`),
+      `Dropbox provider inventory entry escapes its scope: ${row.key}`);
+    if (globalIds.has(row.id)) requireThat(globalIds.get(row.id) === row.key,
+      `Dropbox provider identity is reused by another path: ${row.key}`);
+    if (row.type === "directory") {
+      requireThat(Number.isSafeInteger(row.size) && row.size === 0,
+        `Invalid Dropbox provider directory identity: ${row.key}`);
+      directories.add(row.key);
+    } else validateScopedFileIdentity(row, row.key, "provider inventory");
+    keys.add(row.key); ids.add(row.id); globalIds.set(row.id, row.key);
+  }
+  for (const row of entries) {
+    if (row.type === "directory") continue;
+    requireThat(directories.has(path.posix.dirname(row.key)),
+      `Dropbox provider inventory is missing a parent directory: ${row.key}`);
+  }
+  return { root, entries, directories, byKey: new Map(all.map(row => [row.key, row])) };
+}
+
+function approvedFolderEvidence(plan) {
+  const roots = new Set(), directories = new Set(), files = new Set();
+  for (const folder of plan.deferred?.folders ?? []) {
+    requireThat(folder?.root?.key && Array.isArray(folder.directories) && Array.isArray(folder.file_keys),
+      "Combined plan folder evidence is malformed");
+    roots.add(folder.root.key);
+    for (const directory of folder.directories) directories.add(directory.key);
+    for (const key of folder.file_keys) files.add(key);
+  }
+  return { roots, directories, files };
+}
+
+async function validateUnifiedInventory(plan, api, lock, { verifySuccessorBytes = true, onlyBases = null,
+  deletedFolderRoots = [], final = false } = {}) {
+  requireThat(plan?.kind === "retirement_mirror_combined" && plan.mirror && api && lock,
+    "Unified inventory validation requires its approved plan and provider");
+  const mirrorPlan = plan.mirror;
+  const targets = combinedPlanTargets(plan);
+  const cleanupKeys = new Set(targets.map(row => row.key));
+  const preAbsentKeys = new Set([...(plan.deferred.already_absent ?? []), ...(plan.recovery?.recovered_absent ?? [])]
+    .map(row => row.key));
+  const sourceKeys = new Set(mirrorPlan.retained_source_keys ?? []);
+  const retainedKeys = new Set(mirrorPlan.retained_file_keys ?? []);
+  const successors = new Map(mirrorPlan.successor_manifests.map(row => [row.key, row]));
+  const sourceDirectories = ancestorFolders([...sourceKeys, ...successors.keys(), ...retainedKeys]);
+  const folders = approvedFolderEvidence(plan);
+  const deletedRoots = new Set([...deletedFolderRoots, ...(final ? folders.roots : [])]);
+  const isDeletedFolderKey = key => [...deletedRoots].some(root => key === root || key.startsWith(`${root}/`));
+  const actualInventories = {};
+  const observedKeys = new Set();
+  const successorIdentities = {};
+  const globalIds = new Map();
+  const scopedKeys = new Set(Object.values(mirrorPlan.provider_inventories).flatMap(inventory =>
+    [inventory?.root, ...(inventory?.entries ?? [])].filter(Boolean).map(row => row.key)));
+  const predecessorRows = new Map(Object.values(mirrorPlan.provider_inventories).flatMap(inventory =>
+    [inventory?.root, ...(inventory?.entries ?? [])].filter(Boolean).map(row => [row.key, row])));
+  const baseEntries = Object.entries(mirrorPlan.provider_inventories)
+    .filter(([base]) => !onlyBases || onlyBases.has(base))
+    .sort(([a], [b]) => compare(a, b));
+  for (const [base, predecessor] of baseEntries) {
+    await lock.assertOwned();
+    const actual = await api.inventoryFolder(base, predecessor?.root?.id ?? null);
+    if (!predecessor && !actual) { actualInventories[base] = null; continue; }
+    if (predecessor && !actual) {
+      requireThat(isDeletedFolderKey(base), `Approved Dropbox folder disappeared outside an approved folder action: ${base}`);
+      const expected = [predecessor.root, ...predecessor.entries].filter(Boolean);
+      requireThat(expected.every(row => cleanupKeys.has(row.key) || row.type === "directory" &&
+        [...cleanupKeys].some(key => key.startsWith(`${row.key}/`))), `Approved Dropbox folder disappeared: ${base}`);
+      actualInventories[base] = null;
+      continue;
+    }
+    if (!predecessor && actual) {
+      requireThat(sourceDirectories.has(actual.root.key) &&
+        [...sourceKeys, ...successors.keys(), ...retainedKeys].some(key => key.startsWith(`${base}/`)),
+      `Dropbox folder appeared outside retained source scope: ${base}`);
+    }
+    const checked = validateScopedProviderInventory(base, actual, predecessor, globalIds);
+    const before = new Map([predecessor?.root, ...(predecessor?.entries ?? [])].filter(Boolean).map(row => [row.key, row]));
+    for (const row of [actual.root, ...actual.entries]) {
+      const previous = before.get(row.key);
+      if (preAbsentKeys.has(row.key)) throw new Error(`Approved already-absent Dropbox object reappeared: ${row.key}`);
+      const successor = successors.get(row.key);
+      if (successor) {
+        requireThat(row.type !== "directory", `Retained successor manifest is not a file: ${row.key}`);
+        requireThat((!previous || row.id === previous.id) && row.size === successor.byte_size,
+          `Retained successor manifest provider identity changed: ${row.key}`);
+        if (verifySuccessorBytes) {
+          const body = await api.read(row.key, row);
+          requireThat(createHash("sha256").update(body).digest("hex") === successor.sha256,
+            `Retained successor manifest bytes differ: ${row.key}`);
+        }
+        successorIdentities[row.key] = row;
+        observedKeys.add(row.key);
+        continue;
+      }
+      if (previous && equal(row, previous)) { observedKeys.add(row.key); continue; }
+      if (cleanupKeys.has(row.key)) {
+        requireThat(previous && equal(row, previous), `Cleanup target provider identity changed: ${row.key}`);
+        observedKeys.add(row.key);
+        continue;
+      }
+      if (!previous && sourceKeys.has(row.key) && row.type !== "directory") { observedKeys.add(row.key); continue; }
+      if (!previous && sourceDirectories.has(row.key) && row.type === "directory") { observedKeys.add(row.key); continue; }
+      throw new Error(`Unexpected or changed Dropbox provider identity: ${row.key}`);
+    }
+    for (const previous of before.values()) {
+      if (checked.byKey.has(previous.key)) continue;
+      if (previous.type === "directory") {
+        requireThat(isDeletedFolderKey(previous.key), `Approved retained Dropbox directory disappeared: ${previous.key}`);
+      } else requireThat(cleanupKeys.has(previous.key), `Approved retained Dropbox identity disappeared: ${previous.key}`);
+    }
+    actualInventories[base] = { root: actual.root, entries: [...actual.entries].sort(keyOrder) };
+  }
+  if (!onlyBases) {
+    for (const action of plan.direct_delete_actions) {
+      if (scopedKeys.has(action.key)) continue;
+      await lock.assertOwned();
+      const current = await api.head(action.key, false);
+      if (current) {
+        requireThat(equal(current, action.identity), `Out-of-inventory cleanup identity changed: ${action.key}`);
+        observedKeys.add(action.key);
+      }
+    }
+    for (const key of preAbsentKeys) {
+      if (scopedKeys.has(key)) continue;
+      await lock.assertOwned();
+      requireThat(!await api.head(key, false), `Approved already-absent Dropbox object reappeared: ${key}`);
+    }
+    for (const successor of mirrorPlan.successor_manifests) {
+      const found = [...Object.values(actualInventories)].flatMap(inventory => [inventory?.root, ...(inventory?.entries ?? [])].filter(Boolean))
+        .find(row => row.key === successor.key);
+      const direct = found ?? await api.head(successor.key, false);
+      if (!direct) throw new Error(`Retained successor manifest is missing: ${successor.key}`);
+      const predecessor = predecessorRows.get(successor.key);
+      requireThat(!predecessor || direct.id === predecessor.id, `Retained successor manifest provider identity changed: ${successor.key}`);
+      if (verifySuccessorBytes) {
+        const body = await api.read(successor.key, direct);
+        requireThat(createHash("sha256").update(body).digest("hex") === successor.sha256,
+          `Retained successor manifest bytes differ: ${successor.key}`);
+      }
+      successorIdentities[successor.key] = direct;
+    }
+    if (final) {
+      for (const folder of plan.deferred?.folders ?? []) {
+        await lock.assertOwned();
+        requireThat(!await api.lookupFolder(folder.root.key), `Retired Dropbox folder remains: ${folder.root.key}`);
+      }
+      for (const parent of new Set(plan.retained_siblings.map(row => path.posix.dirname(row.key)))) {
+        await lock.assertOwned();
+        const present = new Map((await api.listChildFolders(parent) ?? []).map(row => [row.key, row.id]));
+        for (const row of plan.retained_siblings.filter(row => path.posix.dirname(row.key) === parent)) {
+          requireThat(present.get(row.key) === row.id, `Retained sibling Dropbox folder is missing or changed: ${row.key}`);
+        }
+      }
+    }
+  }
+  if (plan.ancestor_folders !== undefined) {
+    for (const expected of plan.ancestor_folders) {
+      await lock.assertOwned();
+      const actual = await api.lookupFolder(expected.key);
+      if (!actual) {
+        requireThat(isDeletedFolderKey(expected.key), `Approved Dropbox ancestor folder disappeared: ${expected.key}`);
+        continue;
+      }
+      requireThat(equal(actual, expected), `Surviving Dropbox ancestor folder identity changed: ${expected.key}`);
+    }
+  }
+  return { inventories: actualInventories, inventory_sha256: providerInventoryDigest(actualInventories), observed_keys: observedKeys,
+    successor_identities: successorIdentities };
+}
+
+export async function verifyCombinedManifestReferences({ plan, api, lock, readSourceManifest = null }) {
+  requireThat(plan?.kind === "retirement_mirror_combined" && api && lock,
+    "Combined cleanup manifest verification requires its approved plan and provider");
+  const targets = new Set(combinedPlanTargets(plan).map(row => row.key));
+  const successors = new Map(plan.mirror.successor_manifests.map(row => [row.key, row]));
+  const rowsByKey = new Map(Object.values(plan.mirror.provider_inventories).flatMap(inventory =>
+    [inventory?.root, ...(inventory?.entries ?? [])].filter(Boolean).map(row => [row.key, row])));
+  const manifestKeys = new Set();
+  for (const [key, row] of rowsByKey) {
+    if (row.type !== "directory" && key.endsWith("/manifest.json") && !targets.has(key)) manifestKeys.add(key);
+  }
+  for (const key of successors.keys()) if (!targets.has(key)) manifestKeys.add(key);
+  const observationsPrefix = generation.observations_prefix;
+  for (const key of [...manifestKeys].sort()) {
+    await lock.assertOwned();
+    const pin = await api.head(key, true);
+    requireThat(pin, `Retained destination manifest is missing before cleanup: ${key}`);
+    const predecessor = rowsByKey.get(key);
+    const successor = successors.get(key);
+    if (successor) {
+      requireThat(pin.size === successor.byte_size && (!predecessor || pin.id === predecessor.id),
+        `Retained successor manifest provider identity changed before cleanup: ${key}`);
+    } else if (predecessor) requireThat(equal(pin, predecessor),
+      `Retained destination manifest identity changed before cleanup: ${key}`);
+    const body = await api.read(key, pin);
+    const hash = createHash("sha256").update(body).digest("hex");
+    const text = body.toString("utf8");
+    if (successor && hash !== successor.sha256) {
+      throw new Error(`Retained successor manifest has not converged before cleanup: ${key}`);
+    }
+    const match = /^day_utc=(\d{4}-\d{2}-\d{2})\//.exec(key.slice(observationsPrefix.length + 1));
+    const unit = match ? `${observationsPrefix}/day_utc=${match[1]}` : observationsPrefix;
+    const relative = key.startsWith(`${unit}/`) ? key.slice(unit.length + 1) : key;
+    const references = collectManifestParquetReferences([{ relative_path: relative, text }], unit);
+    for (const relativePath of references.keys()) {
+      const referenced = `${unit}/${relativePath}`;
+      requireThat(!targets.has(referenced),
+        `MANIFEST_BACKED_DESTINATION_DIVERGENCE: retained destination manifest still references retired Parquet: ${key} -> ${referenced}`);
+    }
+    if (successor && readSourceManifest) {
+      await lock.assertOwned();
+      const sourceText = await readSourceManifest(key);
+      requireThat(createHash("sha256").update(sourceText).digest("hex") === successor.sha256 &&
+        Buffer.byteLength(sourceText, "utf8") === successor.byte_size,
+      `Current source manifest differs from the approved successor: ${key}`);
+      const sourceReferences = collectManifestParquetReferences([{ relative_path: relative, text: sourceText }], unit);
+      for (const relativePath of sourceReferences.keys()) {
+        requireThat(!targets.has(`${unit}/${relativePath}`),
+          `MANIFEST_BACKED_DESTINATION_DIVERGENCE: current source manifest still references retired Parquet: ${key}`);
+      }
+    }
+  }
+}
+
+function combinedBatchOutcome(rows, dispatched, results) {
+  const byKey = new Map(dispatched.map((row, position) => [row.key, results[position]]));
+  const outcomes = rows.map(row => {
+    const result = byKey.get(row.key);
+    if (!result) return { key: row.key, status: "observed_absent" };
+    if (result.status === "deleted") return { key: row.key, status: "deleted", identity: wireRows([row])[0] };
+    return { key: row.key, status: "failed", code: String(result.code ?? "failed") };
+  });
+  return { status: outcomes.some(row => row.status === "failed") ? "failed" : "settled", outcomes };
+}
+
+// Settle an interrupted exact-file delete through its recorded job ID, as the
+// legacy recovery route does, before any residual PLAN. A pending, failed or
+// unrecognised job throws, so recovery stops and nothing is resubmitted. The
+// prior journal may already be terminal, so the outcome is returned for the
+// residual PLAN to carry. The journal does not record a dispatched subset, so a
+// job that covered fewer files than its action fails the response count check.
+export async function settleCombinedBatchJob({ plan, journal, api }) {
+  const pending = journal.pending_action === null ? null : journal.actions.at(-1);
+  if (!pending?.jobs?.length || pending.outcome) return null;
+  const { rows } = combinedActionSpecs(plan)[journal.pending_action];
+  return { job: pending.jobs[0], ...combinedBatchOutcome(rows, rows, await api.poll(pending.jobs[0], rows)) };
+}
+
+export async function applyUnifiedCleanup({ plan, api, mirror, journalPath, lock, diagnostics, readSourceManifest = null }) {
+  requireThat(plan?.kind === "retirement_mirror_combined" && api && journalPath && lock,
+    "Unified retirement cleanup requires its approved plan, provider and original lock");
+  await authenticateCombinedUpstreamAuthority(plan);
+  const initial = await validateUnifiedInventory(plan, api, lock);
+  await verifyCombinedManifestReferences({ plan, api, lock, readSourceManifest });
+  for (const successor of plan.mirror.successor_manifests) {
+    const identity = initial.successor_identities[successor.key];
+    requireThat(identity, `Retained successor manifest is missing before cleanup: ${successor.key}`);
+    await appendCombinedJournal(journalPath, "successor_manifest_verified", { key: successor.key,
+      sha256: successor.sha256, identity: { key: identity.key, id: identity.id, rev: identity.rev, size: identity.size, hash: identity.hash } });
+  }
+  const actions = combinedActionSpecs(plan);
+  const preAbsentKeys = new Set([...(plan.deferred.already_absent ?? []), ...(plan.recovery?.recovered_absent ?? [])]
+    .map(row => row.key));
+  for (const entry of combinedPlanTargets(plan)) {
+    if (entry.preservation?.kind === "archive" || preAbsentKeys.has(entry.key)) {
+      await verifyUnifiedPreservation(entry, diagnostics, { plan });
+    }
+  }
+  const deletedFolderRoots = [];
+  let index = 0;
+  const outcomes = [];
+  for (const action of actions) {
+    await lock.assertOwned();
+    let outcome;
+    let absenceDigest;
+    if (action.kind === "folder") {
+      const root = action.folder.root;
+      const current = await api.inventoryFolder(root.key, root.id);
+      const expected = [...action.folder.directories, ...action.rows.map(row => wireRows([row])[0])].sort(keyOrder);
+      requireThat(current && equal(current.root, root) && equal([...current.entries].sort(keyOrder), expected),
+        `Approved exclusive folder changed or disappeared before deletion: ${root.key}`);
+      await preserveActionQuarantine(plan, api, action, { allPresent: true }, diagnostics);
+      const actionIdentity = digest(action);
+      await appendCombinedJournal(journalPath, "cleanup_action_intent", { action: index, kind: action.kind,
+        identity_sha256: actionIdentity });
+      const dispatch = await api.inventoryFolder(root.key, root.id);
+      requireThat(dispatch && equal(dispatch.root, root) && equal([...dispatch.entries].sort(keyOrder), expected),
+        `Approved exclusive folder changed before dispatch: ${root.key}`);
+      const identity = await api.deleteFolder(root);
+      outcome = { status: "deleted", identity };
+      await appendCombinedJournal(journalPath, "cleanup_action_outcome", { action: index, outcome });
+      await lock.assertOwned();
+      requireThat(!await api.lookupFolder(root.key), `Retired Dropbox folder remains: ${root.key}`);
+      deletedFolderRoots.push(root.key);
+      const scopeBases = new Set(Object.keys(plan.mirror.provider_inventories).filter(base =>
+        root.key === base || root.key.startsWith(`${base}/`) || base.startsWith(`${root.key}/`)));
+      requireThat(scopeBases.size > 0, `Retired folder has no approved scoped inventory: ${root.key}`);
+      const scoped = await validateUnifiedInventory(plan, api, lock, { verifySuccessorBytes: false,
+        onlyBases: scopeBases, deletedFolderRoots });
+      const actionKeys = [root.key, ...action.folder.directories.map(row => row.key), ...action.rows.map(row => row.key)];
+      requireThat(actionKeys.every(key => !scoped.observed_keys.has(key)),
+        `Retired Dropbox folder or descendant remains after deletion: ${root.key}`);
+      absenceDigest = scoped.inventory_sha256;
+    } else {
+      const present = [];
+      const absent = [];
+      for (const row of action.rows) {
+        await lock.assertOwned();
+        const current = await api.head(row.key, false);
+        if (!current) absent.push(row);
+        else {
+          requireThat(current.id === row.id && current.rev === row.rev && current.size === row.size && current.hash === row.hash,
+            `Approved Dropbox identity changed before exact deletion: ${row.key}`);
+          present.push(row);
+        }
+      }
+      await preserveActionQuarantine(plan, api, action, { presentKeys: new Set(present.map(row => row.key)) }, diagnostics);
+      const actionIdentity = digest(action);
+      await appendCombinedJournal(journalPath, "cleanup_action_intent", { action: index, kind: action.kind,
+        identity_sha256: actionIdentity });
+      const dispatchPresent = [];
+      for (const row of present) {
+        await lock.assertOwned();
+        const current = await api.head(row.key, false);
+        if (!current) continue;
+        requireThat(current.id === row.id && current.rev === row.rev && current.size === row.size && current.hash === row.hash,
+          `Approved Dropbox identity changed before exact deletion: ${row.key}`);
+        dispatchPresent.push(row);
+      }
+      if (dispatchPresent.length) {
+        const deleted = await api.remove(dispatchPresent,
+          job => appendCombinedJournal(journalPath, "batch_job", { action: index, job }));
+        requireThat(Array.isArray(deleted) && deleted.length === dispatchPresent.length,
+          "Dropbox deletion did not account for every scheduled file");
+        outcome = combinedBatchOutcome(action.rows, dispatchPresent, deleted);
+        await appendCombinedJournal(journalPath, "cleanup_action_outcome", { action: index, outcome });
+        requireThat(outcome.status === "settled",
+          `Dropbox deletion did not acknowledge every scheduled file for action ${index}; settlement is required`);
+      } else {
+        outcome = { status: "observed_absent", settlement: "all scheduled Dropbox files absent before dispatch" };
+        await appendCombinedJournal(journalPath, "cleanup_action_outcome", { action: index, outcome });
+      }
+      await lock.assertOwned();
+      const actionBases = new Set(Object.keys(plan.mirror.provider_inventories).filter(base =>
+        action.rows.some(row => row.key === base || row.key.startsWith(`${base}/`))));
+      if (actionBases.size) {
+        const scoped = await validateUnifiedInventory(plan, api, lock, { verifySuccessorBytes: false,
+          onlyBases: actionBases, deletedFolderRoots });
+        const remaining = action.rows.filter(row => scoped.observed_keys.has(row.key));
+        requireThat(!remaining.length, `Retired Dropbox file remains after cleanup: ${remaining[0]?.key}`);
+        absenceDigest = scoped.inventory_sha256;
+      } else {
+        const observations = {};
+        for (const row of action.rows) {
+          await lock.assertOwned();
+          const current = await api.head(row.key, false);
+          requireThat(!current, `Retired Dropbox file remains after cleanup: ${row.key}`);
+          observations[row.key] = current;
+        }
+        absenceDigest = digest(observations);
+      }
+    }
+    await appendCombinedJournal(journalPath, "cleanup_action_absence_verified", { action: index,
+      inventory_sha256: absenceDigest });
+    outcomes.push(outcome);
+    index++;
+  }
+  const final = await validateUnifiedInventory(plan, api, lock, { verifySuccessorBytes: false, final: true,
+    deletedFolderRoots });
+  const remaining = combinedPlanTargets(plan).map(row => row.key)
+    .filter(key => final.observed_keys.has(key));
+  requireThat(!remaining.length, `Unified cleanup left approved Dropbox keys present: ${remaining[0]}`);
+  await verifyAllUnifiedPreservation(plan, diagnostics);
+  const absentObjects = combinedPlanTargets(plan).length;
+  await appendCombinedJournal(journalPath, "cleanup_verified", { inventory_sha256: final.inventory_sha256,
+    absent_objects: absentObjects });
+  return { ok: true, inventory_sha256: final.inventory_sha256, initial_inventory_sha256: initial.inventory_sha256,
+    actions: outcomes.length, absent_objects: absentObjects };
+}
+
+export async function verifyUnifiedCleanup({ plan, api, lock, diagnostics }) {
+  requireThat(plan?.kind === "retirement_mirror_combined" && api && lock,
+    "Independent unified cleanup verification requires its approved plan and provider");
+  await authenticateCombinedUpstreamAuthority(plan);
+  const actual = await validateUnifiedInventory(plan, api, lock, { final: true });
+  const targets = combinedPlanTargets(plan);
+  requireThat(targets.every(entry => !actual.observed_keys.has(entry.key)), "Approved retirement objects remain in Dropbox");
+  for (const entry of targets) await verifyUnifiedPreservation(entry, diagnostics, { plan, rehash: true });
+  return { ok: true, inventory_sha256: actual.inventory_sha256, absent_objects: targets.length,
+    preserved_objects: targets.length };
 }
 
 function plannedActions(plan) {

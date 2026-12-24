@@ -4,7 +4,7 @@ import path from "node:path";
 import { isDeepStrictEqual as equal } from "node:util";
 import {
   stableJson, sha256Hex, observationMonthStateShardKey, setStateRootProcessedHash, stateMonthEntry,
-  validateObservationMonthInventoryShard, validateObservationMonthState,
+  validateObservationMonthInventoryShard, validateObservationMonthState, validateHierarchicalStateRoot,
 } from "./hierarchical_backup_v2.mjs";
 import {
   observationPruneAuditMonthShardKey, validateObservationPruneAuditMonthState,
@@ -17,6 +17,13 @@ const digest = value => createHash("sha256").update(JSON.stringify(value)).diges
 export function protectedCheckpoint(state) {
   const { observations: _observations, global_units: { observations_timeseries_latest: _latest, ...globals }, ...domains } = state;
   return digest({ ...domains, global_units: globals });
+}
+
+// Protected-domain digest of a checkpoint root exactly as published. The digest is
+// sensitive to key order, so a writer and a reader must both derive it from the
+// published text, never from an in-memory state that has not been serialised.
+export function protectedCheckpointOfPublished(text, stateRootPrefix, generation) {
+  return protectedCheckpoint(validateHierarchicalStateRoot(JSON.parse(text), stateRootPrefix, generation));
 }
 
 // Record the precise intended root before publication. The ordinary backup

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { installProviderRequestCounting } from "./lib/provider_request_log.mjs";
 import { resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
 import { assertHistoryBackupSource, assertHistoryBackupRemotes } from "./lib/history_backup_targets.mjs";
 import fs from "node:fs";
@@ -417,6 +418,7 @@ function scanRunManifests(args, previousShard) {
 }
 
 async function main() {
+  installProviderRequestCounting();
   const args = parseArgs(process.argv.slice(2));
   assertHistoryBackupSource(args.source_root);
   assertHistoryBackupRemotes({ rcloneBin: args.rclone_bin, dropbox: false });

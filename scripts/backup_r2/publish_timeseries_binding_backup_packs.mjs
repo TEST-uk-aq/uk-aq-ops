@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { installProviderRequestCounting } from "./lib/provider_request_log.mjs";
 import { resolveObservationHistoryGeneration, assertObservationHistoryGenerationPrefixes } from "../../workers/shared/uk_aq_observation_history_generation.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -106,6 +107,7 @@ function writeReport(filename, report) {
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
+  installProviderRequestCounting();
   const args = parseArgs(argv, env);
   const r2 = resolveHistoryBackupR2(env);
   const writeR2 = args.mode === "write-r2";

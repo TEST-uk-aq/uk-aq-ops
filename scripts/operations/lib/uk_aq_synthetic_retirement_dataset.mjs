@@ -13,9 +13,20 @@ const maxFiles = 3000;
 const maxBytes = 50 * 1024 * 1024;
 const targetBytes = 25_000_000;
 
-export function buildSyntheticRetirementPartitions() {
+// Two consecutive days in one month of a synthetic year, so a fresh dataset has
+// the same shape as the original and owns its whole year prefix.
+export function syntheticDaysFrom(startDay) {
+  const start = new Date(`${startDay}T00:00:00.000Z`);
+  if (!/^209\d-\d{2}-\d{2}$/.test(startDay ?? "") || Number.isNaN(start.getTime()) ||
+      start.toISOString().slice(0, 10) !== startDay) throw new Error("Synthetic start day must be a real date in 2090-2099");
+  const next = new Date(start.getTime() + 86_400_000).toISOString().slice(0, 10);
+  if (next.slice(0, 7) !== startDay.slice(0, 7)) throw new Error("Synthetic days must fall within one month");
+  return Object.freeze([startDay, next]);
+}
+
+export function buildSyntheticRetirementPartitions(days = syntheticDays) {
   const partitions = [];
-  for (const day_utc of syntheticDays) {
+  for (const day_utc of days) {
     for (const [connectorOrdinal, connector_id] of syntheticConnectors.entries()) {
       for (const [pollutantOrdinal, pollutant_code] of syntheticPollutants.entries()) {
         const rows = [];
