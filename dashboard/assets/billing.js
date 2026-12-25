@@ -615,6 +615,7 @@
         <button type="button" data-billing-clear>Clear filters</button>
         <button type="button" data-billing-back hidden>Back to previous report</button>
         <button type="button" data-billing-export disabled>Export CSV</button>
+        <span id="billing-export-hint" class="billing-note billing-export-hint" hidden>CSV will be totals only. Select 31 days or fewer for daily values in the CSV.</span>
       </div>
       <p data-billing-form-note class="billing-note"></p>
     </form>`;
@@ -713,6 +714,16 @@
     state.reportLoading = loading;
     state.applyButton.setAttribute("aria-busy", String(loading));
     state.exportButton.disabled = !canUseReport(state);
+    updateExportHint(state);
+  }
+
+  // Follows the loaded report, not unapplied filters. CSS shows it on button hover or keyboard focus.
+  function updateExportHint(state) {
+    const data = state.report;
+    const totalsOnly = data?.basis === "usage" && data.coverage.requested > 31;
+    state.exportHint.hidden = !totalsOnly;
+    if (totalsOnly) state.exportButton.setAttribute("aria-describedby", state.exportHint.id);
+    else state.exportButton.removeAttribute("aria-describedby");
   }
 
   async function request(path, params, signal, expected) {
@@ -917,6 +928,7 @@
     state.formNote = state.form.querySelector("[data-billing-form-note]");
     state.applyButton = state.form.querySelector('[type="submit"]');
     state.exportButton = state.form.querySelector("[data-billing-export]");
+    state.exportHint = state.form.querySelector("#billing-export-hint");
     state.backButton = state.form.querySelector("[data-billing-back]");
     state.signIn = element("a", "Sign in again");
     state.signIn.href = "/billing";

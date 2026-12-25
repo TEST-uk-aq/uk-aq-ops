@@ -46,6 +46,9 @@
   color: #fff;
 }
 
+.billing-export-hint { flex: 1 1 14rem; min-width: 0; visibility: hidden; }
+.billing-page [data-billing-export]:not(:disabled):is(:hover, :focus-visible) + .billing-export-hint { visibility: visible; }
+
 .billing-vat-segments { display: inline-flex; }
 .billing-vat-segments button { padding: 5px 9px; font-size: .88rem; white-space: nowrap; }
 .billing-vat-segments button:first-child { border-radius: 8px 0 0 8px; }

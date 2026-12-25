@@ -1,0 +1,110 @@
+.billing-page {
+  display: grid;
+  gap: 16px;
+  grid-column: 1 / -1;
+  min-width: 0;
+  overflow-anchor: none;
+}
+
+.billing-page [hidden] { display: none !important; }
+.billing-overview:empty { display: none; }
+.billing-page h2, .billing-page h3, .billing-page p { margin: 0; }
+
+.billing-card {
+  display: grid;
+  gap: 14px;
+  padding: clamp(14px, 2vw, 22px);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: #fff;
+  min-width: 0;
+}
+
+.billing-bar, .billing-actions, .billing-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.billing-bar { justify-content: space-between; }
+.billing-actions, .billing-legend { justify-content: flex-start; }
+.billing-page button, .billing-page input, .billing-page select {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+
+.billing-page button { cursor: pointer; }
+.billing-page button:disabled { opacity: .55; cursor: default; }
+.billing-page button[aria-pressed="true"], .billing-page button[type="submit"] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
+}
+
+.billing-vat-segments { display: inline-flex; }
+.billing-vat-segments button { padding: 5px 9px; font-size: .88rem; white-space: nowrap; }
+.billing-vat-segments button:first-child { border-radius: 8px 0 0 8px; }
+.billing-vat-segments button:last-child { border-radius: 0 8px 8px 0; margin-inline-start: -1px; }
+.billing-vat-segments button:focus-visible { position: relative; z-index: 1; }
+
+.billing-filters, .billing-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  align-items: start;
+  gap: 12px;
+}
+.billing-filters label { display: grid; gap: 5px; min-width: 0; }
+.billing-filters input, .billing-filters select { min-width: 0; width: 100%; }
+.billing-form { display: grid; gap: 12px; }
+.billing-form button[aria-busy="true"] { opacity: .72; }
+.billing-form [role="status"] { min-height: 1.3em; }
+.billing-metrics > div {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f7f5f0;
+}
+.billing-metrics strong { font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+.billing-note { color: var(--muted, #50493f); font-size: .88rem; }
+.billing-error { color: #8c2417; overflow-wrap: anywhere; }
+.billing-scroll { max-width: 100%; overflow: auto; }
+.billing-chart-scroll { width: 100%; min-width: 0; }
+.billing-chart-scroll svg { display: block; height: 280px; max-width: none; }
+.billing-legend { padding-block: 4px; }
+.billing-legend button {
+  display: inline-flex;
+  max-width: 320px;
+  align-items: center;
+  gap: 6px;
+}
+.billing-legend button span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.billing-dot { display: inline-block; flex: 0 0 10px; width: 10px; height: 10px; border-radius: 50%; }
+.billing-group { display: flex; align-items: baseline; gap: 8px; }
+.billing-group > span:last-child { overflow-wrap: anywhere; }
+.billing-page table { width: 100%; min-width: 580px; border-collapse: collapse; font-size: .9rem; }
+.billing-page th, .billing-page td { padding: 8px; border-bottom: 1px solid var(--border); }
+.billing-page th { text-align: left; }
+.billing-page th button { padding: 4px 7px; }
+.billing-page td.billing-number { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.billing-status { overflow-wrap: anywhere; }
+.billing-collection-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+  gap: 8px 14px;
+  margin: 0;
+}
+.billing-collection-meta div { min-width: 0; }
+.billing-collection-meta dt { font-size: .83rem; color: var(--muted, #50493f); }
+.billing-collection-meta dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+
+.dashboard-page-switcher:has([data-mode="billing"]:not([hidden])) {
+  max-width: calc(100vw - 16px);
+  overflow-x: auto;
+}
+.dashboard-page-switcher:has([data-mode="billing"]:not([hidden])) button { flex-shrink: 0; }
