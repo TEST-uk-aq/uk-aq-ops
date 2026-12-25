@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl
 
 from uk_aq_dashboard_accounts_auth import AccountsAccessError, authorize_accounts_request
 from uk_aq_dashboard_billing_periods import PRESETS, invalid
-from uk_aq_dashboard_billing_reports import collection, report
+from uk_aq_dashboard_billing_reports import CSV_MAX_ROWS, collection, report
 from uk_aq_dashboard_billing_store import BillingError, MONEY, billing_snapshot, read_configuration
 
 ROUTES = {"/api/billing/report", "/api/billing/collection", "/api/billing/export.csv"}
@@ -112,7 +112,7 @@ def csv_report(result):
         "snapshot_read_started_at_utc", "account_periods_with_facts", "requested_periods",
         "partial_current_pacific_day", "resource_scope", "record_type", "group", *MONEY,
         "comparison_start_inclusive", "comparison_end_inclusive", "baseline_start_inclusive",
-        "baseline_end_inclusive", "matched_net_cost_micros", "baseline_net_cost_micros",
+        "baseline_end_inclusive", "matched_net_cost_micros", "baseline_net_cost_micros", "usage_date",
     ])
     fixed = [vat["mode"], vat["requested"], vat["rate_percent"], result["basis"], result["usage_date_basis"], result["billing_generation"], result["source"], result["group"], result["currency"], result["units"],
              meta["start"], meta["end"], result["as_of"].isoformat(), meta["observed"], meta["requested"],
@@ -125,10 +125,14 @@ def csv_report(result):
             key = "matched" if name == "selected" else name
             summary[f"{key}_net_cost_micros"] = comparison[name]["totals"]["net_cost_micros"]
     types = [{**row, "label": row["cost_type"]} for row in result["cost_types"]]
-    for kind, entries in (("summary", [summary]), ("breakdown", rows), ("cost_type", types)):
+    groups = (("summary", [summary]), ("breakdown", rows), ("cost_type", types), ("daily", result["daily"]))
+    if sum(len(entries) for _, entries in groups) > CSV_MAX_ROWS:
+        raise BillingError(422, "BILLING_CSV_LIMIT", "The CSV exceeds 10,000 rows. Narrow the report and export again.")
+    for kind, entries in groups:
         for row in entries:
             writer.writerow([*fixed, kind, csv_text(row["label"]), *(row[key] for key in MONEY),
-                             *comparison_bounds, row.get("matched_net_cost_micros"), row.get("baseline_net_cost_micros")])
+                             *comparison_bounds, row.get("matched_net_cost_micros"), row.get("baseline_net_cost_micros"),
+                             row.get("usage_date")])
     payload = stream.getvalue().encode("utf-8")
     if len(payload) > MAX_CSV:
         raise BillingError(422, "BILLING_CSV_SIZE", "The CSV exceeds 12 MiB. Narrow the report and export again.")

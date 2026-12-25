@@ -16,6 +16,7 @@ from billing_generation import PROVENANCE, pacific_date
 
 PAGE_SIZE = 25
 CSV_MAX_ROWS = 10_000
+CSV_DAILY_MAX_DAYS = 31
 OPTION_LIMIT = 500
 CHART_GROUPS = 8
 UK_STANDARD_VAT_PERCENT = 20
@@ -329,6 +330,24 @@ def breakdown(cur, reader, source, group, basis, selected, compare, where, args,
     return {"rows": rows, "total": count, "page": 1 + offset // PAGE_SIZE, "page_size": PAGE_SIZE}
 
 
+def daily_breakdown(cur, reader, source, group, basis, window, where, args, breakdown_rows, calculated_vat):
+    """CSV rows for every group by usage date, without chart buckets or its Other aggregate."""
+    if basis != "usage" or window.count(basis) > CSV_DAILY_MAX_DAYS:
+        return []
+    key, _, key_args = group_projection(group, reader)
+    rows = fetch(cur, f"""SELECT usage_date, {key} AS group_key, {sums(calculated_vat)}
+        FROM {TABLES[source]} WHERE {date_condition(basis)} AND {where}
+        GROUP BY usage_date, group_key LIMIT %s""",
+                 (*key_args, *window.parameters(basis), *args, CSV_MAX_ROWS + 1))
+    if len(rows) > CSV_MAX_ROWS:
+        raise BillingError(422, "BILLING_CSV_LIMIT", "The CSV exceeds 10,000 rows. Narrow the report and export again.")
+    # Reuse the breakdown labels so each daily row matches the row it adds up to.
+    labels = {row["group_key"]: row["label"] for row in breakdown_rows}
+    daily = [{"usage_date": row["usage_date"].isoformat(), "group_key": row["group_key"],
+              "label": labels[row["group_key"]], **money(row)} for row in rows]
+    return sorted(daily, key=lambda row: (row["usage_date"], row["label"], row["group_key"]))
+
+
 def chart(cur, reader, source, group, basis, window, granularity, where, args, measure, calculated_vat):
     key, label, key_args = group_projection(group, reader)
     bucket = {
@@ -421,8 +440,10 @@ def report(cur, reader, params, now, export=False):
     selected_totals = totals(cur, source, basis, window, report_where, args, calculated_vat)
     types = cost_types(cur, source, basis, window, report_where, args, calculated_vat)
     if export:
+        daily = daily_breakdown(cur, reader, source, group, basis, window, report_where, args,
+                                table["rows"], calculated_vat)
         return {**meta, "table": table, "comparison": comparison_payload, "totals": selected_totals,
-                "cost_types": types}
+                "cost_types": types, "daily": daily}
 
     current = month_start(today)
     current_stop = shift_month(current, 1) if basis == "invoice" else today + DAY

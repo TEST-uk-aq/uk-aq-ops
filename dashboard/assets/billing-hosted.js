@@ -18,6 +18,8 @@
   const DATE_BASIS = "America/Los_Angeles";
   const DAY = 86400000;
   const PAGE_SIZE = 25;
+  const CSV_MAX_ROWS = 10000;
+  const CSV_DAILY_MAX_DAYS = 31;
 
   function unavailable(message) {
     return Object.assign(new Error(message), {accessDenied: true});
@@ -288,6 +290,7 @@
     const totals = [null, null, null];
     const types = new Map();
     const cells = new Map();
+    const days = !invoice && cal.count(selected) <= CSV_DAILY_MAX_DAYS ? new Map() : null;
     for (const row of data.rows) {
       if (row[2] !== currency || filters.some(([index, key]) => row[index] !== key)) continue;
       const operational = row[3] !== "tax" && row[3] !== "rounding_error";
@@ -307,6 +310,10 @@
       });
       if (inReport) {
         accumulate(types, row[3], value);
+        if (days) {
+          if (!days.has(day)) days.set(day, new Map());
+          accumulate(days.get(day), key, value);
+        }
         if (operational) {
           const bucket = plot.bucket(day);
           if (!cells.has(bucket)) cells.set(bucket, new Map());
@@ -355,11 +362,15 @@
       chart: {granularity: plot.granularity, buckets: plot.buckets,
         ...chartData(cells, label, MONEY.indexOf(measure))},
     };
-    return {result, rows};
+    // CSV only: every group by date, independent of chart buckets and the chart's Other aggregate.
+    const daily = [...(days ?? [])].sort(([a], [b]) => a - b).flatMap(([day, groups]) =>
+      [...groups].map(([key, value]) => ({usage_date: dateKey(day), group_key: key, label: label(key),
+        ...money(value)}))
+        .sort((a, b) => scalarCompare(a.label, b.label) || scalarCompare(a.group_key, b.group_key)));
+    return {result, rows, daily};
   }
 
-  function csv({result, rows}) {
-    if (rows.length > 10000) throw new Error("The CSV exceeds 10,000 rows. Narrow the report and export again.");
+  function csv({result, rows, daily}) {
     const meta = result.coverage;
     const selected = result.comparison?.selected.coverage || {};
     const baseline = result.comparison?.baseline.coverage || {};
@@ -371,7 +382,7 @@
       "snapshot_cutoff_utc", "account_periods_with_facts", "requested_periods", "partial_current_pacific_day",
       "resource_scope", "record_type", "group", ...MONEY, "comparison_start_inclusive",
       "comparison_end_inclusive", "baseline_start_inclusive", "baseline_end_inclusive",
-      "comparison_net_cost_micros", "baseline_net_cost_micros",
+      "comparison_net_cost_micros", "baseline_net_cost_micros", "usage_date",
     ];
     const fixed = [result.vat.mode, result.vat.requested, result.vat.rate_percent, result.basis,
       result.usage_date_basis, result.billing_generation, result.source, result.group, result.currency, result.units,
@@ -379,11 +390,15 @@
     const groups = [["summary", [{label: "Selected period", ...result.totals,
       matched_net_cost_micros: result.comparison?.selected.totals.net_cost_micros,
       baseline_net_cost_micros: result.comparison?.baseline.totals.net_cost_micros}]],
-    ["breakdown", rows], ["cost_type", result.cost_types.map(row => ({...row, label: row.cost_type}))]];
+    ["breakdown", rows], ["cost_type", result.cost_types.map(row => ({...row, label: row.cost_type}))],
+    ["daily", daily]];
+    if (groups.reduce((count, [, entries]) => count + entries.length, 0) > CSV_MAX_ROWS) {
+      throw new Error("The CSV exceeds 10,000 rows. Narrow the report and export again.");
+    }
     const data = [header, ...groups.flatMap(([kind, entries]) => entries.map(row => [
       ...fixed, kind, protect(row.label), ...MONEY.map(key => row[key]),
       selected.start, selected.end, baseline.start, baseline.end, row.matched_net_cost_micros,
-      row.baseline_net_cost_micros,
+      row.baseline_net_cost_micros, row.usage_date,
     ]))].map(row => row.map(value => '"' + String(value ?? "").replaceAll('"', '""') + '"').join(",")).join("\r\n");
     const blob = new Blob([data, "\r\n"], {type: "text/csv;charset=utf-8"});
     if (blob.size > 12 * 1024 * 1024) throw new Error("The CSV exceeds 12 MiB. Narrow the report and export again.");
