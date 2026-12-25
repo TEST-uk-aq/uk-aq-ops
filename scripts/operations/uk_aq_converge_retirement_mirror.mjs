@@ -36,6 +36,7 @@ import { applyMirror, authenticateMirrorPlan, planMirror, verifyMirror, verifyMi
 const usage = `Usage (selected v3 history backup profile)
   combined-plan --retirement-journal PATH --retirement-sha256 SHA --retirement-verify PATH
       --quarantine-dir PATH --output-dir PATH [--settlement-evidence REF]
+      [--successor-verify PATH --successor-sha256 SHA]   (R2 advanced after the retirement VERIFY)
       [--timeseries-binding-backup-mode MODE]
   combined-apply --plan PATH --approved-sha256 SHA --execution-approval REF --journal-dir PATH
       --inventory-report-out PATH --backup-report-out PATH [--timeseries-binding-backup-mode MODE]
@@ -55,8 +56,8 @@ const requireThat = (condition, message) => { if (!condition) throw new Error(me
 
 async function buildCombinedPlan({ origin, mirror, verification, retirementJournal, retirementSha256,
   verificationPath, quarantineDirectory, settlement, backupProfile, recovery = null, priorTargets = null,
-  priorSiblings = [] }) {
-  const planned = await planMirror({ origin, mirror, verification, quarantineDirectory, settlement,
+  priorSiblings = [], successor = null }) {
+  const planned = await planMirror({ origin, mirror, verification, quarantineDirectory, settlement, successor,
     preferProviderInventory: true, reuseVerification: true,
     input: { journal_path: await canonicalEvidenceFile(retirementJournal),
       approved_sha256: retirementSha256 } });
@@ -215,7 +216,8 @@ async function recoverCombinedCheckpointPublication({ plan, journal, api, mirror
       requireThat(pendingIntent && pendingIntent.key === child.key && pendingIntent.sha256 === child.sha256,
         "Combined checkpoint child intent differs from the durable publication plan");
     } else {
-      requireThat(current.sha256 !== child.sha256,
+      // An admitted interrupted shard can already hold its final bytes; only its root pointer is behind.
+      requireThat(current.sha256 !== child.sha256 || child.previous_sha256 === child.sha256,
         `Combined checkpoint child appeared without a durable intent: ${child.key}`);
     }
     if (!current.exists || current.sha256 !== child.sha256) {
@@ -367,7 +369,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const flags = ["retirement-journal", "retirement-sha256", "retirement-verify", "quarantine-dir", "output-dir",
     "settlement-evidence", "plan", "approved-sha256", "execution-approval", "journal-dir",
     "journal", "journal-sha256", "checkpoint-evidence", "checkpoint-evidence-sha256",
-    "inventory-report-out", "backup-report-out", "timeseries-binding-backup-mode"];
+    "inventory-report-out", "backup-report-out", "timeseries-binding-backup-mode", "successor-verify", "successor-sha256"];
   const { values, positionals } = parseArgs({ args: argv, allowPositionals: true,
     options: { help: { type: "boolean" }, ...Object.fromEntries(flags.map(flag => [flag, { type: "string" }])) } });
   if (values.help) { console.log(usage); return; }
@@ -383,7 +385,9 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   if (positionals.length !== 1 || !modes[mode]?.every(flag => values[flag]?.trim()) ||
     Object.keys(values).some(flag => !modes[mode].includes(flag) &&
       !(["plan", "combined-plan"].includes(mode) && flag === "settlement-evidence") &&
-      !(["combined-plan", "combined-apply"].includes(mode) && flag === "timeseries-binding-backup-mode"))) throw new Error(usage);
+      !(mode === "combined-plan" && ["successor-verify", "successor-sha256"].includes(flag)) &&
+      !(["combined-plan", "combined-apply"].includes(mode) && flag === "timeseries-binding-backup-mode")) ||
+    Boolean(values["successor-verify"]) !== Boolean(values["successor-sha256"])) throw new Error(usage);
   const approvedSha256 = values["approved-sha256"];
   const planPath = values.plan ? await canonicalEvidenceFile(values.plan) : null;
   const envelope = planPath && await readPlan(planPath);
@@ -428,6 +432,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
             return await buildCombinedPlan({ origin, mirror, verification, verificationPath: values["retirement-verify"],
               retirementJournal: values["retirement-journal"], retirementSha256: values["retirement-sha256"],
               quarantineDirectory: values["quarantine-dir"], settlement: values["settlement-evidence"],
+              successor: values["successor-verify"] ? { path: await canonicalEvidenceFile(values["successor-verify"]),
+                sha256: values["successor-sha256"] } : null,
               backupProfile: { timeseries_binding_backup_mode: bindingMode, observation_parquet_copy_mode: parquetCopyMode,
                 max_days_per_run: "0", timeseries_binding_packs_only: false } });
           }
@@ -571,6 +577,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
               retirementJournal: plan.mirror.input.journal_path,
               retirementSha256: plan.mirror.input.approved_sha256, quarantineDirectory: plan.mirror.quarantine_root,
               settlement: values["settlement-evidence"], backupProfile: plan.backup_profile,
+              successor: plan.mirror.successor ?? null,
               recovery: { source_plan_path: planPath, source_plan_sha256: approvedSha256,
                 source_journal_path: prior.journal_path, source_journal_sha256: prior.journal_sha256,
                 settled_action: prior.pending_action, settlement: values["settlement-evidence"],
@@ -740,7 +747,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   }
   const summary = mode === "combined-plan" ? { evidence_path: result.evidence_path, approved_sha256: result.approvedSha256,
     direct_deletes: result.report.direct_delete_actions.length, deferred_files: result.report.deferred.schedule.length,
-    exclusive_folders: result.report.deferred.folders.length, already_absent: result.report.deferred.already_absent.length, diagnostics } :
+    exclusive_folders: result.report.deferred.folders.length, already_absent: result.report.deferred.already_absent.length,
+    ...(result.report.mirror.checkpoint_admission ? { checkpoint_admission: result.report.mirror.checkpoint_admission } : {}), diagnostics } :
     mode === "plan" ? { evidence_path: result.evidence_path, approved_sha256: result.approvedSha256,
       deletes: result.report.deletes.length, deferred: result.report.deferred.length, retired_units: result.report.units, diagnostics } : result;
   console.log(JSON.stringify(summary, null, 2));

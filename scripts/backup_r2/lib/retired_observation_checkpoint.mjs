@@ -220,6 +220,13 @@ export async function validateExplainedRetirementCheckpointProgress({ plan, stat
       const loaded = await loadCheckpointMonth(currentSummary.state_shard_key);
       const text = typeof loaded === "string" ? loaded : loaded?.text;
       const raw = typeof loaded === "string" ? JSON.parse(loaded) : loaded?.parsed ?? JSON.parse(text);
+      const admitted = plan.prior_checkpoint_shards?.[period];
+      if (plan.successor && admitted?.pointer_sha256 !== undefined) {
+        // PLAN explained every day of this interrupted shard; only its exact bytes are admitted.
+        requireThat(typeof text === "string" && sha256Hex(text) === admitted.sha256 && currentSummary.state_shard_hash === admitted.pointer_sha256,
+          `Checkpoint month shard changed after its reviewed admission: ${period}`);
+        continue;
+      }
       requireThat(typeof text === "string" && createHash("sha256").update(text).digest("hex") === currentSummary.state_shard_hash,
         `Checkpoint month shard hash differs from its root pointer: ${period}`);
       const currentState = validateObservationMonthState(raw, year, month);

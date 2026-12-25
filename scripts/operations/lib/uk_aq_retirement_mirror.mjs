@@ -11,9 +11,10 @@ import { assertSelectedBackupState, observationMonthStateShardKey, sha256Hex, st
 import { validateR2HistoryV2ObservationsAggregateManifest } from "../../../workers/shared/uk_aq_r2_observations_manifest_hierarchy.mjs";
 import { observationPruneAuditMonthShardKey, validateObservationPruneAuditMonthState } from "../../backup_r2/lib/observation_prune_audit.mjs";
 import { protectedCheckpoint, protectedCheckpointOfPublished, verifyProtectedCheckpointShards } from "../../backup_r2/lib/retired_observation_checkpoint.mjs";
+import { validateCanonicalHistoryV2Manifest } from "../../../workers/shared/uk_aq_r2_history_canonical.mjs";
 import { fileHash, readJson } from "./uk_aq_inactive_history_scope.mjs";
 import { collectManifestParquetReferences } from "../../backup_r2/lib/stale_parquet_prune.mjs";
-import { assertAuthorityCurrent, createJournal, generation, readRecoveryJournal, verifyRetirement } from "./uk_aq_connector_history_retirement.mjs";
+import { assertAuthorityCurrent, createJournal, generation, inspectSuccessorAuthority, readRecoveryJournal, verifyRetirement } from "./uk_aq_connector_history_retirement.mjs";
 
 const prefix = generation.observations_prefix;
 const rootKey = generation.observations_root_key;
@@ -21,6 +22,7 @@ const latestKey = generation.observations_timeseries_latest_key;
 export const mirrorCheckpointKey = `${generation.backup_state_prefix}/root.json`;
 const scopeDay = key => /^day_utc=(\d{4}-\d{2}-\d{2})\//.exec(key.slice(prefix.length + 1))?.[1];
 const sha = /^[a-f0-9]{64}$/;
+const pendingManifestPattern = new RegExp(`^${prefix}/(?:day_utc=\\d{4}-\\d{2}-\\d{2}|_manifests/year=\\d{4}(?:/month=\\d{2})?)/manifest\\.json$`);
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 const digest = value => sha256Hex(JSON.stringify(value));
 const keyOrder = (a, b) => a.key.localeCompare(b.key);
@@ -62,7 +64,7 @@ export async function mirrorFileIdentity(filename, { diagnostics, stamps } = {})
   return { byte_size: info.size, sha256: bodyHash.digest("hex"), dropbox_hash: blocks.digest("hex") };
 }
 
-async function retirementEvidence(origin, input, verification, { reuseVerification = false } = {}) {
+async function retirementEvidence(origin, input, verification, { reuseVerification = false, successor = null } = {}) {
   origin.progress?.stage("mirror_retirement_evidence");
   let { journal_path, approved_sha256 } = input;
   journal_path = await canonicalEvidenceFile(journal_path);
@@ -79,7 +81,9 @@ async function retirementEvidence(origin, input, verification, { reuseVerificati
     requireThat(authority?.canonical_root?.key === rootKey &&
       authority?.latest_global?.key === latestKey && equal(verification.target, origin.target),
     "Independent VERIFY authority pins are incomplete");
-    await assertAuthorityCurrent(origin, { canonical_root: authority.canonical_root,
+    // A successor receipt replaces only the requirement that R2 has not moved.
+    // The journal and original VERIFY must still agree with each other.
+    if (!successor) await assertAuthorityCurrent(origin, { canonical_root: authority.canonical_root,
       latest_global: authority.latest_global, control: authority.control ?? null },
     "Independent VERIFY R2 authority pins changed since verification");
     for (const key of [rootKey, latestKey]) {
@@ -120,6 +124,61 @@ async function retirementEvidence(origin, input, verification, { reuseVerificati
     logical_absence, physical_absence, retained_authority_preserved, publication_control_consistent, authority, outstanding } };
 }
 
+function archivePreservation(original) {
+  return { root: original.archive.root, object_count: original.archive.objects.length, objects_sha256: digest(original.archive.objects) };
+}
+
+// Read-only proof, under the caller's global lock, that a completed and verified
+// retirement still holds after later legitimate R2 publications. The original
+// plan, journals and VERIFY are authenticated and linked, never replaced.
+export async function createSuccessorVerification({ origin, input, verificationPath, settlement, operation }) {
+  requireThat(typeof settlement === "string" && settlement.trim() && settlement.length <= 500,
+    "Successor verification requires a settlement and maintenance exclusion reference");
+  input = { journal_path: await canonicalEvidenceFile(input.journal_path), approved_sha256: input.approved_sha256 };
+  verificationPath = await canonicalEvidenceFile(verificationPath);
+  const verification = await readJson(verificationPath, 512 * 1024 * 1024);
+  const { original, chain } = await retirementEvidence(origin, input, verification, { reuseVerification: true, successor: true });
+  await assertDistinctEvidenceFiles(verificationPath, ...chain.map(entry => entry.path));
+  for (const record of original.archive.objects) {
+    const filename = path.resolve(original.archive.root, record.path);
+    const info = await lstat(filename).catch(error => { if (error.code === "ENOENT") return null; throw error; });
+    requireThat(within(original.archive.root, filename) && info?.isFile() && info.size === record.byte_size,
+      `Preserved archive object is missing or has changed size: ${record.key}`);
+  }
+  const current = await inspectSuccessorAuthority({ origin, plan: original });
+  const report = { schema_version: 1, kind: "retirement_successor_verification", observation_generation: generation.version,
+    original_retirement: { input, chain, verification: { path: verificationPath,
+      sha256: await fileHash(verificationPath, 512 * 1024 * 1024) }, authority: verification.authority },
+    target: original.target, selection: original.selection, settlement: settlement.trim(),
+    preservation: archivePreservation(original), ...current, operation };
+  await origin.assertOwned();
+  return { ok: true, report, approvedSha256: digest(report) };
+}
+
+export async function readSuccessorVerification(reference) {
+  requireThat(typeof reference?.path === "string" && path.isAbsolute(reference.path) && sha.test(reference.sha256 ?? "") &&
+    await canonicalEvidenceFile(reference.path) === reference.path, "Successor verification reference is incomplete");
+  const envelope = await readJson(reference.path, 512 * 1024 * 1024);
+  const report = envelope?.report;
+  requireThat(envelope.ok === true && envelope.approvedSha256 === reference.sha256 && digest(report) === reference.sha256 &&
+    report.kind === "retirement_successor_verification" && report.schema_version === 1 &&
+    report.observation_generation === generation.version && report.absence?.logical === true && report.absence.physical === true &&
+    report.source?.canonical_root?.key === rootKey && report.source.latest_global?.key === latestKey &&
+    report.source.control !== undefined && sha.test(report.source.root_content_hash ?? "") &&
+    Array.isArray(report.retained_manifests) && report.operation?.lock && report.settlement,
+  "Successor verification receipt is invalid or differs from its approved digest");
+  return report;
+}
+
+function assertSuccessorLinks(report, { input, chain, original, verificationAuthority, verificationFile = null }) {
+  const linked = report.original_retirement;
+  requireThat(equal(linked.input, input) && equal(linked.chain, chain) && equal(linked.authority, verificationAuthority) &&
+    (!verificationFile || equal(linked.verification, verificationFile)) &&
+    equal(report.target, original.target) && equal(report.selection, original.selection) &&
+    equal(report.preservation, archivePreservation(original)),
+  "Successor verification does not link to this retirement plan, journal and independent VERIFY");
+}
+
 const upstreamChangeMap = original => new Map((original.intended_puts ?? [])
   .filter(entry => entry?.key?.startsWith(`${prefix}/`)).map(entry => [entry.key, entry]));
 const upstreamObsoleteMap = original => new Map([...(original.intended_deletes ?? []), ...(original.missing ?? [])]
@@ -127,7 +186,7 @@ const upstreamObsoleteMap = original => new Map([...(original.intended_deletes ?
 const upstreamExpectedSize = entry => entry?.byte_size ?? entry?.before?.byte_size ??
   entry?.body_identity?.byte_size ?? entry?.expected_reference?.byte_size ?? null;
 
-function assertUpstreamVerification(plan, verification) {
+function assertUpstreamVerification(plan, verification, successor = null) {
   requireThat(verification?.ok === true && verification.approved_sha256 === plan.input.approved_sha256 &&
     equal(verification.target, plan.target) && verification.logical_absence === true &&
     verification.physical_absence === true && verification.retained_authority_preserved === true &&
@@ -135,10 +194,11 @@ function assertUpstreamVerification(plan, verification) {
     verification.outstanding.length === 0,
   "Independent upstream R2 verification evidence does not authenticate the approved plan source");
   const authority = verification.authority;
+  const expected = successor?.source ?? authority;
   requireThat(authority?.canonical_root?.key === rootKey && authority?.latest_global?.key === latestKey &&
-    equal(plan.source.canonical_root, authority.canonical_root) &&
-    equal(plan.source.latest_global, authority.latest_global) &&
-    equal(plan.source.control ?? null, authority.control ?? null) &&
+    equal(plan.source.canonical_root, expected.canonical_root) &&
+    equal(plan.source.latest_global, expected.latest_global) &&
+    equal(plan.source.control ?? null, expected.control ?? null) &&
     equal(plan.verification?.authority, authority),
   "Retirement plan source authority differs from independent upstream verification");
 }
@@ -162,8 +222,7 @@ function assertUpstreamPreservation(plan, original, record, target, label) {
   }
 }
 
-function reconcileMirrorTargets(plan, original, { combined, envelope = null }) {
-  const changes = upstreamChangeMap(original);
+function reconcileMirrorTargets(plan, original, { combined, envelope = null, changes = upstreamChangeMap(original) }) {
   const obsolete = upstreamObsoleteMap(original);
   const archive = new Map((original.archive?.objects ?? []).map(record => [record.key, record]));
   const archived = new Map([...archive].filter(([key]) => obsolete.has(key)));
@@ -199,13 +258,35 @@ function reconcileMirrorTargets(plan, original, { combined, envelope = null }) {
   }
 }
 
-function reconcileMirrorPlanWithUpstream(plan, original, { combined = false, envelope = null } = {}) {
+// The original retirement still bounds every deletion. Only the retained side of the
+// plan follows the successor receipt and, for later days, the current hierarchy.
+function reconcileSuccessorPlan(plan, original, receipt, { combined, envelope }) {
+  requireThat(combined && equal(plan.source, receipt.source), "Successor mirror plan differs from its verified R2 authority");
+  assertSuccessorLinks(receipt, { input: plan.input, chain: plan.chain, original, verificationAuthority: plan.verification?.authority });
+  const planned = new Map((plan.successor_manifests ?? []).map(entry => [entry.key, entry]));
+  const obsolete = upstreamObsoleteMap(original);
+  const verified = receipt.retained_manifests.filter(entry => entry.key !== rootKey);
+  requireThat(planned.size === plan.successor_manifests?.length && verified.every(entry => {
+    const row = planned.get(entry.key);
+    return row && row.sha256 === entry.sha256 && row.byte_size === entry.byte_size;
+  }), "Successor mirror plan omits or alters a verified retained manifest");
+  const verifiedKeys = new Set(verified.map(entry => entry.key));
+  for (const key of planned.keys()) requireThat(!obsolete.has(key) && (verifiedKeys.has(key) || pendingManifestPattern.test(key)),
+    `Successor mirror plan names an unexplained retained manifest: ${key}`);
+  requireThat(Array.isArray(plan.checkpoint_admission?.pending_days) && Array.isArray(plan.checkpoint_admission.advanced_shards),
+    "Successor mirror plan lacks its checkpoint admission evidence");
+  assertUpstreamVerification(plan, plan.verification, receipt);
+  reconcileMirrorTargets(plan, original, { combined, envelope, changes: planned });
+  return original;
+}
+
+function reconcileMirrorPlanWithUpstream(plan, original, { combined = false, envelope = null, receipt = null } = {}) {
   requireThat(plan?.kind === "retirement_mirror" && plan.input && Array.isArray(plan.chain) &&
     plan.chain.length > 0 && plan.chain.length <= 32,
   "Mirror plan lacks its immutable upstream retirement authority");
   requireThat(equal(plan.target, original.target) && equal(plan.selection, original.selection) &&
     plan.archive?.root === original.archive?.root &&
-    plan.source?.root_content_hash === original.expected?.root_content_hash &&
+    plan.source?.root_content_hash === (receipt ? receipt.source : original.expected)?.root_content_hash &&
     equal(plan.units, retiredUnits(original)),
   "Mirror plan selection, target, archive or retired units differ from the immutable upstream plan");
   const priorCheckpointState = typeof plan.prior_checkpoint === "string"
@@ -214,6 +295,7 @@ function reconcileMirrorPlanWithUpstream(plan, original, { combined = false, env
     sha256Hex(plan.prior_checkpoint) === plan.predecessor?.checkpoint_sha256 &&
     protectedCheckpoint(priorCheckpointState) === plan.protected_checkpoint_sha256,
   "Mirror plan predecessor checkpoint or protected domain digest differs from its authority");
+  if (receipt) return reconcileSuccessorPlan(plan, original, receipt, { combined, envelope });
   const changes = upstreamChangeMap(original);
   const expectedSuccessors = new Map([...changes].filter(([key]) => !(combined &&
     [rootKey, latestKey].includes(key))).map(([key, entry]) => [key, {
@@ -288,7 +370,8 @@ export async function authenticateMirrorUpstreamAuthority(plan, { combined = fal
   }
   requireThat(index === plan.chain.length - 1, "Mirror journal chain contains unexplained upstream links");
   const original = current.plan;
-  reconcileMirrorPlanWithUpstream(plan, original, { combined, envelope });
+  const receipt = plan.successor ? await readSuccessorVerification(plan.successor) : null;
+  reconcileMirrorPlanWithUpstream(plan, original, { combined, envelope, receipt });
   return { original, chain: plan.chain };
 }
 
@@ -333,6 +416,164 @@ async function readMirrorPins(mirror) {
     latest_sha256: latestHash, checkpoint, checkpoint_text: state };
 }
 
+// Ordinary backup writes children before parents, so after an interruption a child may
+// be ahead of its parent. A destination parent is explained when it is current, when
+// the checkpoint records exactly that version, or when the checkpoint marks it
+// incomplete and it names only children that the checkpoint knows.
+function explainDestinationParent(label, actual, processed, sourceHash, childIds, knownIds) {
+  if (!actual) { requireThat(processed === null, `Checkpoint records a missing destination manifest: ${label}`); return; }
+  if (actual.content_hash === sourceHash) return;
+  requireThat(processed === null ? childIds.every(id => knownIds.has(id)) : processed === actual.content_hash,
+    `Unexplained destination manifest or checkpoint progress: ${label}`);
+}
+
+// Classify every difference between the observed Dropbox checkpoint and current R2
+// before a successor plan relies on it. A day must match current R2, or match its own
+// checkpoint record and destination manifest and so be ordinary pending copy work, or
+// belong to the approved retirement. Anything else blocks. Reads only.
+async function admitSuccessorCheckpoint({ origin, mirror, source, original, units, obsolete }) {
+  const encode = (object, stage) => ({ key: object.key, stage, sha256: sha256Hex(object.body), byte_size: object.body.length });
+  const aggregate = (text, level, key) => {
+    const value = validateR2HistoryV2ObservationsAggregateManifest(JSON.parse(text), { basePrefix: prefix });
+    requireThat(value.kind === `uk_aq_observations_${level}_manifest`, `Unexpected ${level} manifest: ${key}`);
+    return value;
+  };
+  const sourceAggregate = async (key, level, contentHash) => {
+    const object = await origin.get(key);
+    const value = aggregate(object.body, level, key);
+    requireThat(value.content_hash === contentHash, `Current R2 ${level} manifest disagrees with its parent: ${key}`);
+    return { entry: encode(object, level), value };
+  };
+  const observed = new Map();
+  const destination = async key => {
+    await origin.assertOwned();
+    const pin = await mirror.api.head(key, false);
+    const text = pin ? (await mirror.api.read(key, pin)).toString("utf8") : null;
+    observed.set(key, text === null ? null : sha256Hex(text));
+    return text;
+  };
+  const dayKey = day => `${prefix}/day_utc=${day}/manifest.json`;
+  const dayManifest = (text, day) => {
+    const value = JSON.parse(text);
+    validateCanonicalHistoryV2Manifest(value, { manifest_kind: "day", manifest_key: dayKey(day), domain: "observations", day_utc: day });
+    return value;
+  };
+
+  const checkpointText = await mirror.read(mirrorCheckpointKey);
+  const checkpoint = validateHierarchicalStateRoot(JSON.parse(checkpointText), generation.backup_state_prefix, generation);
+  assertSelectedBackupState(generation, checkpoint);
+  // Progress outside the observation tree is not interpreted here: those shards must
+  // agree with the checkpoint root, otherwise the plan stops.
+  await verifyProtectedCheckpointShards(checkpoint, key => mirror.read(key));
+  const [rootText, latestText] = [await destination(rootKey), await destination(latestKey)];
+  requireThat(rootText !== null && latestText !== null, "Dropbox observations root or latest registry is missing");
+  const latestState = checkpoint.global_units.observations_timeseries_latest;
+  requireThat(latestState?.verified === true && latestState.source_relative_path === latestKey &&
+    ((latestState.processed_source_sha256 === observed.get(latestKey) && latestState.byte_size === Buffer.byteLength(latestText)) ||
+      observed.get(latestKey) === source.latest_global.sha256),
+  "Unexplained destination latest registry or checkpoint progress");
+  const predecessor = { checkpoint_sha256: sha256Hex(checkpointText), root_sha256: observed.get(rootKey),
+    root_content_hash: aggregate(rootText, "root", rootKey).content_hash, latest_sha256: observed.get(latestKey) };
+
+  const root = await sourceAggregate(rootKey, "root", source.root_content_hash);
+  requireThat(root.entry.sha256 === source.canonical_root.sha256, "R2 root changed during checkpoint admission");
+  const manifests = new Map([[rootKey, root.entry]]);
+  const affected = new Set([...original.intended_puts, ...original.intended_deletes, ...original.missing]
+    .filter(entry => entry.key.startsWith(`${prefix}/`)).map(entry => scopeDay(entry.key)).filter(Boolean));
+  const affectedPeriods = new Set([...affected].map(day => day.slice(0, 7)));
+  const retiredDays = new Set(units.days);
+  const destinationDays = new Map(), shards = {}, pendingDays = [], advancedShards = [];
+
+  const admitMonth = async (year, month, sourceRef, summary) => {
+    const period = `${year}-${month}`;
+    requireThat(sourceRef || units.months.includes(period), `Unexplained checkpoint month: ${period}`);
+    const key = observationMonthStateShardKey(generation.backup_state_prefix, year, month);
+    requireThat(!summary || summary.state_shard_key === key, `Unexpected checkpoint month shard: ${period}`);
+    const text = await destination(key);
+    const pointer = summary?.state_shard_hash ?? null;
+    requireThat(!summary || text !== null, `Checkpoint month shard is missing: ${period}`);
+    const advanced = observed.get(key) !== pointer;
+    const settled = Boolean(sourceRef) && summary?.processed_source_month_hash === sourceRef.content_hash;
+    requireThat(!(advanced && settled), `Checkpoint month shard changed without pending backup work: ${period}`);
+    if (settled && !affectedPeriods.has(period)) return false;
+    const state = validateObservationMonthState(text === null ? null : JSON.parse(text), year, month);
+    requireThat(advanced || !summary || state.processed_source_month_hash === summary.processed_source_month_hash,
+      `Checkpoint month state and root pointer disagree: ${period}`);
+    if (text !== null) shards[period] = { key, sha256: observed.get(key), state, ...(advanced ? { pointer_sha256: pointer } : {}) };
+    if (advanced) advancedShards.push(period);
+    const known = new Map(state.days.map(day => [day.day_utc, day]));
+    let current = new Map(), listed = new Map();
+    if (sourceRef) {
+      const sourceMonth = await sourceAggregate(sourceRef.manifest_key, "month", sourceRef.content_hash);
+      manifests.set(sourceMonth.entry.key, sourceMonth.entry);
+      current = new Map(sourceMonth.value.children.map(ref => [ref.day_utc, ref]));
+      const monthText = await destination(sourceRef.manifest_key);
+      const actual = monthText === null ? null : aggregate(monthText, "month", sourceRef.manifest_key);
+      explainDestinationParent(period, actual, state.processed_source_month_hash, sourceRef.content_hash,
+        actual?.children.map(ref => ref.day_utc) ?? [], known);
+      listed = new Map((actual?.children ?? []).map(ref => [ref.day_utc, ref.manifest_hash]));
+    }
+    for (const day of new Set([...known.keys(), ...current.keys()])) {
+      const recorded = known.get(day)?.manifest_hash ?? null, ref = current.get(day);
+      const dayText = await destination(dayKey(day));
+      const actual = dayText === null ? null : dayManifest(dayText, day);
+      if (!ref) {
+        requireThat(retiredDays.has(day) && obsolete.has(dayKey(day)) && (!actual || actual.manifest_hash === recorded),
+          `Unexplained checkpoint day: ${day}`);
+        continue;
+      }
+      requireThat(!retiredDays.has(day), `Retired day reappeared in current R2: ${day}`);
+      requireThat(actual ? [recorded, ref.manifest_hash].includes(actual.manifest_hash) : recorded === null,
+        `Retained destination day is missing or matches neither its checkpoint nor current R2: ${day}`);
+      // No root pointer covers an advanced shard, so each day it records needs its own evidence:
+      // current R2, the destination day, or the destination month from before the interruption.
+      requireThat(!advanced || recorded === null || [ref.manifest_hash, actual.manifest_hash, listed.get(day)].includes(recorded),
+        `Interrupted checkpoint records an unexplained day identity: ${day}`);
+      if (actual) destinationDays.set(day, actual);
+      if (recorded !== ref.manifest_hash) {
+        const object = await origin.get(dayKey(day));
+        requireThat(dayManifest(object.body, day).manifest_hash === ref.manifest_hash, `Current R2 day disagrees with its parent: ${day}`);
+        manifests.set(object.key, encode(object, "day"));
+        pendingDays.push({ day_utc: day, checkpoint_manifest_hash: recorded, destination_manifest_hash: actual?.manifest_hash ?? null,
+          source_manifest_hash: ref.manifest_hash });
+      } else if (affected.has(day)) {
+        // The checkpoint claims this affected day is complete, so its retained connectors must be there.
+        const inventory = await mirror.api.inventoryFolder(`${prefix}/day_utc=${day}`);
+        const present = new Set((inventory?.entries ?? []).filter(row => row.type !== "directory").map(row => row.key));
+        for (const { manifest_key } of actual.child_manifests) requireThat(present.has(manifest_key),
+          `Retained destination content is missing without pending copy work: ${manifest_key}`);
+      }
+      origin.progress?.advance("scopes_processed");
+    }
+    return true;
+  };
+
+  const sourceYears = new Map(root.value.children.map(ref => [String(ref.year), ref]));
+  const checkpointYears = new Map(checkpoint.observations.years.map(entry => [entry.year, entry]));
+  for (const year of [...new Set([...sourceYears.keys(), ...checkpointYears.keys()])].sort()) {
+    const ref = sourceYears.get(year), recorded = checkpointYears.get(year);
+    requireThat(ref || units.years.includes(year), `Unexplained checkpoint year: ${year}`);
+    const sourceYear = ref ? await sourceAggregate(ref.manifest_key, "year", ref.content_hash) : null;
+    const months = new Map((sourceYear?.value.children ?? []).map(child => [child.month, child]));
+    const summaries = new Map((recorded?.months ?? []).map(entry => [entry.month, entry]));
+    let touched = Boolean(ref) && recorded?.processed_source_year_hash !== ref.content_hash;
+    for (const month of [...new Set([...months.keys(), ...summaries.keys()])].sort()) {
+      if (await admitMonth(year, month, months.get(month), summaries.get(month))) touched = true;
+    }
+    if (!ref) continue;
+    const text = await destination(ref.manifest_key);
+    const actual = text === null ? null : aggregate(text, "year", ref.manifest_key);
+    explainDestinationParent(year, actual, recorded?.processed_source_year_hash ?? null, ref.content_hash,
+      actual?.children.map(child => child.month) ?? [], summaries);
+    if (touched) manifests.set(ref.manifest_key, sourceYear.entry);
+  }
+  explainDestinationParent("root", aggregate(rootText, "root", rootKey), checkpoint.observations.processed_source_root_hash,
+    source.root_content_hash, aggregate(rootText, "root", rootKey).children.map(child => String(child.year)), checkpointYears);
+  return { checkpoint, checkpoint_text: checkpointText, predecessor, shards, manifests, observed, destinationDays,
+    record: { pending_days: pendingDays, advanced_shards: advancedShards,
+      checkpoint_root_complete: checkpoint.observations.processed_source_root_hash === source.root_content_hash } };
+}
+
 async function assertMirrorCheckpoint(mirror, sha256, message) {
   requireThat(sha256Hex(await mirror.read(mirrorCheckpointKey)) === sha256, message);
 }
@@ -375,32 +616,41 @@ async function preservationFor(key, object, record, archiveRoot, quarantineRoot,
 }
 
 export async function planMirror({ origin, mirror, input, verification, quarantineDirectory, settlement,
-  preferProviderInventory = false, reuseVerification = false }) {
+  preferProviderInventory = false, reuseVerification = false, successor = null }) {
   const { original, graph, chain, verificationProof } = await retirementEvidence(origin, input, verification,
-    { reuseVerification });
+    { reuseVerification, successor });
+  const receipt = successor ? await readSuccessorVerification(successor) : null;
+  if (receipt) {
+    requireThat(reuseVerification && preferProviderInventory && mirror.api, "Successor verification requires the combined route");
+    assertSuccessorLinks(receipt, { input, chain, original, verificationAuthority: verification.authority });
+    await assertAuthorityCurrent(origin, receipt.source, "R2 authority changed after successor verification");
+  }
   origin.progress?.stage("mirror_checkpoint");
-  const { checkpoint, checkpoint_text, ...predecessor } = await readMirrorPins(mirror);
-  const source = { canonical_root: graph.authority.canonical_root, latest_global: graph.authority.latest_global,
+  const units = retiredUnits(original);
+  const obsolete = upstreamObsoleteMap(original);
+  const admitted = receipt ? await admitSuccessorCheckpoint({ origin, mirror, source: receipt.source, original, units, obsolete }) : null;
+  const { checkpoint, checkpoint_text, ...predecessor } = admitted ? { checkpoint: admitted.checkpoint,
+    checkpoint_text: admitted.checkpoint_text, ...admitted.predecessor } : await readMirrorPins(mirror);
+  const source = receipt ? receipt.source : { canonical_root: graph.authority.canonical_root, latest_global: graph.authority.latest_global,
     control: graph.authority.control?.identity ?? null, root_content_hash: original.expected.root_content_hash };
-  const alreadyConverged = predecessor.root_sha256 === source.canonical_root.sha256 && predecessor.latest_sha256 === source.latest_global.sha256;
-  requireThat(alreadyConverged || (predecessor.root_sha256 === original.predecessor.canonical_root.sha256 &&
+  const alreadyConverged = !receipt && predecessor.root_sha256 === source.canonical_root.sha256 && predecessor.latest_sha256 === source.latest_global.sha256;
+  requireThat(receipt || alreadyConverged || (predecessor.root_sha256 === original.predecessor.canonical_root.sha256 &&
     predecessor.latest_sha256 === original.predecessor.latest_global.sha256),
   "Dropbox checkpoint is neither the reviewed R2 predecessor nor the final retirement authority");
   const quarantine_root = quarantineDirectory ? await realpath(quarantineDirectory) : null;
   requireThat(await realpath(original.archive.root) === original.archive.root && (!quarantine_root ||
     (!within(original.archive.root, quarantine_root) && !within(quarantine_root, original.archive.root))),
   "Independent quarantine must be separate from the preservation archive");
-  const changes = new Map(original.intended_puts.filter(item => item.key.startsWith(`${prefix}/`)).map(item => [item.key, item]));
-  const obsolete = new Map([...original.intended_deletes, ...original.missing]
-    .filter(item => item.key.startsWith(`${prefix}/`)).map(item => [item.key, item]));
+  const approvedChanges = upstreamChangeMap(original);
+  const changes = admitted ? new Map([...receipt.retained_manifests.map(entry => [entry.key, entry]), ...admitted.manifests])
+    : approvedChanges;
   const archived = new Map(original.archive.objects.filter(entry => obsolete.has(entry.key)).map(entry => [entry.key, entry]));
-  const units = retiredUnits(original);
-  const affected = [...new Set([...changes.keys(), ...obsolete.keys()].map(scopeDay).filter(Boolean))].sort();
+  const affected = [...new Set([...approvedChanges.keys(), ...obsolete.keys()].map(scopeDay).filter(Boolean))].sort();
   const absentAncestorBases = [...units.years.map(year => `${prefix}/_manifests/year=${year}`),
     ...units.months.filter(period => !units.years.includes(period.slice(0, 4)))
       .map(period => `${prefix}/_manifests/year=${period.slice(0, 4)}/month=${period.slice(5)}`)];
-  const priorCheckpointShards = {};
-  for (const period of new Set(affected.map(day => day.slice(0, 7)))) {
+  const priorCheckpointShards = admitted ? admitted.shards : {};
+  if (!admitted) for (const period of new Set(affected.map(day => day.slice(0, 7)))) {
     const [year, month] = period.split("-");
     const summary = stateMonthEntry(checkpoint, year, month);
     if (summary) {
@@ -437,7 +687,9 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
   for (const key of [...changes.keys(), ...obsolete.keys()]) {
     for (let parent = path.posix.dirname(key); parent !== "."; parent = path.posix.dirname(parent)) knownDirectories.add(parent);
   }
-  if (preferProviderInventory) for (const key of graph.committed) {
+  // Successor mode takes retained keys from current authority, never from the original intended writes.
+  const committed = admitted ? new Set(changes.keys()) : graph.committed;
+  if (preferProviderInventory) for (const key of committed) {
     for (let parent = path.posix.dirname(key); parent !== "."; parent = path.posix.dirname(parent)) knownDirectories.add(parent);
   }
   const inspect = async object => {
@@ -447,13 +699,21 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
     if (!entry) {
       const change = changes.get(key);
       requireThat(change, `Unexplained destination key: ${key}`);
-      const actual = sha256Hex(await mirror.read(key));
+      const text = await mirror.read(key), actual = sha256Hex(text);
+      if (admitted) {
+        // Only retained connector manifests reach here; their day manifest authenticates them.
+        const ref = admitted.destinationDays.get(scopeDay(key))?.child_manifests.find(child => child.manifest_key === key);
+        requireThat(actual === change.sha256 || (ref && JSON.parse(text).manifest_hash === ref.manifest_hash),
+          `Retained destination manifest matches neither its day manifest nor current R2: ${key}`);
+        admitted.observed.set(key, actual);
+        return false;
+      }
       requireThat(actual === change.sha256 || actual === change.before?.sha256,
         `Retained destination manifest disagrees with its authority: ${key}`);
       return false;
     }
     observedObsolete.add(key);
-    requireThat(!alreadyConverged && !graph.committed.has(key), `Obsolete object conflicts with current authority: ${key}`);
+    requireThat(!alreadyConverged && !committed.has(key), `Obsolete object conflicts with current authority: ${key}`);
     const reference = entry.before ?? entry.body_identity ?? entry.expected_reference ?? entry;
     if (entry.kind !== "parquet" && reference.sha256) {
       requireThat(sha256Hex(await mirror.read(key)) === reference.sha256, `Obsolete destination manifest differs: ${key}`);
@@ -499,6 +759,7 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
   // carry sibling references; retained payload trees are outside this cleanup.
   for (const [key, entry] of [...changes, ...obsolete]) {
     if (key === rootKey || coveredByListing(key, bases)) continue;
+    if (admitted?.observed.has(key) && changes.has(key)) continue;
     if (!changes.has(key) && entry.kind !== "connector_manifest") {
       requireThat(["connector", "day", "month", "year"].includes(entry.kind), `Unclassified destination candidate: ${key}`);
     }
@@ -557,6 +818,7 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
   await assertMirrorCheckpoint(mirror, predecessor.checkpoint_sha256, "Dropbox checkpoint changed during planning");
   await assertAuthorityCurrent(origin, source, "R2 retirement authority changed during mirror planning");
   const report = { schema_version: 2, kind: "retirement_mirror", observation_generation: generation.version, input, source, chain, verification: verificationProof,
+    ...(receipt ? { successor, checkpoint_admission: admitted.record } : {}),
     destination: mirror.target, ...(mirror.api ? { destination_root_id: destinationRootId, predecessor_provider_pins: providerPins, provider_inventories: providerInventories } : {}), predecessor, prior_checkpoint: checkpoint_text, target: origin.target,
     archive: { root: original.archive.root, objects: [...archived.values()].sort(keyOrder) },
     quarantine_root, settlement: settlement ?? null, units, prior_checkpoint_shards: priorCheckpointShards,
@@ -564,8 +826,8 @@ export async function planMirror({ origin, mirror, input, verification, quaranti
     retained_file_keys: retainedKeys.sort(), unchanged_mirror_sha256: digest([]),
     settled_quarantine: settledQuarantine.sort(keyOrder),
     successor_manifests: [...changes.values()].map(({ key, sha256, byte_size, before }) =>
-      ({ key, sha256, byte_size, predecessor_sha256: before.sha256 })),
-    ...(preferProviderInventory ? { retained_source_keys: [...graph.committed].filter(key =>
+      ({ key, sha256, byte_size, predecessor_sha256: admitted ? admitted.observed.get(key) ?? null : before.sha256 })),
+    ...(preferProviderInventory ? { retained_source_keys: [...committed].filter(key =>
       [...bases].some(base => key.startsWith(`${base}/`))).sort(),
       absent_obsolete: absentObsolete.sort(keyOrder) } : {}),
     protected_checkpoint_sha256: protectedCheckpoint(checkpoint),
@@ -784,6 +1046,8 @@ export function authenticateCombinedPlan(envelope, approvedSha256) {
     ["full", "reuse_matching"].includes(plan.backup_profile?.observation_parquet_copy_mode) &&
     plan.backup_profile?.max_days_per_run === "0" && plan.backup_profile?.timeseries_binding_packs_only === false,
   "Combined retirement authority/profile pins are incomplete");
+  requireThat(mirror.successor === undefined || (path.isAbsolute(mirror.successor?.path ?? "") && sha.test(mirror.successor?.sha256 ?? "")),
+    "Combined retirement successor verification reference is incomplete");
   requireThat(mirror.destination === plan.destination && equal(mirror.target, plan.target) &&
     plan.target?.endpoint && plan.target?.bucket && typeof plan.target?.region === "string" &&
     typeof plan.destination === "string" && plan.destination.startsWith("uk_aq_dropbox:") &&
@@ -886,7 +1150,7 @@ export function authenticateCombinedPlan(envelope, approvedSha256) {
     requireThat(successor && safeCombinedKey(successor.key) && successor.key.toLowerCase() === successor.key &&
       successor.key !== generation.observations_root_key && successor.key !== generation.observations_timeseries_latest_key &&
       sha.test(successor.sha256 ?? "") && Number.isSafeInteger(successor.byte_size) && successor.byte_size >= 0 &&
-      sha.test(successor.predecessor_sha256 ?? "") && !allowedKeys.has(successor.key) && !successorKeys.has(successor.key),
+      (sha.test(successor.predecessor_sha256 ?? "") || (mirror.successor && successor.predecessor_sha256 === null)) && !allowedKeys.has(successor.key) && !successorKeys.has(successor.key),
     `Invalid combined retained successor manifest: ${successor?.key}`);
     successorKeys.add(successor.key); successorByKey.set(successor.key, successor);
   }
@@ -1012,6 +1276,13 @@ export function appendCombinedJournalSync(filename, event, details = {}) {
 
 function combinedActionDigests(plan) {
   return combinedActionSpecs(plan).map(action => ({ kind: action.kind, sha256: digest(action) }));
+}
+
+// Month shards that an interrupted ordinary backup wrote before its root. The plan
+// binds their exact bytes, which stand in for the older root pointer.
+export function admittedCheckpointShards(mirrorPlan) {
+  return new Map(Object.values(mirrorPlan.prior_checkpoint_shards ?? {})
+    .filter(shard => shard.pointer_sha256 !== undefined).map(shard => [shard.key, shard.sha256]));
 }
 
 export function collectCheckpointStatePointers(stateRoot) {
@@ -1279,12 +1550,14 @@ export async function readCombinedJournal(filename, envelope, approvedSha256, ex
         const plannedPointers = collectCheckpointStatePointers(plannedRootState);
         const priorPointers = collectCheckpointStatePointers(JSON.parse(plan.mirror.prior_checkpoint));
         const childrenByKey = new Map(record.children.map(child => [child.key, child]));
+        const admittedShards = admittedCheckpointShards(plan.mirror);
         for (const [key, hash] of plannedPointers) {
           const priorHash = priorPointers.get(key) ?? null;
           const child = childrenByKey.get(key);
           if (child) {
             requireThat(child.sha256 === hash &&
-              (priorHash !== null ? child.previous_sha256 === priorHash : child.previous_sha256 === null || sha.test(child.previous_sha256 ?? "")),
+              (admittedShards.has(key) ? child.previous_sha256 === admittedShards.get(key) :
+                priorHash !== null ? child.previous_sha256 === priorHash : child.previous_sha256 === null || sha.test(child.previous_sha256 ?? "")),
             `Combined checkpoint child does not match its authenticated root pointer: ${key}`);
           } else requireThat(priorHash === hash,
             `Combined checkpoint plan omits a changed protected child: ${key}`);
@@ -1379,7 +1652,10 @@ export async function reconcileCombinedPlanUpstream(plan) {
     await fileHash(upstreamPath, 512 * 1024 * 1024) === plan.upstream_verification.sha256,
   "Independent upstream R2 verification evidence changed after PLAN");
   const verification = await readJson(upstreamPath, 512 * 1024 * 1024);
-  assertUpstreamVerification(plan.mirror, verification);
+  const receipt = plan.mirror.successor ? await readSuccessorVerification(plan.mirror.successor) : null;
+  requireThat(!receipt || equal(receipt.original_retirement.verification, plan.upstream_verification),
+    "Successor verification links to a different independent VERIFY");
+  assertUpstreamVerification(plan.mirror, verification, receipt);
   await verifyMirrorJournalChain(plan.mirror, { combined: true, envelope: plan });
   return verification;
 }
@@ -1403,7 +1679,7 @@ export async function authenticateCombinedEvidenceBundle({ plan, planPath, journ
     const previous = authenticateCombinedPlan(envelope, recovery.source_plan_sha256);
     recovery = previous.recovery;
   }
-  await assertDistinctEvidenceFiles(planPath, upstreamPath, journalPath,
+  await assertDistinctEvidenceFiles(planPath, upstreamPath, journalPath, plan.mirror.successor?.path,
     ...plan.mirror.chain.map(entry => entry.path), ...recoveryEvidence, ...extraEvidence);
   return { verification, recoveryEvidence, upstreamPath };
 }
@@ -1452,6 +1728,7 @@ export async function verifyCombinedRecoveryChain(plan, depth = 0) {
     previousPlan.mirror.quarantine_root === plan.mirror.quarantine_root &&
     equal(previousPlan.backup_profile, plan.backup_profile) &&
     equal(previousPlan.upstream_verification, plan.upstream_verification) &&
+    equal(previousPlan.mirror.successor, plan.mirror.successor) &&
     equal(previousPlan.mirror.input, plan.mirror.input) && equal(previousPlan.mirror.chain, plan.mirror.chain),
   "Combined recovery plan crosses its approved source, target, destination or scope");
   const previousJournal = await readCombinedJournal(sourceJournalPath, previousEnvelope, recovery.source_plan_sha256, sourcePlanPath);
@@ -1733,8 +2010,11 @@ export async function verifyMirrorFinalCheckpoint({ plan, checkpoint, mirror, or
     }
   }
   const touchedDays = new Set([...plan.units.days, ...plan.successor_manifests.map(entry => scopeDay(entry.key)).filter(Boolean)]);
+  // After later publications the expected membership is current R2, not the old checkpoint.
+  requireThat(!plan.successor || inventory, "Successor retirement verification requires the current backup inventory");
+  const expectedMembership = plan.successor ? inventory.observations.years : prior.observations.years;
   requireThat(equal(checkpoint.observations.years.map(year => year.year).sort(),
-    prior.observations.years.map(year => year.year).filter(year => !plan.units.years.includes(year)).sort()),
+    expectedMembership.map(year => year.year).filter(year => !plan.units.years.includes(year)).sort()),
   "Unexpected checkpoint year membership after retirement");
   if (inventory) {
     requireThat(inventory.observations.source_root_hash === plan.source.root_content_hash &&
@@ -1755,7 +2035,7 @@ export async function verifyMirrorFinalCheckpoint({ plan, checkpoint, mirror, or
         "Final checkpoint core authority differs from authenticated inventory");
     }
   }
-  const expectedPeriods = prior.observations.years.flatMap(year => year.months.map(month => `${year.year}-${month.month}`))
+  const expectedPeriods = expectedMembership.flatMap(year => year.months.map(month => `${year.year}-${month.month}`))
     .filter(period => !plan.units.months.includes(period) && !plan.units.years.includes(period.slice(0, 4))).sort();
   requireThat(equal(checkpoint.observations.years.flatMap(year => year.months.map(month => `${year.year}-${month.month}`)).sort(), expectedPeriods),
     "Unexpected checkpoint year/month membership after retirement");
@@ -1766,7 +2046,9 @@ export async function verifyMirrorFinalCheckpoint({ plan, checkpoint, mirror, or
     if (verifyAllShards && !Object.hasOwn(plan.prior_checkpoint_shards, period)) requireThat(
       sha256Hex(await mirror.read(month.state_shard_key)) === month.state_shard_hash, `Unaffected month checkpoint body changed: ${period}`);
   }
-  for (const period of new Set([...Object.keys(plan.prior_checkpoint_shards), ...plan.units.days.map(day => day.slice(0, 7))])) {
+  const pendingPeriods = plan.checkpoint_admission?.pending_days.map(day => day.day_utc.slice(0, 7)) ?? [];
+  for (const period of new Set([...Object.keys(plan.prior_checkpoint_shards), ...plan.units.days.map(day => day.slice(0, 7)),
+    ...pendingPeriods])) {
     const [year, month] = period.split("-");
     const pointer = stateMonthEntry(checkpoint, year, month);
     requireThat(!plan.units.months.includes(period) || !pointer, `Retired checkpoint month still present: ${period}`);
@@ -1781,7 +2063,8 @@ export async function verifyMirrorFinalCheckpoint({ plan, checkpoint, mirror, or
       const currentDays = new Map(state.days.map(day => [day.day_utc, day]));
       const expectedDays = (plan.prior_checkpoint_shards[period]?.state.days ?? []).filter(day => !days.has(day.day_utc))
         .map(day => day.day_utc).sort();
-      requireThat(equal([...currentDays.keys()].sort(), expectedDays), `Unexpected retained checkpoint membership: ${period}`);
+      // The source manifest comparison below fixes successor membership exactly.
+      requireThat(plan.successor || equal([...currentDays.keys()].sort(), expectedDays), `Unexpected retained checkpoint membership: ${period}`);
       if (inventory && pointer) {
         const sourceMonth = inventory.observations.years.find(item => item.year === year)?.months.find(item => item.month === month);
         requireThat(sourceMonth, `Retained checkpoint month is absent from source inventory: ${period}`);

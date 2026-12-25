@@ -16,6 +16,7 @@ import { withHistoryWriterClient, withObservationsGlobalOperationLock } from "..
 import {
   applyRetirement, authenticateRetirementPlan, buildRetirementPlan, generation, normalizeSelection, verifyRetirement,
 } from "./lib/uk_aq_connector_history_retirement.mjs";
+import { createSuccessorVerification } from "./lib/uk_aq_retirement_mirror.mjs";
 
 const HELP = `Usage (selected v3 history profile)
   [plan] --connector-id ID
@@ -25,7 +26,11 @@ const HELP = `Usage (selected v3 history profile)
   plan --recovery-journal PATH --original-approved-sha256 DIGEST --settlement-evidence REFERENCE --output-dir PATH
   apply --plan PATH --approved-sha256 DIGEST --execution-approval REFERENCE --journal-dir PATH
   verify --plan PATH --approved-sha256 DIGEST --output-dir PATH
+  verify-successor --plan PATH --approved-sha256 DIGEST --journal PATH --retirement-verify PATH
+      --settlement-evidence REFERENCE --output-dir PATH
 
+verify-successor is read only. It proves that a completed, verified retirement still holds
+after later legitimate R2 publications, and writes a separate linked receipt.
 Use the operator-selected environment profile. Optional --environment is a diagnostic label.
 The execution approval must attest to target review, archive durability, maintenance
 exclusion and settlement or isolation of any earlier unresolved writes.
@@ -39,6 +44,7 @@ export function parseRetirementArgs(argv) {
     "output-dir": { type: "string" }, plan: { type: "string" }, "approved-sha256": { type: "string" },
     reason: { type: "string" }, "execution-approval": { type: "string" }, "journal-dir": { type: "string" },
     "recovery-journal": { type: "string" }, "original-approved-sha256": { type: "string" }, "settlement-evidence": { type: "string" },
+    journal: { type: "string" }, "retirement-verify": { type: "string" },
   } });
   if (values.help) return { help: true };
   const seen = new Set();
@@ -47,13 +53,14 @@ export function parseRetirementArgs(argv) {
     seen.add(token.name);
   }
   const [mode = "plan"] = positionals;
-  if (positionals.length > 1 || !["plan", "apply", "verify"].includes(mode)) throw new Error("Use --help for supported commands");
+  if (positionals.length > 1 || !["plan", "apply", "verify", "verify-successor"].includes(mode)) throw new Error("Use --help for supported commands");
   const recoveryOptions = ["recovery-journal", "original-approved-sha256", "settlement-evidence"];
   const recoveryPlan = mode === "plan" && recoveryOptions.some(option => seen.has(option));
   const allowed = recoveryPlan ? ["environment", "output-dir", ...recoveryOptions]
     : mode === "plan" ? ["environment", "output-dir", "connector-id", "all-dates", "start-day", "end-day",
     "all-pollutants", "pollutants", "archive-root", "reason"] : ["environment", "plan", "approved-sha256",
-    ...(mode === "apply" ? ["execution-approval", "journal-dir"] : ["output-dir"])];
+    ...(mode === "apply" ? ["execution-approval", "journal-dir"] : ["output-dir"]),
+    ...(mode === "verify-successor" ? ["journal", "retirement-verify", "settlement-evidence"] : [])];
   for (const key of seen) if (!allowed.includes(key)) throw new Error(`--${key} does not belong to ${mode}`);
   if (mode !== "apply" && !values["output-dir"]) throw new Error("--output-dir is required");
   const output = values["output-dir"] && path.resolve(values["output-dir"]);
@@ -66,7 +73,13 @@ export function parseRetirementArgs(argv) {
     if (mode === "apply" && (!executionApproval || executionApproval.length > 500 || !journalDirectory)) {
       throw new Error("APPLY requires an explicit --execution-approval and --journal-dir");
     }
-    return { mode, label, planPath: path.resolve(values.plan), approvedSha256, output, executionApproval, journalDirectory };
+    const settlement = values["settlement-evidence"]?.trim();
+    if (mode === "verify-successor" && (!values.journal || !values["retirement-verify"] || !settlement || settlement.length > 500)) {
+      throw new Error("Successor VERIFY requires the completed journal, original VERIFY and settlement evidence");
+    }
+    return { mode, label, planPath: path.resolve(values.plan), approvedSha256, output, executionApproval, journalDirectory,
+      ...(mode === "verify-successor" ? { settlement, journalPath: path.resolve(values.journal),
+        verificationPath: path.resolve(values["retirement-verify"]) } : {}) };
   }
   if (recoveryPlan) {
     const source_sha256 = values["original-approved-sha256"];
@@ -257,7 +270,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const target = { endpoint: endpoint.origin, bucket: r2.bucket, region: r2.region };
   if (approved && !isDeepStrictEqual(target, approved.target)) throw new Error("Reviewed plan targets a different R2 configuration");
 
-  const archiveRoot = args.recovery ? null : args.mode === "verify" ? approved.archive.root
+  const verifying = ["verify", "verify-successor"].includes(args.mode);
+  const archiveRoot = args.recovery ? null : verifying ? approved.archive.root
     : await realpath(approved?.archive.root ?? args.archiveRoot);
   let output = args.recovery ? null : args.mode === "apply"
     ? await safeOutput(await realpath(args.journalDirectory), archiveRoot) : await safeOutput(args.output, archiveRoot);
@@ -265,7 +279,7 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const runId = randomUUID();
   const diagnostics = collectDiagnostics();
   const tracking = publicationTrackingEnabled(env);
-  const revision = args.mode === "verify" ? null : writerRevision();
+  const revision = verifying ? null : writerRevision();
   let lockStarted;
   let result;
   const progress = startProgress(diagnostics, args.recovery ? "retirement_recovery_plan" : `retirement_${args.mode}`);
@@ -278,6 +292,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
           const session = await lock.assertOwned();
           const origin = createOrigin(r2, tracking, target, lock, diagnostics, args.mode, progress);
           if (args.mode === "verify") return verifyRetirement({ origin, envelope, approvedSha256: args.approvedSha256 });
+          if (args.mode === "verify-successor") {
+            return createSuccessorVerification({ origin, input: { journal_path: args.journalPath, approved_sha256: args.approvedSha256 },
+              verificationPath: args.verificationPath, settlement: args.settlement,
+              operation: { owner, run_id: runId, lock: { ...lockIdentity, backend_pid: session } } });
+          }
           if (args.mode === "apply") {
             const operationIdentity = v3PublicationOperation({ owner, runId, writerGitSha: revision.writerSha,
               nonce: `${runId}:${session}` });
@@ -311,7 +330,8 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
   const evidencePath = await saveJson(output, filename, result);
   console.log(JSON.stringify({ evidence_path: evidencePath, diagnostics,
     approved_sha256: result.approvedSha256 ?? result.approved_sha256,
-    ...(args.mode === "plan" ? { totals: result.report.totals, blockers: result.report.blockers } : {
+    ...(args.mode === "plan" ? { totals: result.report.totals, blockers: result.report.blockers }
+      : args.mode === "verify-successor" ? { ok: result.ok, source: result.report.source, absence: result.report.absence } : {
       ok: result.ok, journal_path: result.journal_path, logical_absence: result.logical_absence,
       physical_absence: result.physical_absence, failures: result.failures,
     }) }, null, 2));

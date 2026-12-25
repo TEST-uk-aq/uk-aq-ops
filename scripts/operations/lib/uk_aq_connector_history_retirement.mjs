@@ -1117,6 +1117,56 @@ export async function verifyRetirement({ origin, envelope, approvedSha256, onVer
   });
 }
 
+// Later legitimate publications replace the approved final bodies, so this proves
+// absence of the original selection against whatever authority is current now. It
+// reads only, and grants no deletion authority. The original plan, not a recovery
+// plan, supplies the complete approved scope.
+export async function inspectSuccessorAuthority({ origin, plan }) {
+  return timed(origin, "verification_ms", async () => {
+    requireThat(isDeepStrictEqual(origin.target, plan.target) && !plan.recovery,
+      "Successor verification requires the original retirement plan and its target");
+    origin.progress?.stage("successor_authority");
+    const authority = await originAuthority(origin);
+    const admission = publicationAdmission(origin, authority);
+    requireThat(strictAdmissions.includes(admission), `Current publication authority is not settled: ${admission}`);
+    const reappeared = authority.registry.roots.filter(scope => selected(plan.selection, scope));
+    requireThat(!reappeared.length, `Retired scope reappeared in the latest registry: ${reappeared.slice(0, 3).map(scopePath).join(", ")}`);
+    const listing = await discoverPhysical(origin, plan.selection);
+    origin.progress?.stage("successor_hierarchy");
+    const hierarchy = await readHierarchy(origin, plan.selection, plan.writer_git_sha, authority.root,
+      new Set([...plan.discovered_days, ...listing.days]), { scanCommittedDays: Boolean(plan.selection.all_dates) });
+    requireThat(!hierarchy.removed.size, `Retired scope reappeared in the canonical hierarchy: ${
+      [...hierarchy.removed.values()].slice(0, 3).map(({ scope }) => scopePath(scope)).join(", ")}`);
+    // A registry entry whose day is missing from an inspected month is incoherent authority.
+    const months = new Map();
+    for (const [key, refs] of hierarchy.parentRefs) {
+      const period = /\/year=(\d{4})\/month=(\d{2})\/manifest\.json$/.exec(key);
+      if (period) months.set(`${period[1]}-${period[2]}`, new Set(refs.map(ref => ref.day_utc)));
+    }
+    for (const { day_utc } of authority.registry.roots) {
+      const days = months.get(day_utc.slice(0, 7));
+      requireThat(!days || days.has(day_utc), `Latest registry names a day absent from the canonical hierarchy: ${day_utc}`);
+    }
+    origin.progress?.stage("successor_physical_absence");
+    const { outstanding } = await inspectFinalInventory(origin, plan, hierarchy, { physical: listing });
+    requireThat(!outstanding.length, `Retired or unknown R2 objects are present: ${outstanding.slice(0, 5).join(", ")}`);
+    const retiredKeys = [...new Set([...plan.intended_deletes, ...plan.missing].map(entry => entry.key))].sort(compare);
+    for (const key of retiredKeys) requireThat(!hierarchy.committed.has(key), `Retired key is referenced by current authority: ${key}`);
+    const retained = plan.intended_puts.filter(entry => entry.key.startsWith(`${canonicalRoot}/`)).map(({ key, stage }) => {
+      const pin = hierarchy.readPins.get(key);
+      requireThat(pin, `Retained manifest is no longer part of the canonical hierarchy: ${key}`);
+      return { key, stage, sha256: pin.sha256, byte_size: pin.byte_size };
+    }).sort(byKey);
+    await assertAuthorityCurrent(origin, pins(authority), "Publication authority changed during successor verification");
+    return { admission, source: { ...pins(authority), root_content_hash: hierarchy.finalRoot.content_hash },
+      retained_manifests: retained,
+      absence: { logical: true, physical: true, all_committed_days_scanned: Boolean(plan.selection.all_dates),
+        committed_manifests_read: hierarchy.committed.size, committed_manifests_sha256: digest([...hierarchy.readPins.values()].sort(byKey)),
+        retired_key_count: retiredKeys.length, retired_keys_sha256: digest(retiredKeys),
+        latest_scope_count: authority.registry.roots.length } };
+  });
+}
+
 export async function readRecoveryJournal(filename, sourceSha256, { allowCompleted = false } = {}) {
   const stat = await lstat(filename);
   requireThat(stat.isFile() && stat.size > 0 && stat.size <= 768 * 1024 * 1024,

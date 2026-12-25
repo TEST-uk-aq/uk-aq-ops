@@ -6,7 +6,7 @@ import { assertHistoryBackupSource, assertHistoryBackupDestination, assertHistor
 import fs from "node:fs";
 import { readMirrorJournal, readMirrorCleanupReceipt, verifyMirrorJournalChain, verifyMirrorBeforeBackup, approvedProviderSuccessor, canonicalEvidenceFile, assertDistinctEvidenceFiles,
   authenticateCombinedPlan, readCombinedJournal, appendCombinedJournal, mirrorCheckpointKey, persistCombinedPayload,
-  combinedCheckpointAuditPeriods, combinedAllowedCheckpointChildKeys, collectCheckpointStatePointers,
+  admittedCheckpointShards, combinedCheckpointAuditPeriods, combinedAllowedCheckpointChildKeys, collectCheckpointStatePointers,
   authenticateCombinedEvidenceBundle, assertCombinedJournalExecutionContext,
   combinedCodeIdentity } from "../operations/lib/uk_aq_retirement_mirror.mjs";
 import { appendCombinedJournalSync } from "../operations/lib/uk_aq_retirement_mirror.mjs";
@@ -2605,6 +2605,7 @@ async function main() {
       const simulatedPointers = collectCheckpointStatePointers(simulatedState);
       const priorPointers = collectCheckpointStatePointers(JSON.parse(existingStateResult.text));
       const allowedChildKeys = combinedAllowedCheckpointChildKeys(combinedPlan, simulatedState);
+      const admittedShards = admittedCheckpointShards(plan);
       const finalChildren = new Map();
       for (const [key, entry] of combinedCheckpointBuffer ? combinedCheckpointBuffer.entries() : []) {
         if (!isCheckpointChildKey(key)) continue;
@@ -2632,7 +2633,7 @@ async function main() {
         if (item) {
           requireThat(sha256Hex(item.text) === hash,
             `Combined checkpoint child differs from its simulated root pointer: ${key}`);
-          const priorHash = priorPointers.get(key) ?? null;
+          const priorHash = admittedShards.get(key) ?? priorPointers.get(key) ?? null;
           if (priorHash !== null) {
             requireThat(item.existingFound && sha256Hex(item.existingText) === priorHash,
               `Combined checkpoint child drifted from the authenticated predecessor: ${key}`);
