@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,14 +10,11 @@ import {
   applyRetirement, authenticateRetirementPlan, buildRetirementPlan, generation, verifyRetirement,
 } from "../scripts/operations/lib/uk_aq_connector_history_retirement.mjs";
 import { applyMirror, mirrorCheckpointKey, planMirror, readMirrorReceipt, verifyMirror, verifyMirrorBeforeBackup } from "../scripts/operations/lib/uk_aq_retirement_mirror.mjs";
-import { planMirrorContinuation, applyMirrorContinuation, verifyMirrorContinuation, recoverMirrorContinuation, readMirrorContinuationReceipt, ancestorFolders } from "../scripts/operations/lib/uk_aq_retirement_mirror_continuation.mjs";
-import { finishRetiredCheckpoint, reconcileRetiredCheckpoint, validateRetiredCheckpointAdmission, writeRetirementCheckpointEvidence, protectedCheckpoint } from "../scripts/backup_r2/lib/retired_observation_checkpoint.mjs";
+import { finishRetiredCheckpoint, reconcileRetiredCheckpoint, validateRetiredCheckpointAdmission } from "../scripts/backup_r2/lib/retired_observation_checkpoint.mjs";
 import { pruneStaleParquetForUnit } from "../scripts/backup_r2/lib/stale_parquet_prune.mjs";
-import { observationMonthStateShardKey, stableJson, emptyHierarchicalStateRoot, emptyObservationMonthState,
-  buildHierarchicalInventoryRoot, buildObservationMonthInventoryShard, validateHierarchicalStateRoot } from "../scripts/backup_r2/lib/hierarchical_backup_v2.mjs";
+import { observationMonthStateShardKey, stableJson, emptyHierarchicalStateRoot, emptyObservationMonthState } from "../scripts/backup_r2/lib/hierarchical_backup_v2.mjs";
 import { observationPruneAuditMonthShardKey, emptyObservationPruneAuditMonthState } from "../scripts/backup_r2/lib/observation_prune_audit.mjs";
 import { parseLockedHistoryBackupArgs, runLockedHistoryBackup } from "../scripts/backup_r2/uk_aq_run_locked_history_backup.mjs";
-import { parseDropboxSyncArgs } from "../scripts/backup_r2/sync_history_to_dropbox.mjs";
 import { observationsGlobalOperationLockIdentity, OBSERVATIONS_GLOBAL_OPERATION_LOCK_ENV } from "../workers/shared/uk_aq_r2_history_writer.mjs";
 import { verifyBaseline } from "../scripts/operations/uk_aq_manage_observation_history_v3_publication.mjs";
 import {
@@ -75,7 +72,7 @@ const selectedAll = { connector_id: 7, all_dates: true, all_pollutants: true };
 async function fixture(t, { canonical = partitions, latest = canonical, extra = [] } = {}) {
   const archiveRoot = await mkdtemp(path.join(os.tmpdir(), "retirement-"));
   t.after(async () => rm(archiveRoot, { recursive: true, force: true }));
-  const journalDirectory = await realpath(await mkdtemp(path.join(os.tmpdir(), "retirement-journal-")));
+  const journalDirectory = await mkdtemp(path.join(os.tmpdir(), "retirement-journal-"));
   t.after(async () => rm(journalDirectory, { recursive: true, force: true }));
   const objects = new Map(), writes = [], controlTransitions = [], reads = [];
   const hooks = {};
@@ -814,12 +811,7 @@ for (const allPollutants of [false, true]) {
     next.setMirror(extraParquet, Buffer.from("unexpected orphan after receipt"));
     await assert.rejects(verifyMirrorBeforeBackup(reviewed.report, next.mirror), /Unexpected destination payload before backup/);
     next.mirrorObjects.delete(extraParquet);
-    await assert.rejects(verifyMirrorBeforeBackup(reviewed.report, { ...next.mirror, continuationReady: true }),
-      /retained destination manifest still references deferred Parquet/);
-    for (const entry of reviewed.report.successor_manifests.filter(item => item.key.startsWith(`${prefix}/day_utc=${otherDay}/`))) {
-      next.setMirror(entry.key, next.objects.get(entry.key).body);
-    }
-    await verifyMirrorBeforeBackup(reviewed.report, { ...next.mirror, continuationReady: true });
+    await verifyMirrorBeforeBackup(reviewed.report, next.mirror);
     assert.equal(next.actions.filter(action => action.startsWith("download:")).length, 0);
     assert.doesNotThrow(() => normalMirrorPrune(next, otherDay));
     assert.ok(next.mirrorObjects.has(partitions[3].canonical_pollutant_manifest.key));
@@ -851,21 +843,14 @@ test("mirror convergence recovers partial exact cleanup and converges absent day
   const plan = await readMirrorReceipt(result.journal_path, recovered.approvedSha256);
   assert.ok(!plan.deletes.some(entry => entry.key === first));
   assert.ok(plan.settled_quarantine.some(entry => entry.key === first));
-  for (const day of plan.units.days) {
-    const base = `${prefix}/day_utc=${day}`;
-    const deferred = plan.deferred.filter(entry => entry.key.startsWith(`${base}/`));
-    assert.deepEqual(f.mirror.list(base).map(row => `${base}/${row.Path}`).sort(), deferred.map(entry => entry.key).sort());
-    // The continuation retires this independently preserved subtree before the checkpoint owner runs.
-    for (const entry of deferred) f.mirror.remove(entry.key);
-    assert.deepEqual(f.mirror.list(base), []);
-  }
+  for (const day of plan.units.days) assert.deepEqual(f.mirror.list(`${prefix}/day_utc=${day}`), []);
   normalMirrorPrune(f, otherDay);
   const stateRoot = JSON.parse(f.mirror.read(mirrorCheckpointKey));
   const currentRoot = JSON.parse(f.objects.get(rootKey).body);
   const yearManifests = currentRoot.children.map(ref => ({ ...ref, monthRefs: JSON.parse(f.objects.get(ref.manifest_key).body).children }));
   const inventory = { observations: { source_root_hash: currentRoot.content_hash, years: yearManifests.map(ref => ({ year: String(ref.year), months: ref.monthRefs })) },
     global_units: { observations_timeseries_latest: { sha256: hash(f.objects.get(latestKey).body) } } };
-  const retirement = await validateRetiredCheckpointAdmission({ plan, inventory, stateRoot, checkpointSha256: hash(checkpointBefore),
+  const retirement = validateRetiredCheckpointAdmission({ plan, inventory, stateRoot, checkpointSha256: hash(checkpointBefore),
     loadMonth: month => { const { content_hash, children } = JSON.parse(f.objects.get(month.manifest_key).body);
       return { source_month_hash: content_hash, days: children }; } });
   const order = [];
@@ -908,7 +893,7 @@ test("mirror convergence blocks changed source, contradictory archive and unappr
   assert.deepEqual(f.actions, []);
 });
 
-test("mirror convergence removes an absent day's checkpoint and audit entries from a retained month", async () => {
+test("mirror convergence removes an absent day's checkpoint and audit entries from a retained month", () => {
   const statePrefix = generation.backup_state_prefix;
   const monthKey = observationMonthStateShardKey(statePrefix, "2026", "03");
   const auditKey = observationPruneAuditMonthShardKey("2026", "03");
@@ -928,10 +913,10 @@ test("mirror convergence removes an absent day's checkpoint and audit entries fr
     global_units: { observations_timeseries_latest: { sha256: latestHash } } };
   const admit = days => validateRetiredCheckpointAdmission({ plan, stateRoot, inventory, checkpointSha256: "old",
     loadMonth: () => ({ source_month_hash: monthHash, days }) });
-  await assert.rejects(admit([removed, kept]), /Retired day remains in inventory/);
+  assert.throws(() => admit([removed, kept]), /Retired day remains in inventory/);
   const objects = new Map([[monthKey, state], [auditKey, audit]]);
   const writes = [];
-  reconcileRetiredCheckpoint({ retirement: await admit([kept]), stateRoot, stateRootPrefix: statePrefix, read: key => objects.get(key),
+  reconcileRetiredCheckpoint({ retirement: admit([kept]), stateRoot, stateRootPrefix: statePrefix, read: key => objects.get(key),
     write(key, payload) { writes.push(key); objects.set(key, payload); return { hash: hash(stableJson(payload)) }; } });
   assert.deepEqual(writes, [monthKey, auditKey]);
   assert.deepEqual(objects.get(monthKey).days, [kept]);
@@ -942,211 +927,22 @@ test("mirror convergence removes an absent day's checkpoint and audit entries fr
 
 
 test("mirror convergence receipt reaches only the regular locked backup checkpoint owner", () => {
-  const args = ["--source-root", "uk_aq_r2:fixture", "--dest-root", "uk_aq_dropbox:fixture/mirror",
+  const args = ["--source-root", "fixture:source", "--dest-root", "fixture:mirror",
     "--inventory-report-out", "/fixture/inventory.json", "--backup-report-out", "/fixture/backup.json"];
   const approved = "a".repeat(64);
-  const receipt = ["--retirement-mirror-journal", "/fixture/mirror.jsonl", "--retirement-mirror-sha256", approved, "--retirement-mirror-journal-sha256", "c".repeat(64)];
+  const receipt = ["--retirement-mirror-journal", "/fixture/mirror.jsonl", "--retirement-mirror-sha256", approved];
   assert.throws(() => parseLockedHistoryBackupArgs([...args, ...receipt, "--force-prune-recheck"]), /full normal backup/);
   assert.throws(() => parseLockedHistoryBackupArgs([...args, ...receipt, "--max-days-per-run", "1"]), /full normal backup/);
   const identity = observationsGlobalOperationLockIdentity();
   const keys = OBSERVATIONS_GLOBAL_OPERATION_LOCK_ENV;
-  const env = { UK_AQ_R2_HISTORY_VERSION: "v3", UK_AQ_DROPBOX_ROOT: "fixture", UK_AQ_R2_HISTORY_DROPBOX_DIR: "mirror",
-    [keys.held]: "true",
+  const env = { UK_AQ_R2_HISTORY_VERSION: "v3", [keys.held]: "true",
     [keys.owner]: "r2_history_dropbox_backup", [keys.runId]: "fixture-mirror",
     [keys.logicalIdentity]: identity.logical_identity, [keys.classId]: String(identity.class_id), [keys.objectId]: String(identity.object_id),
     [keys.nonce]: "fixture-mirror-lock", [keys.acquired]: "true", [keys.waitMs]: "0", [keys.outcome]: "held" };
-  const continuation = ["--retirement-continuation-receipt", "/fixture/continuation.json",
-    "--retirement-continuation-sha256", "b".repeat(64)];
-  const invoke = (options, pack = false) => {
-    const calls = [];
-    const packArgs = pack ? ["--timeseries-binding-backup-mode", "pack", "--allow-experimental-pack-only"] : [];
-    const result = runLockedHistoryBackup({ args: parseLockedHistoryBackupArgs([...args, ...packArgs, ...options], env), env,
-      run: (_cmd, argv, childOptions) => {
-        assert.equal(childOptions.env[keys.owner], "r2_history_dropbox_backup");
-        assert.equal(childOptions.env[keys.nonce], env[keys.nonce]);
-        calls.push(argv);
-        return { status: 0 };
-      }, log() {} });
-    assert.equal(calls.length, pack ? 3 : 2);
-    if (pack) assert.ok(calls[0][0].endsWith("publish_timeseries_binding_backup_packs.mjs"));
-    assert.ok(calls.at(-2)[0].endsWith("build_backup_inventory.mjs"));
-    assert.ok(calls.at(-1)[0].endsWith("sync_history_to_dropbox.mjs"));
-    for (const earlier of calls.slice(0, -1)) {
-      assert.ok(!earlier.includes(receipt[0]) && !earlier.includes(continuation[0]) && !earlier.includes("--no-prune-stale-parquet"));
-    }
-    const sync = calls.at(-1).slice(1);
-    return { result, sync, parsed: parseDropboxSyncArgs(sync, env) };
-  };
-  const ordinary = invoke([]);
-  assert.equal(ordinary.parsed.prune_stale_parquet, true);
-  assert.equal(ordinary.parsed.retirement_mirror_journal, undefined);
-  assert.equal(ordinary.parsed.retirement_continuation_receipt, undefined);
-  assert.equal(ordinary.parsed.max_days_per_run, 0);
-  assert.equal(ordinary.result.retirement_preparation, undefined);
-
-  const ordinaryPacked = invoke([], true);
-  assert.equal(ordinaryPacked.parsed.timeseries_binding_backup_mode, "pack");
-  assert.equal(ordinaryPacked.parsed.prune_stale_parquet, true);
-  assert.equal(ordinaryPacked.parsed.retirement_mirror_journal, undefined);
-
-  const publication = ["--retirement-checkpoint-evidence-out", "/fixture/checkpoint-evidence.json"];
-  const preparation = invoke([...receipt, ...publication, "--no-prune-stale-parquet"], true);
-  assert.equal(preparation.parsed.prune_stale_parquet, false);
-  assert.equal(preparation.parsed.retirement_mirror_journal, receipt[1]);
-  assert.equal(preparation.parsed.retirement_mirror_sha256, approved);
-  assert.equal(preparation.parsed.retirement_continuation_receipt, undefined);
-  assert.equal(preparation.result.retirement_preparation, true);
-  assert.equal(preparation.result.complete, false);
-
-  const final = invoke([...receipt, ...publication, ...continuation], true);
-  assert.equal(final.parsed.prune_stale_parquet, true);
-  assert.equal(final.parsed.retirement_mirror_journal, receipt[1]);
-  assert.equal(final.parsed.retirement_mirror_sha256, approved);
-  assert.equal(final.parsed.retirement_continuation_receipt, continuation[1]);
-  assert.equal(final.parsed.retirement_continuation_sha256, continuation[3]);
-  assert.equal(final.result.retirement_preparation, undefined);
-  assert.equal(final.result.observations_global_operation_lock.run_id, env[keys.runId]);
-
-  assert.throws(() => parseLockedHistoryBackupArgs([...args, ...receipt, ...continuation.slice(0, -1), "invalid"], env), /linked receipts/);
-  assert.throws(() => parseDropboxSyncArgs(final.sync.map(value => value === continuation[3] ? "invalid" : value), env), /completed journal/);
-  assert.throws(() => parseDropboxSyncArgs([...ordinary.sync, "--retirement-continuation-receipt", "--no-prune-stale-parquet"], env), /requires a value/);
-  assert.throws(() => parseLockedHistoryBackupArgs([...args, ...receipt, "--generation", "v2"], env), /requires generation v3/);
-  let spawned = false;
-  assert.throws(() => runLockedHistoryBackup({ args: parseLockedHistoryBackupArgs([...args, ...receipt, ...publication, ...continuation], env),
-    env: { ...env, UK_AQ_R2_HISTORY_VERSION: "v2" }, run() { spawned = true; return { status: 0 }; }, log() {} }), /requires generation v3/);
-  assert.equal(spawned, false);
-});
-
-test("schema v4 continuation plans, applies, verifies and reauthenticates a prepared fixture", async t => {
-  const f = await mirrorFixture(t, { connector_id: 7, start_day: otherDay, end_day: otherDay, pollutants: ["pm25"] });
-  // An in-memory provider retaining empty directories after exact-file cleanup.
-  const directories = ancestorFolders([...f.mirrorObjects.keys()]);
-  const directoryRow = key => ({ key, id: "id:" + hash(key), size: 0, type: "directory" });
-  const fileRow = key => {
-    const stat = f.mirror.stat(key);
-    return stat && { key, id: "id:" + hash(key), rev: hash(f.mirrorObjects.get(key)).slice(0, 12), size: stat.Size, hash: stat.Hashes.dropbox };
-  };
-  let rootId = "id:fixture-provider";
-  let folderDeletes = 0;
-  const api = {
-    rootIdentity: async () => ({ folder_id: rootId }),
-    head: async key => fileRow(key),
-    read: async key => f.mirror.read(key),
-    lookupFolder: async key => directories.has(key) ? directoryRow(key) : null,
-    async inventoryFolder(base) {
-      if (!directories.has(base)) return null;
-      return { root: directoryRow(base), entries: [
-        ...[...directories].filter(key => key.startsWith(base + "/")).map(directoryRow),
-        ...[...f.mirrorObjects.keys()].filter(key => key.startsWith(base + "/")).map(fileRow),
-      ] };
-    },
-    async deleteFolder(folder) {
-      folderDeletes++;
-      for (const key of [...directories]) if (key === folder.key || key.startsWith(folder.key + "/")) directories.delete(key);
-      for (const key of [...f.mirrorObjects.keys()]) if (key.startsWith(folder.key + "/")) f.mirrorObjects.delete(key);
-      return folder;
-    },
-  };
-  f.mirror.api = api;
-  const original = await f.makePlan();
-  const cleaned = await f.applyPlan(original);
-  const mirrorJournalPath = cleaned.journal_path;
-  const mirrorJournalSha256 = hash(await readFile(mirrorJournalPath));
-  const directory = path.dirname(mirrorJournalPath);
-  for (const item of original.report.successor_manifests) f.setMirror(item.key, f.objects.get(item.key).body);
-
-  const inventoryPrefix = generation.backup_inventory_prefix;
-  const currentRoot = JSON.parse(f.objects.get(rootKey).body);
-  const years = currentRoot.children.map(year => ({ ...year, months: JSON.parse(f.objects.get(year.manifest_key).body).children.map(month => {
-    const manifest = JSON.parse(f.objects.get(month.manifest_key).body);
-    const inventory_shard_key = `${inventoryPrefix}/observations/${year.year}-${month.month}.json`;
-    const shard = buildObservationMonthInventoryShard({ observationsPrefix: prefix, year: String(year.year),
-      month: month.month, sourceMonthManifestKey: month.manifest_key, sourceMonthHash: month.content_hash,
-      days: manifest.children.map(day => ({ ...day, manifest_file_hash: hash(f.objects.get(day.manifest_key).body),
-        manifest_size: f.objects.get(day.manifest_key).body.length })) });
-    f.set(inventory_shard_key, stableJson(shard));
-    return { ...month, inventory_shard_key };
-  }) }));
-  const inventory = { ...buildHierarchicalInventoryRoot({ observationsRootManifestKey: rootKey, observationsRootHash: currentRoot.content_hash,
-    years, runManifestInventoryShardKey: inventoryPrefix + "/run.json", runManifestInventoryShardHash: "a".repeat(64),
-    runManifestUnitCount: 0, latestTimeseries: { relative_path: latestKey, sha256: hash(f.objects.get(latestKey).body),
-      byte_size: f.objects.get(latestKey).body.length } }),
-    observation_generation: generation.version, core: { source_prefix: generation.core_prefix, inventory_shard_key: inventoryPrefix + "/core.json" },
-    timeseries_binding: { source_manifest_root_key: generation.timeseries_binding_index_prefix + "/_manifests/root.json",
-      inventory_root_key: inventoryPrefix + "/binding.json", ranges: [] } };
-  f.set(inventoryPrefix + "/root.json", stableJson(inventory));
-  const checkpointText = f.mirror.read(mirrorCheckpointKey);
-  const checkpointState = JSON.parse(checkpointText);
-  const mirrorEnvelope = JSON.parse((await readFile(mirrorJournalPath, "utf8")).split("\n")[0]);
-  const mirrorOperation = { journal_path: mirrorJournalPath, journal_sha256: mirrorJournalSha256,
-    approved_sha256: original.approvedSha256, plan_sha256: original.approvedSha256, operation: mirrorEnvelope.original_operation };
-  const preparationEvidence = writeRetirementCheckpointEvidence(path.join(directory, "prepared.json"), {
-    kind: "retirement_checkpoint_publication", schema_version: 1, phase: "preparation", original_mirror: mirrorOperation,
-    r2_retirement_evidence: { input: original.report.input, chain: original.report.chain },
-    target: original.report.target, source: original.report.source, destination: original.report.destination,
-    destination_root_id: rootId, generation: "v3", operation: { owner: "r2_history_dropbox_backup", run_id: "fixture-prep",
-      logical_identity: "fixture-lock", acquired: true, outcome: "held" },
-    predecessor_checkpoint_sha256: original.report.predecessor.checkpoint_sha256,
-    input_checkpoint_sha256: hash(checkpointText), checkpoint_sha256: hash(checkpointText), checkpoint_state: checkpointState,
-    protected_checkpoint_sha256: protectedCheckpoint(validateHierarchicalStateRoot(checkpointState, generation.backup_state_prefix, generation)),
-    inventory_sha256: hash(stableJson(inventory)), cleanup: null, previous_preparation: null,
-  });
-  // Count exact checkpoint child reads at the public PLAN boundary.
-  const shardReads = [];
-  const readMirror = f.mirror.read;
-  f.mirror.read = key => { if (key.startsWith(generation.backup_state_prefix + "/") && key !== mirrorCheckpointKey) shardReads.push(key); return readMirror(key); };
-  const args = { origin: f.origin, mirror: f.mirror, api, mirrorJournalPath,
-    mirrorApprovedSha256: original.approvedSha256, mirrorJournalSha256, diagnostics: { dropbox_requests: 0 } };
-  const fast = await planMirrorContinuation(args);
-  const unaffected = checkpointState.observations.years.find(year => year.year === "2025").months[0].state_shard_key;
-  assert.ok(shardReads.length > 0);
-  assert.ok(!shardReads.includes(unaffected));
-  shardReads.length = 0;
-  const planned = await planMirrorContinuation({ ...args, preparationEvidence });
-  assert.ok(shardReads.includes(unaffected));
-  const envelope = { report: planned.report, approvedSha256: planned.approvedSha256 };
-  assert.equal(envelope.report.schema_version, 4);
-  assert.deepEqual(envelope.report.preparation_evidence, preparationEvidence);
-  assert.ok(envelope.report.folders.length > 0);
-  assert.ok(envelope.report.inventories[envelope.report.folders[0].root.key]);
-  assert.notEqual(fast.approvedSha256, planned.approvedSha256);
-  const planPath = path.join(directory, "continuation-plan.json");
-  await writeFile(planPath, JSON.stringify(envelope));
-  const operation = { owner: "observation_retirement_mirror_continuation", run_id: "fixture-apply", lock: { backend_pid: 42 } };
-  const applied = await applyMirrorContinuation({ ...args, envelope, approvedSha256: envelope.approvedSha256,
-    executionApproval: "fixture reviewed", journalDirectory: directory, operation, planPath });
-  assert.ok(applied.ok);
-  assert.equal(folderDeletes, envelope.report.folders.length);
-  const verifiedArgs = { ...args, envelope, approvedSha256: envelope.approvedSha256, journalPath: applied.journal_path, planPath,
-    operation: { ...operation, run_id: "fixture-recover" }, verificationOperation: { ...operation, run_id: "fixture-verify" },
-    outputDirectory: directory, saveJson: async (dir, filename, content) => {
-      const target = path.join(dir, filename); await writeFile(target, JSON.stringify(content), { flag: "wx" }); return target;
-    } };
-  const verified = await verifyMirrorContinuation(verifiedArgs);
-  const receipt = await readMirrorContinuationReceipt(verified.receipt_path, verified.approvedSha256, {
-    mirrorPlan: original.report, mirrorJournalPath, mirrorJournalSha256 });
-  assert.deepEqual(receipt.plan.preparation_evidence, preparationEvidence);
-  assert.equal(receipt.report.verified_absent_files, envelope.report.deferred_files);
-  for (const folder of envelope.report.folders) assert.equal(receipt.cleanupInventories[folder.root.key], null);
-  assert.ok((await recoverMirrorContinuation(verifiedArgs)).already_completed);
-  const inconsistent = { ...verified.report, preparation_evidence: { ...preparationEvidence, sha256: "0".repeat(64) } };
-  const inconsistentPath = path.join(directory, "contradictory-receipt.json");
-  const inconsistentDigest = hash(JSON.stringify(inconsistent));
-  await writeFile(inconsistentPath, JSON.stringify({ report: inconsistent, approvedSha256: inconsistentDigest }));
-  await assert.rejects(readMirrorContinuationReceipt(inconsistentPath, inconsistentDigest), /does not authenticate/);
-  await assert.rejects(readMirrorContinuationReceipt(verified.receipt_path, verified.approvedSha256, {
-    mirrorJournalSha256: "0".repeat(64) }), /different original mirror journal digest/);
-  rootId = "id:changed-provider";
-  await assert.rejects(verifyMirrorContinuation(verifiedArgs), /provider root identity changed/);
-  await assert.rejects(recoverMirrorContinuation(verifiedArgs), /provider root identity changed/);
-  rootId = "id:fixture-provider";
-  f.setMirror(mirrorCheckpointKey, Buffer.from(checkpointText + " "));
-  await assert.rejects(verifyMirrorContinuation(verifiedArgs), /checkpoint publication evidence differs/i);
-  await assert.rejects(recoverMirrorContinuation(verifiedArgs), /checkpoint publication evidence differs/i);
-  f.setMirror(mirrorCheckpointKey, Buffer.from(checkpointText));
-  const folder = envelope.report.folders[0].root.key;
-  directories.add(folder);
-  await assert.rejects(verifyMirrorContinuation(verifiedArgs), /unexpected or changed Dropbox inventory/i);
-  await assert.rejects(recoverMirrorContinuation(verifiedArgs), /unexpected or changed Dropbox inventory/i);
-  assert.equal(folderDeletes, envelope.report.folders.length);
+  const calls = [];
+  runLockedHistoryBackup({ args: parseLockedHistoryBackupArgs([...args, ...receipt]), env,
+    run: (_cmd, argv) => { calls.push(argv); return { status: 0 }; }, log() {} });
+  const sync = calls.find(argv => argv[0].endsWith("sync_history_to_dropbox.mjs"));
+  assert.deepEqual(sync.slice(sync.indexOf(receipt[0]), sync.indexOf(receipt[0]) + receipt.length), receipt);
+  assert.equal(calls.filter(argv => argv.includes(receipt[0])).length, 1);
 });

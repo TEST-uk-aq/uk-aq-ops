@@ -84,7 +84,7 @@ function addManifestParquetReference(references, rawPath, context) {
   references.set(relPath, manifests);
 }
 
-export function collectManifestParquetReferences(manifests, unitRelativePath) {
+function collectManifestParquetReferences(manifests, unitRelativePath) {
   const references = new Map();
   for (const entry of manifests) {
     const manifestRelativePath = normalizePosixRelativePath(

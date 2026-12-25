@@ -93,25 +93,6 @@ function dropboxHash(body) {
   return result.digest("hex");
 }
 
-export function validateDropboxDeleteBatchOutcomes(value, rows, identity) {
-  requireThat(value?.[".tag"] === "complete" && Array.isArray(value.entries) &&
-    value.entries.length === rows.length, "Dropbox batch job did not account for all scheduled files");
-  return value.entries.map((entry, index) => {
-    const row = rows[index];
-    if (entry?.[".tag"] === "failure") {
-      requireThat(typeof entry.failure?.[".tag"] === "string", "Dropbox returned malformed failure evidence");
-      return { status: "failed", code: entry.failure[".tag"] };
-    }
-    requireThat(entry?.[".tag"] === "success", "Dropbox returned an unknown deletion result");
-    // Dropbox returns batch outcomes in request order; success metadata also
-    // carries the exact path and provider identity for an independent check.
-    const removed = identity(entry.metadata, row.key);
-    requireThat(removed.key === row.key && removed.id === row.id && removed.rev === row.rev && removed.size === row.size &&
-      removed.hash === row.hash, `Dropbox deletion acknowledgement changed identity: ${row.key}`);
-    return { status: "deleted" };
-  });
-}
-
 async function responseBody(response, limit) {
   requireThat(response.body, "Dropbox response body is missing");
   const reader = response.body.getReader();
@@ -141,11 +122,10 @@ export function dropboxTransport(destination, env, lock, progress) {
   const root = "/" + destination.slice(destination.indexOf(":") + 1);
   const prefix = root.toLowerCase() + "/";
   let token, expiresAt;
-  const request = async (url, options, consume, dispatch = false, operationSignal = lock.signal) => {
-    if (lock.requireLiveOwnership) await lock.assertOwned();
+  const request = async (url, options, consume, dispatch = false) => {
     lock.assertHeld();
     progress.dropbox_requests++;
-    const signal = AbortSignal.any([operationSignal, AbortSignal.timeout(45_000)]);
+    const signal = AbortSignal.any([lock.signal, AbortSignal.timeout(45_000)]);
     const response = await fetch(url, { method: "POST", redirect: "error", signal, ...options });
     const result = await consume(response);
     if (!dispatch) lock.assertHeld();
@@ -153,7 +133,7 @@ export function dropboxTransport(destination, env, lock, progress) {
   };
   const json = async (response, limit = 16 * 1024 * 1024) =>
     JSON.parse((await responseBody(response, limit)).toString("utf8"));
-  const access = async (operationSignal = lock.signal) => {
+  const access = async () => {
     if (token && Date.now() < expiresAt) return token;
     const value = await request("https://api.dropbox.com/oauth2/token", {
       headers: { authorization: "Basic " + Buffer.from(app + ":" + secret).toString("base64") },
@@ -162,16 +142,16 @@ export function dropboxTransport(destination, env, lock, progress) {
       if (response.ok) return json(response, 64 * 1024);
       await response.body?.cancel();
       throw new Error(`Dropbox OAuth failed (HTTP ${response.status})`);
-    }, false, operationSignal);
+    });
     requireThat(typeof value.access_token === "string" && value.access_token && Number.isFinite(value.expires_in) &&
       value.expires_in > 0, "Dropbox returned an invalid access token response");
     token = value.access_token;
     expiresAt = Date.now() + Math.max(1000, (value.expires_in - 60) * 1000);
     return token;
   };
-  const rpc = async (route, params, { allowMissing = false, dispatch = false, signal = lock.signal } = {}) => {
+  const rpc = async (route, params, { allowMissing = false, dispatch = false } = {}) => {
     for (let attempt = 1; ; attempt++) {
-      const bearer = await access(signal);
+      const bearer = await access();
       const result = await request("https://api.dropboxapi.com/2/" + route, {
         headers: { authorization: "Bearer " + bearer, "content-type": "application/json" },
         body: JSON.stringify(params),
@@ -181,7 +161,7 @@ export function dropboxTransport(destination, env, lock, progress) {
         const retryAfter = Number(response.headers.get("retry-after"));
         await response.body?.cancel();
         return { status, retryAfter };
-      }, dispatch, signal);
+      }, dispatch);
       if (result.status === 200) {
         requireThat(result.value && typeof result.value === "object" && !Array.isArray(result.value),
           `Dropbox ${route} returned a non-object response`);
@@ -194,7 +174,7 @@ export function dropboxTransport(destination, env, lock, progress) {
       }
       if (!dispatch && attempt <= 3 && [401, 429, 500, 502, 503, 504].includes(result.status)) {
         if (result.status === 401) token = null;
-        await pause(Math.min(30, Math.max(1, result.retryAfter || attempt)) * 1000, undefined, { signal });
+        await pause(Math.min(30, Math.max(1, result.retryAfter || attempt)) * 1000, undefined, { signal: lock.signal });
         continue;
       }
       throw new Error(`Dropbox ${route} failed (HTTP ${result.status})`);
@@ -239,7 +219,7 @@ export function dropboxTransport(destination, env, lock, progress) {
     });
   };
 
-  const listAt = async function* (base, recursiveFolderId = null, includeProtected = false) {
+  const listAt = async function* (base, recursiveFolderId = null) {
     const recursive = recursiveFolderId !== null;
     const folderPath = prefix + base;
     const expectedPrefix = folderPath + "/";
@@ -275,7 +255,7 @@ export function dropboxTransport(destination, env, lock, progress) {
         if (!recursive && pathLower.slice(expectedPrefix.length).includes("/")) {
           rejectEntry(entry, key, "path is not a direct child of the requested folder");
         }
-        if (!includeProtected && protectedPackPath(key)) continue;
+        if (protectedPackPath(key)) continue;
         if (entry[".tag"] === "file") yield identity(entry);
         else if (entry[".tag"] === "folder") yield folderIdentity(entry);
         else rejectEntry(entry, key, "entry tag is neither file nor folder");
@@ -285,46 +265,29 @@ export function dropboxTransport(destination, env, lock, progress) {
       page = await rpc("files/list_folder/continue", { cursor });
     }
   };
-  const deleteOutcomes = (value, rows) => validateDropboxDeleteBatchOutcomes(value, rows, identity);
+  const deleteOutcomes = (value, rows) => {
+    requireThat(value?.[".tag"] === "complete" && Array.isArray(value.entries) &&
+      value.entries.length === rows.length, "Dropbox batch job did not account for all scheduled files");
+    return value.entries.map((entry, index) => {
+      const row = rows[index];
+      if (entry?.[".tag"] === "failure") {
+        requireThat(typeof entry.failure?.[".tag"] === "string", "Dropbox returned malformed failure evidence");
+        return { status: "failed", code: entry.failure[".tag"] };
+      }
+      requireThat(entry?.[".tag"] === "success", "Dropbox returned an unknown deletion result");
+      // Dropbox inlines the success payload alongside the entry's union tag.
+      const removed = identity(entry.metadata, row.key);
+      requireThat(removed.id === row.id && removed.rev === row.rev && removed.size === row.size &&
+        removed.hash === row.hash, `Dropbox deletion acknowledgement changed identity: ${row.key}`);
+      return { status: "deleted" };
+    });
+  };
   return {
     async rootIdentity() {
       const folder = await rpc("files/get_metadata", { path: root });
       requireThat(folder?.[".tag"] === "folder" && folder.path_lower === root.toLowerCase() &&
         typeof folder.id === "string" && folder.id.startsWith("id:"), "Invalid configured Dropbox mirror folder");
       return { root: destination, folder_id: folder.id };
-    },
-    async lookupFolder(key) {
-      requireThat(safeKey(key) && key === key.toLowerCase(), "Invalid Dropbox folder key");
-      await lock.assertOwned();
-      const folder = await rpc("files/get_metadata", { path: root + "/" + key }, { allowMissing: true });
-      return folder === null ? null : folderIdentity(folder, key);
-    },
-    async inventoryFolder(key, expectedFolderId = null) {
-      const folder = await this.lookupFolder(key);
-      if (!folder) return null;
-      if (expectedFolderId !== null) requireThat(folder.id === expectedFolderId, `Dropbox folder identity changed: ${key}`);
-      const entries = [];
-      for await (const entry of listAt(key, folder.id, true)) entries.push(entry);
-      return { root: folder, entries };
-    },
-    // Direct child folders only, to record and re-check retained siblings.
-    async listChildFolders(key) {
-      if (!await this.lookupFolder(key)) return null;
-      const folders = [];
-      for await (const entry of listAt(key)) if (entry.type === "directory") folders.push(entry);
-      return folders;
-    },
-    async deleteFolder(reviewed) {
-      requireThat(reviewed && safeKey(reviewed.key) && reviewed.key === reviewed.key.toLowerCase() &&
-        typeof reviewed.id === "string" && reviewed.id.startsWith("id:"), "Invalid reviewed Dropbox folder identity");
-      await lock.assertOwned();
-      const current = await this.lookupFolder(reviewed.key);
-      requireThat(current && current.id === reviewed.id, `Dropbox folder changed or disappeared before deletion: ${reviewed.key}`);
-      const removed = await rpc("files/delete_v2", { path: reviewed.id }, { dispatch: true });
-      lock.assertHeld();
-      const deleted = folderIdentity(removed.metadata, reviewed.key);
-      requireThat(deleted.id === reviewed.id, `Dropbox folder deletion acknowledgement changed identity: ${reviewed.key}`);
-      return deleted;
     },
     async *list(scope) {
       const shared = scope.name === "binding_packs";
@@ -350,33 +313,11 @@ export function dropboxTransport(destination, env, lock, progress) {
     read,
     async poll(job, rows) {
       const deadline = performance.now() + 15 * 60_000;
-      const jobSignal = AbortSignal.any([lock.signal, AbortSignal.timeout(15 * 60_000)]);
       do {
         await lock.assertOwned();
-        let value;
-        try { value = await rpc("files/delete_batch/check", { async_job_id: job }, { signal: jobSignal }); }
-        catch (error) {
-          if (jobSignal.aborted && !lock.signal.aborted) {
-            throw Object.assign(new Error("Dropbox delete batch polling reached its 15-minute bound; recover through the recorded job ID"),
-              { code: "DROPBOX_JOB_PENDING_TIMEOUT", cause: error });
-          }
-          throw error;
-        }
-        if (performance.now() > deadline) throw Object.assign(
-          new Error("Dropbox delete batch polling reached its 15-minute bound; recover through the recorded job ID"),
-          { code: "DROPBOX_JOB_PENDING_TIMEOUT" });
+        const value = await rpc("files/delete_batch/check", { async_job_id: job });
         if (value?.[".tag"] === "in_progress") {
-          const remaining = deadline - performance.now();
-          if (remaining <= 0) throw Object.assign(new Error("Dropbox delete batch is still pending; recover through the recorded job ID"),
-            { code: "DROPBOX_JOB_PENDING_TIMEOUT" });
-          try { await pause(Math.min(5000, remaining), undefined, { signal: jobSignal }); }
-          catch (error) {
-            if (jobSignal.aborted && !lock.signal.aborted) {
-              throw Object.assign(new Error("Dropbox delete batch polling reached its 15-minute bound; recover through the recorded job ID"),
-                { code: "DROPBOX_JOB_PENDING_TIMEOUT", cause: error });
-            }
-            throw error;
-          }
+          await pause(5000, undefined, { signal: lock.signal });
           continue;
         }
         if (value?.[".tag"] === "failed") {

@@ -103,7 +103,6 @@ export function createPruneOriginalOperation({ channel = process, runId, nonce, 
           sequence, challenge, stage }, () => fail('IPC send failed'));
       });
       if (failure) throw failure;
-      return sessionPid;
     },
     close() {
       fail('operation ended'); channel.off('message', receive); channel.off('disconnect', disconnect);

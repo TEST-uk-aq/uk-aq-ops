@@ -168,12 +168,8 @@ export function startProgress(diagnostics, mode) {
 }
 
 export function createOrigin(r2, tracking, target, lock, diagnostics, mode, progress) {
-  const assertLive = async () => {
-    if (lock.requireLiveOwnership) await lock.assertOwned();
-    else lock.assertHeld();
-  };
   const get = async key => {
-    await assertLive();
+    lock.assertHeld();
     diagnostics.r2_get_requests++;
     const result = await r2GetObjectBounded({
       r2, key, max_bytes: 64 * 1024 * 1024, signal: lock.signal, accept_encoding_identity: true,
@@ -185,18 +181,18 @@ export function createOrigin(r2, tracking, target, lock, diagnostics, mode, prog
   return {
     get, target, tracking, diagnostics, progress, assertOwned: () => lock.assertOwned(),
     async head(key) {
-      await assertLive();
+      lock.assertHeld();
       diagnostics.r2_head_requests++;
       return r2HeadObject({ r2, key, accept_encoding_identity: true, assertHeld: lock.assertHeld });
     },
     ...(mode === "apply" ? {
       async putConditional(request) {
-        await assertLive();
+        lock.assertHeld();
         diagnostics.r2_put_requests++;
         return await r2PutObjectConditional({ ...request, r2 });
       },
       async deleteObjects(keys) {
-        await assertLive();
+        lock.assertHeld();
         diagnostics.r2_delete_requests++;
         diagnostics.r2_delete_keys += keys.length;
         return await r2DeleteObjects({ r2, keys, assertHeld: lock.assertHeld, max_attempts: 1 });
