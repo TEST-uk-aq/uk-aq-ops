@@ -838,18 +838,7 @@ function normalizeDropCandidate(row) {
 }
 
 function parseDayHasRowsRow(row) {
-  const value = row?.has_rows;
-  if (typeof value === "boolean") {
-    return value;
-  }
-  if (typeof value === "string") {
-    const normalized = value.trim().toLowerCase();
-    return ["true", "t", "1", "yes", "y"].includes(normalized);
-  }
-  if (typeof value === "number") {
-    return Number.isFinite(value) && value > 0;
-  }
-  return false;
+  return typeof row?.has_rows === "boolean" ? row.has_rows : null;
 }
 
 async function checkDayHasRows(observsClient, dayUtc) {
@@ -893,7 +882,7 @@ async function checkDayHasRows(observsClient, dayUtc) {
       const bucketCount = Array.isArray(fingerprintRows) ? fingerprintRows.length : 0;
       return {
         checked: true,
-        has_rows: bucketCount > 0,
+        has_rows: bucketCount > 0 ? true : null,
         method: "hourly_fingerprint_fallback",
         fallback_bucket_count: bucketCount,
         fallback_reason: "day_has_rows_function_missing_in_schema_cache",
