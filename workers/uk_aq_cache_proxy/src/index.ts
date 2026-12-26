@@ -112,6 +112,7 @@ type AccessTokenPayload = {
 
 type TurnstileVerifyResponse = {
   success?: boolean;
+  hostname?: string;
   "error-codes"?: string[];
 };
 
@@ -2558,13 +2559,30 @@ async function signHmac(data: string, secret: string): Promise<string> {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
+// Turnstile reports the hostname of the page that solved the challenge. Legitimate
+// pages are exactly the deployment-configured browser origins, so reuse that list.
+// A "*" entry only widens CORS; it never matches a hostname here.
+function resolveTurnstileHostnames(allowedOrigins: Set<string>): Set<string> {
+  const hostnames = new Set<string>();
+  for (const origin of allowedOrigins) {
+    if (URL.canParse(origin)) {
+      hostnames.add(new URL(origin).hostname);
+    }
+  }
+  return hostnames;
+}
+
 async function verifyTurnstileToken(
   turnstileSecret: string,
   token: string,
   remoteIp: string | null,
+  allowedHostnames: Set<string>,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   if (!turnstileSecret) {
     return { ok: false, reason: "missing_turnstile_secret" };
+  }
+  if (allowedHostnames.size === 0) {
+    return { ok: false, reason: "missing_turnstile_hostnames" };
   }
   if (!token) {
     return { ok: false, reason: "turnstile_token_required" };
@@ -2600,6 +2618,9 @@ async function verifyTurnstileToken(
   if (payload.success !== true) {
     const codes = Array.isArray(payload["error-codes"]) ? payload["error-codes"].join(",") : "";
     return { ok: false, reason: codes ? `turnstile_failed:${codes}` : "turnstile_failed" };
+  }
+  if (typeof payload.hostname !== "string" || !allowedHostnames.has(payload.hostname.toLowerCase())) {
+    return { ok: false, reason: "turnstile_hostname_not_allowed" };
   }
   return { ok: true };
 }
@@ -2882,9 +2903,11 @@ export default {
         await readSecret(env.UK_AQ_TURNSTILE_SECRET_KEY),
         (request.headers.get(TURNSTILE_TOKEN_HEADER) ?? "").trim(),
         request.headers.get("CF-Connecting-IP"),
+        resolveTurnstileHostnames(allowedOrigins),
       );
       if (!turnstileCheck.ok) {
         const status = turnstileCheck.reason === "missing_turnstile_secret"
+          || turnstileCheck.reason === "missing_turnstile_hostnames"
           ? 500
           : turnstileCheck.reason === "turnstile_token_required"
           ? 400
