@@ -2631,7 +2631,7 @@
       article.source_image_policy === "local_copy_permitted";
     const remotePreview = article.image_policy === "remote_preview" &&
       article.source_image_policy === "remote_preview";
-    const restricted = article.source_key === "the-guardian" || article.source_retired_at || article.admission_hold;
+    const restricted = article.source_retired_at || article.admission_hold;
     const manualSelectionAllowed = !restricted && (localCopy || remotePreview);
     const current = currentUrl
       ? `<a href="${esc(currentUrl)}" target="_blank" rel="noopener noreferrer">${esc(currentUrl)}</a>` : "No image URL selected.";
