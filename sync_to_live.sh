@@ -351,14 +351,19 @@ mark_failure() {
 # transfer. Keep rsync's checksum comparison and suppress only those lines.
 # All content, permission, ownership, deletion and error diagnostics remain.
 filter_rsync_timestamp_only_lines() {
-  local line item
+  local line item new=0 changed=0 deleted=0
   while IFS= read -r line || [[ -n "${line}" ]]; do
     item="${line%% *}"
     case "${item}" in
       .[fdLDS]..T....|.[fdLDS]..T......) continue ;;
+      '>f+'*) new=$((new + 1)) ;;
+      '>f'*) changed=$((changed + 1)) ;;
+      '*deleting'|deleting) deleted=$((deleted + 1)) ;;
     esac
     printf '%s\n' "${line}"
   done
+  printf '\n   FILE COUNT: %d to transfer (%d new, %d changed), %d deletions\n' \
+    "$((new + changed))" "${new}" "${changed}" "${deleted}"
 }
 
 website_was_selected() {
