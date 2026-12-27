@@ -297,6 +297,7 @@ COMMON_EXCLUDES=(
   --exclude='scripts/R2_v2_implementation/tmp_r2_manifest_rebuild_*/'
   --exclude='scripts/aqi_gaps/r2_aqi_gap_check_*/'
   --exclude='scripts/aqe/'
+  --exclude='scripts/uk-aq-overnight-bughunt/'
 
   # Legacy documentation is retained in TEST only.
   --exclude='system_docs_legacy/'
@@ -318,6 +319,7 @@ COMMON_EXCLUDES=(
   --exclude='Archive/'
   --exclude='plans/'
   --exclude='AGENTS.md'
+  --exclude='CLAUDE.md'
   --exclude='README_CROSS_REPO.md'
   --exclude='requirements-dev.txt'
   --exclude='uk_aq_copy_core_to_live*'
