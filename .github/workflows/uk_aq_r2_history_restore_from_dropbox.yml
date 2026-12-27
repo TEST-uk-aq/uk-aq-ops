@@ -3,30 +3,38 @@ name: UK AQ R2 History Restore From Dropbox
 on:
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: "Run without writing to R2"
+      mode:
+        description: "Dry-run plans only. Apply requires a stable backup and an isolated destination."
+        required: true
+        default: dry-run
+        type: choice
+        options:
+          - dry-run
+          - apply
+      restore_id:
+        description: "Isolated restore/<id> destination. Required for apply."
         required: false
-        default: true
-        type: boolean
+        default: ""
+        type: string
       day_utc:
-        description: "Optional single day filter (YYYY-MM-DD). Blank = all available days."
+        description: "Optional single day (YYYY-MM-DD). Leave blank for the selected whole domains."
         required: false
         default: ""
         type: string
       restore_observations:
-        description: "Restore observations domain"
-        required: false
-        default: true
-        type: boolean
-      restore_aqilevels:
-        description: "Restore aqilevels domain"
+        description: "Select the observations domain"
         required: false
         default: true
         type: boolean
       restore_core:
-        description: "Restore core metadata domain"
+        description: "Select the core domain"
         required: false
         default: true
+        type: boolean
+      restore_verification:
+        description: "Select the v3 verification domain. Requires a whole-domain restore."
+        required: false
+        default: false
         type: boolean
 
 permissions:
@@ -51,17 +59,18 @@ jobs:
       DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
       DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
 
-      UK_AQ_R2_HISTORY_AQILEVELS_PREFIX: ${{ vars.UK_AQ_R2_HISTORY_AQILEVELS_PREFIX || 'history/v1/aqilevels/hourly' }}
       UK_AQ_R2_HISTORY_VERSION: ${{ vars.UK_AQ_R2_HISTORY_VERSION || '' }}
       UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED: ${{ vars.UK_AQ_R2_HISTORY_V3_PUBLICATION_TRACKING_ENABLED || 'false' }}
-      UK_AQ_DROPBOX_ROOT: ${{ vars.UK_AQ_DROPBOX_ROOT || 'TEST' }}
-      UK_AQ_R2_HISTORY_DROPBOX_DIR: ${{ vars.UK_AQ_R2_HISTORY_DROPBOX_DIR || 'R2_history_backup' }}
+      UK_AQ_DROPBOX_ROOT: ${{ vars.UK_AQ_DROPBOX_ROOT || '' }}
+      UK_AQ_R2_HISTORY_DROPBOX_DIR: ${{ vars.UK_AQ_R2_HISTORY_DROPBOX_DIR || '' }}
 
-      INPUT_DRY_RUN: ${{ github.event.inputs.dry_run || 'true' }}
-      INPUT_DAY_UTC: ${{ github.event.inputs.day_utc || '' }}
-      INPUT_RESTORE_OBSERVATIONS: ${{ github.event.inputs.restore_observations || 'true' }}
-      INPUT_RESTORE_AQILEVELS: ${{ github.event.inputs.restore_aqilevels || 'true' }}
-      INPUT_RESTORE_CORE: ${{ github.event.inputs.restore_core || 'true' }}
+      INPUT_MODE: ${{ inputs.mode }}
+      INPUT_RESTORE_ID: ${{ inputs.restore_id }}
+      INPUT_DAY_UTC: ${{ inputs.day_utc }}
+      INPUT_RESTORE_OBSERVATIONS: ${{ inputs.restore_observations }}
+      INPUT_RESTORE_CORE: ${{ inputs.restore_core }}
+      INPUT_RESTORE_VERIFICATION: ${{ inputs.restore_verification }}
+      RCLONE_CONFIG: ${{ runner.temp }}/rclone.conf
 
     steps:
       - name: Checkout
@@ -88,6 +97,7 @@ jobs:
             DROPBOX_APP_KEY
             DROPBOX_APP_SECRET
             DROPBOX_REFRESH_TOKEN
+            UK_AQ_R2_HISTORY_VERSION
             UK_AQ_DROPBOX_ROOT
             UK_AQ_R2_HISTORY_DROPBOX_DIR
           )
@@ -99,117 +109,105 @@ jobs:
               missing=1
             fi
           done
-
           if [ "$missing" -ne 0 ]; then
             exit 1
           fi
 
-          if [ "${INPUT_RESTORE_OBSERVATIONS}" != "true" ] && [ "${INPUT_RESTORE_AQILEVELS}" != "true" ] && [ "${INPUT_RESTORE_CORE}" != "true" ]; then
+          case "$INPUT_MODE" in
+            dry-run) ;;
+            apply)
+              if [ -z "$INPUT_RESTORE_ID" ]; then
+                echo "Apply requires restore_id for an isolated destination." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Invalid restore mode." >&2
+              exit 1
+              ;;
+          esac
+          if [[ -n "$INPUT_RESTORE_ID" && ! "$INPUT_RESTORE_ID" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+            echo "Invalid restore_id." >&2
+            exit 1
+          fi
+          if [[ "$INPUT_RESTORE_OBSERVATIONS" != "true" && "$INPUT_RESTORE_CORE" != "true" && "$INPUT_RESTORE_VERIFICATION" != "true" ]]; then
             echo "At least one domain must be selected." >&2
             exit 1
           fi
+          node --input-type=module -e '
+            import { configuredHistoryDropboxRoot, resolveHistoryBackupR2 } from "./scripts/backup_r2/lib/history_backup_targets.mjs";
+            configuredHistoryDropboxRoot();
+            resolveHistoryBackupR2();
+          '
 
-          day_utc="$(printf "%s" "${INPUT_DAY_UTC}" | tr -d '\r\n' | xargs)"
-          if printf "%s" "${day_utc}" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ].*$'; then
-            day_utc="${day_utc:0:10}"
-          fi
-          case "${day_utc}" in
-            ""|"null"|"NULL"|"none"|"NONE"|"all"|"ALL"|"\"\""|"''")
-              day_utc=""
-              ;;
-          esac
-          if [ -n "${day_utc}" ] && ! printf "%s" "${day_utc}" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
-            echo "day_utc must be YYYY-MM-DD when provided." >&2
-            exit 1
-          fi
-          echo "NORMALIZED_DAY_UTC=${day_utc}" >> "$GITHUB_ENV"
+      - name: Configure the Dropbox rclone remote
+        run: |
+          python3 - <<'PY'
+          import base64
+          import http.client
+          import json
+          import os
+          import urllib.parse
 
-      - name: Configure rclone remotes
-        env:
-          RCLONE_CONFIG: ${{ runner.temp }}/rclone.conf
+          try:
+              key = os.environ["DROPBOX_APP_KEY"]
+              secret = os.environ["DROPBOX_APP_SECRET"]
+              refresh = os.environ["DROPBOX_REFRESH_TOKEN"]
+              auth = base64.b64encode(f"{key}:{secret}".encode()).decode()
+              data = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh}).encode()
+              connection = http.client.HTTPSConnection("api.dropbox.com", timeout=30)
+              try:
+                  connection.request("POST", "/oauth2/token", body=data, headers={
+                      "Authorization": f"Basic {auth}",
+                      "Content-Type": "application/x-www-form-urlencoded",
+                  })
+                  response = connection.getresponse()
+                  if response.status != 200:
+                      raise ValueError("Dropbox token request failed")
+                  access = json.loads(response.read(65536))["access_token"]
+              finally:
+                  connection.close()
+              if not isinstance(access, str) or not access:
+                  raise ValueError("Missing access token")
+              token = json.dumps({"access_token": access, "token_type": "bearer", "refresh_token": refresh})
+              with os.fdopen(os.open(os.environ["RCLONE_CONFIG"], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as config:
+                  config.write(f"[uk_aq_dropbox]\ntype = dropbox\nclient_id = {key}\nclient_secret = {secret}\ntoken = {token}\n")
+          except Exception:
+              raise SystemExit("Could not configure Dropbox rclone authentication")
+          PY
+
+      - name: Plan or apply the Dropbox restore
         run: |
           set -euo pipefail
-
-          endpoint="${CFLARE_R2_ENDPOINT%/}"
-          dropbox_access_token="$(curl -fsS https://api.dropbox.com/oauth2/token \
-            -u "${DROPBOX_APP_KEY}:${DROPBOX_APP_SECRET}" \
-            -d grant_type=refresh_token \
-            --data-urlencode "refresh_token=${DROPBOX_REFRESH_TOKEN}" \
-            | python3 -c 'import json,sys; data=json.load(sys.stdin); print(data.get("access_token",""))')"
-
-          if [ -z "${dropbox_access_token}" ]; then
-            echo "Failed to fetch Dropbox access token from refresh token" >&2
-            exit 1
+          source_root="$(node --input-type=module -e '
+            import { configuredHistoryDropboxRoot } from "./scripts/backup_r2/lib/history_backup_targets.mjs";
+            console.log(configuredHistoryDropboxRoot());
+          ')"
+          dest_root="uk_aq_r2:${CFLARE_R2_BUCKET}"
+          if [ -n "$INPUT_RESTORE_ID" ]; then
+            dest_root="${dest_root}/restore/${INPUT_RESTORE_ID}"
           fi
-
-          dropbox_token="$(DROPBOX_ACCESS_TOKEN="${dropbox_access_token}" DROPBOX_REFRESH_TOKEN="${DROPBOX_REFRESH_TOKEN}" python3 -c 'import json, os; print(json.dumps({"access_token": os.environ["DROPBOX_ACCESS_TOKEN"], "token_type": "bearer", "refresh_token": os.environ["DROPBOX_REFRESH_TOKEN"], "expiry": "0001-01-01T00:00:00Z"}, separators=(",", ":")))')"
-
-          mkdir -p "$(dirname "${RCLONE_CONFIG}")"
-          {
-            echo "[uk_aq_r2]"
-            echo "type = s3"
-            echo "provider = Cloudflare"
-            echo "env_auth = false"
-            echo "access_key_id = ${CFLARE_R2_ACCESS_KEY_ID}"
-            echo "secret_access_key = ${CFLARE_R2_SECRET_ACCESS_KEY}"
-            echo "endpoint = ${endpoint}"
-            echo "region = ${CFLARE_R2_REGION}"
-            echo "acl = private"
-            echo "no_check_bucket = true"
-            echo
-            echo "[uk_aq_dropbox]"
-            echo "type = dropbox"
-            echo "client_id = ${DROPBOX_APP_KEY}"
-            echo "client_secret = ${DROPBOX_APP_SECRET}"
-            echo "token = ${dropbox_token}"
-          } > "${RCLONE_CONFIG}"
-
-          chmod 600 "${RCLONE_CONFIG}"
-          echo "RCLONE_CONFIG=${RCLONE_CONFIG}" >> "$GITHUB_ENV"
-
-      - name: Restore from Dropbox to R2
-        run: |
-          set -euo pipefail
-          mkdir -p tmp
-
-          dropbox_root="${UK_AQ_DROPBOX_ROOT%/}"
-          dropbox_root="${dropbox_root#/}"
-          dropbox_dir="${UK_AQ_R2_HISTORY_DROPBOX_DIR#/}"
-          dropbox_dir="${dropbox_dir%/}"
-
-          if [ -n "${dropbox_root}" ]; then
-            dropbox_backup_root="${dropbox_root}/${dropbox_dir}"
-          else
-            dropbox_backup_root="${dropbox_dir}"
-          fi
-
           cmd=(
             node scripts/backup_r2/restore_history_from_dropbox.mjs
-            --source-root "uk_aq_dropbox:${dropbox_backup_root}"
-            --dest-root "uk_aq_r2:${CFLARE_R2_BUCKET}"
+            --source-root "$source_root"
+            --dest-root "$dest_root"
             --report-out "tmp/r2_history_restore_from_dropbox_report.json"
           )
-
-          if [ "${INPUT_RESTORE_OBSERVATIONS}" = "true" ]; then
+          if [ "$INPUT_RESTORE_OBSERVATIONS" = "true" ]; then
             cmd+=(--domain observations)
           fi
-          if [ "${INPUT_RESTORE_AQILEVELS}" = "true" ]; then
-            cmd+=(--domain aqilevels)
-          fi
-          if [ "${INPUT_RESTORE_CORE}" = "true" ]; then
+          if [ "$INPUT_RESTORE_CORE" = "true" ]; then
             cmd+=(--domain core)
           fi
-
-          day_utc="${NORMALIZED_DAY_UTC:-}"
-          if [ -n "${day_utc}" ]; then
-            cmd+=(--day-utc "${day_utc}")
+          if [ "$INPUT_RESTORE_VERIFICATION" = "true" ]; then
+            cmd+=(--domain verification)
           fi
-
-          if [ "${INPUT_DRY_RUN}" = "true" ]; then
-            cmd+=(--dry-run)
+          if [ -n "$INPUT_DAY_UTC" ]; then
+            cmd+=(--day-utc "$INPUT_DAY_UTC")
           fi
-
-          echo "Running: ${cmd[*]}"
+          if [ "$INPUT_MODE" = "apply" ]; then
+            cmd+=(--apply)
+          fi
           "${cmd[@]}"
 
       - name: Upload restore report artifact
@@ -218,4 +216,4 @@ jobs:
         with:
           name: uk-aq-r2-history-restore-from-dropbox-report
           path: tmp/r2_history_restore_from_dropbox_report.json
-          if-no-files-found: ignore
+          if-no-files-found: warn
