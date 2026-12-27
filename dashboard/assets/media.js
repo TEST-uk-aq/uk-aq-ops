@@ -320,17 +320,14 @@
       metadata_identity_slash_verified: "The publisher’s trailing-slash URL was verified as the same article.",
       preview_image_metadata_missing: "The bounded publisher response did not supply an image URL.",
       optional_image_deferred: "Publisher image enrichment is deferred. Verified metadata is shown where available. Add missing fields or use Reload metadata after saving.",
-      image_destination_unverified: "The Worker cannot verify the public network destination of this newly encountered host.",
-      unknown_preview_image_host: "The publisher image host is not yet recognised.",
       use_article_image_editor: "Use the article Image editor to select or clear the image with current provenance and rights.",
       identity_revalidation_required: "The article or publisher identity changed. Revalidate the image and rights before use.",
       independent_image_origin_reference_required: "Enter a source and licence reference.",
       publisher_image_origin_reference_required: "Enter the asset URL or describe its origin.",
-      invalid_preview_image_url: "The publisher supplied an invalid or unsupported image URL.",
-      invalid_preview_image_host: "The image host is outside this publisher’s permitted image sources.",
-      invalid_preview_image_path: "The image URL is outside a recognized publisher image namespace.",
-      preview_image_tenant_missing: "Media could not verify the shared image platform tenant from this publisher’s page.",
-      preview_image_tenant_conflict: "The shared image platform tenant does not match this publisher.",
+      invalid_preview_image_url: "The image address is not a plain public HTTPS URL that Media can use.",
+      withdrawn_image_host_rule: "An earlier image host check, since withdrawn, refused this image. Retry the image check.",
+      fallback_image_unverified: "The article declared no share image, and Media could not verify that the page image belongs to it.",
+      preview_image_article_unverified: "Media could not verify that the page and its share image belong to this article.",
       preview_image_domain_blocked: "The publisher image is on a blocked domain.",
       preview_image_metadata_ambiguous: "The exact article has conflicting listing image candidates. No image was selected.",
       publisher_restriction_deferred: "Image recovery is deferred by the publisher’s admission restriction.",
@@ -344,19 +341,33 @@
       image_upstream_timeout: "The image host did not respond before the preview limit.",
       image_upstream_failed: "The image host could not provide the image. Try again later.",
       publisher_http_429: "The publisher or image host is rate limiting requests. Try again after its retry window.",
-      image_upstream_redirect: "The image host redirected outside the permitted image sources.",
+      image_upstream_redirect: "The image host redirected to an address that Media cannot safely follow.",
+      image_upstream_missing_body: "The image host returned an empty response.",
+      redirect_loop: "The publisher redirected in a loop.",
+      redirect_limit: "The publisher exceeded the redirect limit.",
+      invalid_redirect_location: "The publisher returned an unusable redirect.",
+      insecure_redirect: "The publisher redirected to an insecure address.",
+      unexpected_automatic_redirect: "The publisher returned an unexpected redirect.",
+      article_head_recovery_redirect: "The publisher redirected again when Media retried the article page.",
+      listing_redirect_rejected: "The publisher listing redirected to an address that Media cannot use.",
+      news_index_redirect_rejected: "The publisher news index redirected to an address that Media cannot use.",
       invalid_image_content_type: "The selected URL did not return an image content type.",
       invalid_image_bytes: "The selected URL returned bytes that do not match a supported image.",
       image_too_large: "The selected image exceeds the bounded preview size.",
       publisher_image_not_manually_protected: "This image already uses automatic selection.",
       metadata_work_in_progress: "Image recovery is already running for this article. Try again when it finishes.",
-      invalid_local_copy_publisher_image_url: "Use a valid HTTPS image URL on the publisher’s domain or a Media-approved publisher image host.",
+      invalid_local_copy_publisher_image_url: "Use a plain public HTTPS image URL.",
       publisher_restriction: "The publisher marked this article as restricted. Recheck publisher availability if access changes.",
       metadata_image_policy_not_permitted: "Metadata retrieval needs matching remote-preview or local-copy permissions. Check the source and article image policies.",
       article_head_not_permitted: "This publisher’s policy restricts article-page metadata retrieval.",
       article_head_timeout: "The publisher metadata request timed out. Try reloading later.",
       article_head_fetch_failed: "Media could not reach the publisher. Try reloading later.",
       article_head_read_failed: "Media could not finish reading the publisher response. Try reloading later.",
+      article_head_missing_body: "The publisher returned an empty article page.",
+      article_head_access_challenge: "The publisher asked for a browser or access check, so Media could not read the article page.",
+      invalid_article_head_url: "The article address cannot be used for a metadata request.",
+      metadata_unavailable: "The publisher metadata could not be read. Try reloading later.",
+      metadata_work_retry_exhausted: "Media stopped after repeated failed image checks. Retry the image check.",
       article_head_not_html: "The publisher response was not HTML.",
       article_head_incomplete: "The publisher response ended before usable presentation metadata was found.",
       article_head_too_large: "Media reached the publisher metadata byte limit.",
@@ -369,6 +380,7 @@
       guardian_rss_image_ambiguous: "The Guardian feeds supplied equally ranked, conflicting image URLs. The saved image was left in place.",
       guardian_rss_recovery_incomplete: "Some configured Guardian feeds were unavailable. Try reloading later for a complete check.",
       guardian_rss_preview_unavailable: "Guardian RSS could not be checked. Check the configured routes or try again later.",
+      guardian_route_config_mismatch: "The configured Guardian feeds do not match this article’s feed, so its image could not be checked.",
       guardian_image_refresh_blocked: "The Guardian source and article both require remote-preview permission for RSS recovery.",
       guardian_image_refresh_stale_proposal: "The Guardian RSS image or route changed. Reload metadata to review the current proposal.",
       guardian_image_refresh_stale_current_image: "The saved Guardian image changed. Reopen the detail and reload metadata.",
@@ -385,7 +397,7 @@
       independent_image_credit_decision_required: "Choose Yes or No for the attribution requirement.",
       stale_image_version: "This preview version is obsolete. Refresh the article to view the current image.",
       public_image_attribution_unavailable: "Public website delivery is unavailable when the grant requires attribution.",
-      invalid_image_content_type: "Choose a JPEG, PNG or WebP image file.",
+      invalid_image_content_type: "The image is not a JPEG, PNG or WebP file.",
       image_signature_mismatch: "The file contents do not match its declared JPEG, PNG or WebP type.",
       image_too_large: "The image exceeds the 5 MiB maximum.",
       local_copy_image_identity_missing: "Reload metadata or confirm a publisher image URL before uploading a retained copy.",
@@ -393,15 +405,28 @@
     };
     if (!code) return "";
     if (Object.hasOwn(reasons, code)) return reasons[code];
-    const invalidHost = /^invalid_preview_image_host:([a-z0-9.-]+)$/i.exec(code);
-    if (invalidHost) return `The publisher supplied an image on ${invalidHost[1]}, outside this source’s permitted image hosts.`;
-    const status = /^article_head_http_(\d{3})$/.exec(code);
-    if (status) return `The publisher returned HTTP ${status[1]} for the metadata request.`;
+    const status = /^(?:article_head|publisher)_http_(\d{3})$/.exec(code);
+    if (status) return `The publisher returned HTTP ${status[1]} for the article or feed request.`;
     const listingStatus = /^listing_http_(\d{3})$/.exec(code);
     if (listingStatus) return `The publisher listing returned HTTP ${listingStatus[1]}.`;
     const imageStatus = /^image_upstream_http_(\d{3})$/.exec(code);
     if (imageStatus) return `The publisher image host returned HTTP ${imageStatus[1]}.`;
     return String(code);
+  }
+
+  /** Why an article has no image, where its status label does not already explain it. */
+  function imageFailureHtml(article) {
+    const permitted = article.image_policy === article.source_image_policy &&
+      ["remote_preview", "local_copy_permitted"].includes(article.image_policy);
+    // An older Media API omits image_failure; null means that no reason was recorded.
+    if (article.image_failure === undefined || article.admin_preview_image_path || !permitted ||
+        article.image_selection || article.selected_image_type || article.legacy_image_domain_blocked ||
+        article.admission_hold || article.source_retired_at) return "";
+    const failure = article.image_failure;
+    const text = failure
+      ? `${metadataReason(failure.code)}${failure.checked_at ? ` Checked ${formatUtcDateTime(failure.checked_at)}.` : ""}`
+      : "No reason was recorded.";
+    return `<span class="media-subtext">${esc(text)}</span>`;
   }
 
   function manualImageErrorText(error) {
@@ -787,7 +812,7 @@
     const evidence = article.relevance_evidence;
     if (article.status !== "pending" || evidence?.classification !== "ambiguous") return "";
     const labels = { verified: "Verified article text", partial: "Partial excerpt",
-      queued: "Checking", not_checked: "Not checked", not_permitted: "Not permitted" };
+      queued: "Checking", not_checked: "Not checked", not_permitted: "Article text not permitted" };
     let label = labels[evidence.status] || "Unavailable";
     let counts = "";
     if (evidence.status === "verified" || evidence.status === "partial") {
@@ -913,7 +938,7 @@
       <a href="${esc(article.canonical_url)}" target="_blank" rel="noopener noreferrer">Publisher article</a>
       ${article.syndication_different_reporting ? '<span class="media-subtext">Reviewed as different reporting · excluded from group rejection</span>' :
         `<button class="media-button" data-keep-member="${memberGroup}">Keep this article</button>`}`;
-    return `<tr data-article-id="${article.id}"><td class="media-select-cell"><input type="checkbox" data-select-article aria-label="Select ${esc(title)}"${state.selectedArticleIds.has(String(article.id)) ? " checked" : ""}></td><td>${thumb}<span class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</span></td>
+    return `<tr data-article-id="${article.id}"><td class="media-select-cell"><input type="checkbox" data-select-article aria-label="Select ${esc(title)}"${state.selectedArticleIds.has(String(article.id)) ? " checked" : ""}></td><td>${thumb}<span class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</span>${imageFailureHtml(article)}</td>
       <td class="media-title-cell"><button type="button" class="media-title-button" data-open-article>${esc(displayTitleWrapping(title))}</button>${memberActions}${reviewEvidenceHtml(article)}${article.display_title ? `<span class="media-subtext">Original: ${esc(article.title)}</span>` : ""}${possibleDuplicate}${article.admission_hold
         ? `<span class="media-subtext">${article.admission_hold.outcome === "approved_anomaly" ? "Review" : "Hold"} · ${esc(admissionReason(article.admission_hold))}</span>`
         : ""}</td>
@@ -2734,7 +2759,7 @@
       const localImageControls = localImageControlsHtml(article);
       const restoreCloseFocus = document.activeElement === loadingClose;
       dialog.innerHTML = `<div class="media-detail__inner"><div class="media-detail__header"><div><h3 id="media-article-detail-title">${esc(article.display_title || article.title)}</h3><p>${esc(article.publisher)} · ${esc(STATUS_LABELS[article.status] || article.status)}</p></div><button type="button" class="media-button" data-close-detail>Close</button></div>${notice ? message(notice, refreshedDetail && article.admission_hold ? "" : "success") : ""}
-        <div class="media-detail__grid"><div>${article.admin_preview_image_path && imageUrl ? `<img class="media-detail__preview" src="${esc(imageUrl)}" alt="">` : `<div class="media-thumb-fallback media-detail__preview">No permitted preview</div>`}<span class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</span></div>
+        <div class="media-detail__grid"><div>${article.admin_preview_image_path && imageUrl ? `<img class="media-detail__preview" src="${esc(imageUrl)}" alt="">` : `<div class="media-thumb-fallback media-detail__preview">No permitted preview</div>`}<span class="media-image-state media-image-state--${esc(imageState[0])}">${esc(imageState[1])}</span>${imageFailureHtml(article)}</div>
         <dl><dt>Canonical URL</dt><dd><a href="${esc(article.canonical_url)}" target="_blank" rel="noopener noreferrer">Open publisher ↗</a></dd><dt>Author</dt><dd>${esc(article.author || "—")}</dd><dt>Published</dt><dd>${esc(formatPublishedDateTime(article.published_at))}</dd><dt>Discovered</dt><dd>${esc(formatUtcDateTime(article.discovered_at))}</dd><dt>Approved</dt><dd>${esc(formatUtcDateTime(article.approved_at))}</dd><dt>Updated</dt><dd data-detail-updated>${esc(formatUtcDateTime(article.updated_at))}</dd><dt>Approval</dt><dd>${esc(article.approval_method || "—")}${article.approval_author_rule_key ? ` · ${esc(article.approval_author_rule_key)}` : ""}</dd></dl></div>
         <section><h4>Article Status</h4><div class="media-inline-form" data-detail-status><label class="media-field"><span>Change to</span><select><option value="">Choose status…</option>${availableStatusActions(article).map(([next, label, action]) => `<option value="${next}" data-action="${action}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="media-save-state" disabled aria-label="Saved/current" title="Saved/current">💾</button></div>${socialSelectionHtml("manual", articleSocialOptions(data, article, facebookData), true)}<div data-detail-status-message aria-live="polite"></div></section>
         ${admissionHoldHtml(article.admission_hold)}
