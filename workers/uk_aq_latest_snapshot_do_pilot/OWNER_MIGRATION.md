@@ -49,6 +49,21 @@ bash owner-handover.sh to-do
 bash owner-handover.sh to-cloud-run
 ```
 
+### Rollback: redeploy Cloud Run first
+
+Always redeploy the Cloud Run service before running `to-cloud-run`. The standby service loads the R2 credentials from Secret Manager, and they may have been removed while the DO owns state to save cost. The deployment workflow creates any missing R2 secret from the GitHub secrets `CFLARE_R2_ACCESS_KEY_ID` and `CFLARE_R2_SECRET_ACCESS_KEY`, so keep those GitHub secrets.
+
+If the Secret Manager secrets are missing and this step is skipped, the handover pauses the DO and then fails when it updates Cloud Run, leaving both owners off.
+
+1. Leave `UK_AQ_LATEST_SNAPSHOT_OWNER=cloudflare` (or `off` in a recovery state) and `GCP_LATEST_SNAPSHOT_SCHEDULER_ENABLED=false`. The workflow then deploys Cloud Run with runtime owner `off`, so it does not become a second writer.
+2. Dispatch the deployment, then confirm it succeeds. It deploys the current `main` code.
+
+   ```sh
+   gh workflow run uk_aq_latest_snapshot_cloud_run_deploy.yml --repo "$UK_AQ_GITHUB_REPO" --ref main
+   ```
+
+3. Run `bash owner-handover.sh to-cloud-run`.
+
 Do not run the commands concurrently from two machines. If a step fails, keep the outgoing owner fenced and both schedulers paused until the exact state is inspected. Re-run the direction only after confirming the recorded current owner and no in-flight operation; the script does not restore pre-cutover R2 state or reset the subscription. If writer exclusion, drain, R2 identity or subscription continuity cannot be proved, stop with both owners off. The script does not revoke IAM or change R2 permissions; the owner gates, paused triggers and drain are the exclusion boundary.
 
 For a bounded manual full rebuild while DO owns state, use the local Wrangler account session. This runs a loopback-only local Worker with a remote Service binding to the deployed private owner Worker; neither Worker has a public route. Wrangler account authentication is required. The DO uses the same overlap guard, state-before-ack path and R2 keys as scheduled work; manual mode forces all three physical builds and follows the configured run-report policy.
