@@ -2552,6 +2552,7 @@
   }
 
   function facebookStatusLabel(item) {
+    if (item.status === "blocked" && item.last_error_code === "article_not_approved") return "Not sent: article not approved";
     if (item.status === "queued" && item.next_attempt_at) return "Retry scheduled";
     return ({ queued: "Queued", posting: "Posting", posted: "Posted", failed: "Failed", blocked: "Blocked",
       unknown_remote_state: "Unknown remote state — held for operator review" })[item.status] || item.status || "—";
@@ -2567,7 +2568,7 @@
       const held = item.status === "unknown_remote_state" ? " media-publication-state--held" : "";
       return `<tr class="media-publication-state--${esc(item.status || "unknown")}${held}"><td>${esc(facebookStatusLabel(item))}</td><td>${esc(socialReasonLabel(item.publication_reason))}</td><td>${esc(item.attempt_count ?? 0)}</td><td>${esc(formatUtcDateTime(relevantTime))}</td><td>${esc(boundedCode(item.last_error_code || item.error_code))}</td><td>${remoteId}</td><td>${permalink}</td><td>${esc(item.reconciliation_method || "—")}</td></tr>`;
     }).join("");
-    return `<section><h4>Facebook publication</h4><div class="media-stats"><div class="media-stat"><strong>${esc(facebook.post_count ?? facebook.successful_post_count ?? 0)}</strong><span>Successful posts</span></div><div class="media-stat"><strong>${esc(facebook.publication_count ?? publications.length)}</strong><span>Publication requests</span></div><div class="media-stat"><strong>${esc(facebookStatusLabel({ status: facebook.latest_status }))}</strong><span>Latest status</span></div></div>${rows ? `<div class="media-table-wrap"><table class="media-table media-table--facebook"><thead><tr><th>Status</th><th>Reason</th><th>Attempts</th><th>Relevant time</th><th>Error code</th><th>Facebook post ID</th><th>Post</th><th>Reconciliation</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="media-subtext">No Facebook publication history.</p>`}</section>`;
+    return `<section><h4>Facebook publication</h4><div class="media-stats"><div class="media-stat"><strong>${esc(facebook.post_count ?? facebook.successful_post_count ?? 0)}</strong><span>Successful posts</span></div><div class="media-stat"><strong>${esc(facebook.publication_count ?? publications.length)}</strong><span>Publication requests</span></div><div class="media-stat"><strong>${esc(facebookStatusLabel({ status: facebook.latest_status, last_error_code: publications[0]?.last_error_code }))}</strong><span>Latest status</span></div></div>${rows ? `<div class="media-table-wrap"><table class="media-table media-table--facebook"><thead><tr><th>Status</th><th>Reason</th><th>Attempts</th><th>Relevant time</th><th>Error code</th><th>Facebook post ID</th><th>Post</th><th>Reconciliation</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="media-subtext">No Facebook publication history.</p>`}</section>`;
   }
 
   function threadsPostUrl(value) {
