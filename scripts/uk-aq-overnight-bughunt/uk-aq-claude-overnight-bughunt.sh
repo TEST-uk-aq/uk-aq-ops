@@ -1,6 +1,6 @@
 #!/bin/zsh
 # UK AQ TEST: overnight read-only bug hunt with Claude Code
-# Usage: caffeinate -i zsh uk-aq-overnight-bughunt.sh [HH:MM]
+# Usage: caffeinate -i zsh uk-aq-claude-overnight-bughunt.sh [HH:MM]
 # With a time, it waits until then (the next time the clock reads it). Without, it starts now.
 START="${1:-}"
 BASE="/Users/mikehinford/Dropbox/Projects/UK-AQ Website & Network/TEST UK-AQ GH Repos"
@@ -15,7 +15,7 @@ run() {
     --model "$1" --effort "$2" \
     --permission-mode dontAsk \
     --tools "Read,Grep,Glob" \
-    --disallowedTools "mcp__*" "Read(.env*)" \
+    --disallowedTools "mcp__*" "Read(.env*)" "Read(.dev.vars*)" \
     --strict-mcp-config \
     --add-dir "$HUNT" \
     > "$3" 2>&1
@@ -38,7 +38,7 @@ if [[ -n "$START" ]]; then
   sleep $(( target - now ))
 fi
 
-OUT="$HUNT/$(date +%F)"
+OUT="$HUNT/claude-$(date +%F)"
 mkdir -p "$OUT"
 
 # Record which commits were reviewed
@@ -50,11 +50,12 @@ lanes=(
   "Media system in TEST-uk-aq-media: ingestion, approval and publishing paths"
   "Prune Daily and history publication tracking in TEST-uk-aq-ops: anything that can delete data or wrongly mark it complete"
   "Website JavaScript in TEST-uk-aq.github.io: errors, wrong values shown, unsafe HTML"
-  "Database functions, grants and row level security in TEST-uk-aq-schema"
+  "Database function logic in TEST-uk-aq-schema: wrong results, lost or duplicated rows, unsafe deletes and races (grants and row level security were reviewed last night)"
   "TEST-uk-aq-population-ingest: lost, duplicated or wrong data"
+  "The sensors intake Worker in TEST-uk-aq-sensors-ingest: request checks, lost or wrong data"
 )
 
-RULES="Read-only bug review of UK AQ TEST. First read $HUNT/known.md, the repo's AGENTS.md and the relevant contracts in TEST-uk-aq-system-docs. Do not report anything listed in known.md unless a fix is incomplete. Leave out History Integrity and archive folders. For each finding give an ID, severity, file and line, the exact trigger, what would go wrong, existing guards and a small suggested fix. Separate what is verified in source from what is assumed. Finding nothing is a valid result. Your final message is the report."
+RULES="Read-only bug review of UK AQ TEST. First read $HUNT/known.md, the repo's AGENTS.md and the relevant contracts in TEST-uk-aq-system-docs. Do not report anything listed in known.md unless a fix is incomplete. Leave out History Integrity and archive folders. Do not open credential files or quote secret values. For each finding give an ID, severity, file and line, the exact trigger, what would go wrong, existing guards and a small suggested fix. Separate what is verified in source from what is assumed. Finding nothing is a valid result. Your final message is the report."
 
 i=1
 for lane in "${lanes[@]}"; do
