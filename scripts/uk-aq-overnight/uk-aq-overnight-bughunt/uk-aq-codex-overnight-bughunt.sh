@@ -34,16 +34,13 @@ while (( $# > 0 )); do
       ;;
   esac
 done
-SCRIPT_DIR="${0:A:h}"
-BASE="${SCRIPT_DIR:h:h:h}"
+BASE="/Users/mikehinford/Dropbox/Projects/UK-AQ Website & Network/TEST UK-AQ GH Repos"
 HUNT="$HOME/uk-aq-bughunt"
 FIND_MODEL="gpt-6-luna"
 FIND_EFFORT="max"
 CHECK_MODEL="gpt-6.2-sol"
 CHECK_EFFORT="high"
 
-[[ "${SCRIPT_DIR:h:h:t}" == TEST-uk-aq-ops ]] ||
-  die "Place this script in TEST-uk-aq-ops/scripts/uk-aq-overnight-bughunt/"
 [[ -d "$BASE/TEST-uk-aq-system-docs/system_docs" && ! -L "$BASE/TEST-uk-aq-system-docs" && ! -L "$BASE/TEST-uk-aq-system-docs/system_docs" ]] ||
   die "Missing TEST System Docs checkout in $BASE"
 [[ -d "$HUNT" && ! -L "$HUNT" ]] || die "Missing ordinary directory $HUNT"
