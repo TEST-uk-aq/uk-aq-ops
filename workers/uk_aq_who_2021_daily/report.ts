@@ -53,7 +53,7 @@ export function boundedReport(
     completed_days: boundedStrings(value.completed_days, 31),
     last_completed_day: value.last_completed_day || null,
     failed_day: value.failed_day || null,
-    daily_sources: boundedRecords(value.daily_sources, 31),
+    daily_sources: boundedRecords(value.daily_sources, 366),
     readiness: value.readiness || null,
     manifest_keys_used: boundedStrings(value.manifest_keys_used, 200),
     manifest_hash_validation: value.manifest_hash_validation || {

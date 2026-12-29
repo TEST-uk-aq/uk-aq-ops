@@ -1,4 +1,8 @@
-type RpcError = { message: string };
+type RpcError = {
+  message: string;
+  code: string | null;
+  status: number | null;
+};
 
 export type RpcResult<T> = {
   data: T | null;
@@ -21,6 +25,14 @@ function errorMessage(payload: unknown, status: number): string {
   return `HTTP ${status}`;
 }
 
+function errorCode(payload: unknown): string | null {
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const code = (payload as Record<string, unknown>).code;
+    if (typeof code === "string" && code.trim()) return code;
+  }
+  return null;
+}
+
 function isRetryable(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
@@ -37,31 +49,70 @@ export class SupabaseRpcClient {
     rpcName: string,
     args: Record<string, unknown>,
   ): Promise<RpcResult<T>> {
-    const url = `${normalizeUrl(this.baseUrl)}/rpc/${rpcName}`;
+    return await this.send<T>(
+      `rpc/${rpcName}`,
+      { method: "POST", body: JSON.stringify(args) },
+      { "Content-Type": "application/json", "Content-Profile": this.schema },
+      this.schema,
+    );
+  }
+
+  async selectRows<T>(
+    table: string,
+    query: Record<string, string>,
+    schema: string,
+  ): Promise<RpcResult<T>> {
+    return await this.send<T>(
+      `${table}?${new URLSearchParams(query)}`,
+      { method: "GET" },
+      {},
+      schema,
+    );
+  }
+
+  private async send<T>(
+    path: string,
+    request: { method: string; body?: string },
+    requestHeaders: Record<string, string>,
+    schema: string,
+  ): Promise<RpcResult<T>> {
+    const url = `${normalizeUrl(this.baseUrl)}/${path}`;
     const headers: Record<string, string> = {
       apikey: this.privilegedKey,
       Authorization: `Bearer ${this.privilegedKey}`,
-      "Content-Type": "application/json",
       Accept: "application/json",
-      "Accept-Profile": this.schema,
-      "Content-Profile": this.schema,
+      "Accept-Profile": schema,
       "x-ukaq-egress-caller": "uk_aq_who_2021_daily_github_actions",
+      ...requestHeaders,
     };
 
     for (let attempt = 1; attempt <= this.retries; attempt += 1) {
       try {
-        const response = await fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(args),
-        });
+        const response = await fetch(url, { ...request, headers });
         const contentType = (response.headers.get("content-type") || "")
           .toLowerCase();
+        let unreadableJson = false;
         const payload = contentType.includes("application/json")
-          ? await response.json().catch(() => null)
+          ? await response.json().catch(() => {
+            unreadableJson = true;
+            return null;
+          })
           : await response.text().catch(() => null);
 
-        if (response.ok) return { data: payload as T, error: null };
+        if (response.ok) {
+          // Not retried: the run-log call is not repeatable.
+          if (unreadableJson) {
+            return {
+              data: null,
+              error: {
+                message: "unreadable JSON response body",
+                code: null,
+                status: response.status,
+              },
+            };
+          }
+          return { data: payload as T, error: null };
+        }
         if (attempt < this.retries && isRetryable(response.status)) {
           await new Promise((resolve) =>
             setTimeout(resolve, Math.min(5000, attempt * 1000))
@@ -70,7 +121,11 @@ export class SupabaseRpcClient {
         }
         return {
           data: null,
-          error: { message: errorMessage(payload, response.status) },
+          error: {
+            message: errorMessage(payload, response.status),
+            code: errorCode(payload),
+            status: response.status,
+          },
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -80,9 +135,12 @@ export class SupabaseRpcClient {
           );
           continue;
         }
-        return { data: null, error: { message } };
+        return { data: null, error: { message, code: null, status: null } };
       }
     }
-    return { data: null, error: { message: "unknown_rpc_error" } };
+    return {
+      data: null,
+      error: { message: "unknown_rpc_error", code: null, status: null },
+    };
   }
 }

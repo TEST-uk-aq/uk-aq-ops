@@ -943,13 +943,13 @@ export async function prepareWhoDailyRowsFromR2(args: {
         !pollutants.includes(row.pollutantCode)
       ) {
         throw new Error(
-          `Invalid Obs AQI DB boundary row ${index} for ${boundaryAt}`,
+          `Invalid IngestDB boundary row ${index} for ${boundaryAt}`,
         );
       }
       const identity =
         `${row.connectorId}:${row.timeseriesId}:${row.pollutantCode}:${row.observedAtUtc}`;
       if (identities.has(identity)) {
-        throw new Error(`Duplicate Obs AQI DB boundary row: ${identity}`);
+        throw new Error(`Duplicate IngestDB boundary row: ${identity}`);
       }
       identities.add(identity);
     }

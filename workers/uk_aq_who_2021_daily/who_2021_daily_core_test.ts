@@ -1,20 +1,29 @@
 import assert from "node:assert/strict";
 import {
   addDays,
-  buildDailyRefreshPayload,
   buildDayChunks,
   buildR2PublishPlan,
-  buildReadinessPayload,
   buildRunConfig,
   buildSummaryRefreshPayload,
   daysBetweenInclusive,
   latestCompleteDayUtc,
   mergeDailyRefreshRows,
   parsePollutantCodes,
+  resolveDatabaseSettings,
   shouldRunReadinessGate,
   stableJson,
   summarizeReadinessRows,
 } from "./who_2021_daily_core.ts";
+import {
+  assessIngestCoverage,
+  checkIdentityAlignment,
+  IdentityCheckFailedError,
+  IdentityMismatchError,
+  ingestReadinessRows,
+  IngestSourceReadError,
+  parseIngestSourceDay,
+} from "./ingest_source.ts";
+import type { RpcResult } from "./supabase_rpc.ts";
 
 Deno.test("latest complete day is always yesterday in UTC", () => {
   assert.equal(
@@ -93,7 +102,7 @@ Deno.test("backfill requires explicit range and chunks inclusively", () => {
   assert.equal(addDays("2026-07-05", 1), "2026-07-06");
 });
 
-Deno.test("refresh payload preserves hour-ending daily RPC inputs", () => {
+Deno.test("dry_run normalises pollutants and skips the readiness gate", () => {
   const config = buildRunConfig({
     runMode: "dry_run",
     triggerMode: "test",
@@ -112,24 +121,12 @@ Deno.test("refresh payload preserves hour-ending daily RPC inputs", () => {
     summaryRefreshEnabled: true,
     chunkDays: 31,
   });
-  const payload = buildDailyRefreshPayload(config, {
-    startDayUtc: "2026-07-02",
-    endDayUtc: "2026-07-02",
-  });
-
-  assert.deepEqual(payload, {
-    p_start_day_utc: "2026-07-02",
-    p_end_day_utc: "2026-07-02",
-    p_connector_id: 1,
-    p_source_network_code: "gov_uk_aurn",
-    p_pollutant_codes: ["pm25", "pm10", "no2"],
-    p_min_valid_hours_per_day: 18,
-    p_dry_run: true,
-  });
+  assert.deepEqual(config.pollutantCodes, ["pm25", "pm10", "no2"]);
+  assert.equal(config.dryRun, true);
   assert.equal(shouldRunReadinessGate(config), false);
 });
 
-Deno.test("readiness and summary payloads use phase 3 settings", () => {
+Deno.test("summary payload uses phase 3 settings", () => {
   const config = buildRunConfig({
     runMode: "daily",
     triggerMode: "scheduler",
@@ -149,13 +146,6 @@ Deno.test("readiness and summary payloads use phase 3 settings", () => {
     chunkDays: 31,
   });
 
-  assert.deepEqual(buildReadinessPayload(config), {
-    p_as_of_day_utc: "2026-07-06",
-    p_connector_id: 1,
-    p_source_network_code: "gov_uk_aurn",
-    p_pollutant_codes: ["pm25", "pm10", "no2"],
-    p_min_final_hour_coverage_ratio: 0.95,
-  });
   assert.deepEqual(buildSummaryRefreshPayload(config), {
     p_as_of_day_utc: "2026-07-06",
     p_connector_id: 1,
@@ -197,14 +187,217 @@ Deno.test("readiness summary defers until every pollutant is ready", () => {
     },
   ];
 
-  assert.deepEqual(summarizeReadinessRows(rows, "2026-07-02"), {
-    checked: true,
-    ready: false,
-    already_completed: false,
-    as_of_day_utc: "2026-07-02",
-    final_hour_observed_at: "2026-07-03T00:00:00Z",
-    pollutant_rows: rows,
+  assert.deepEqual(
+    summarizeReadinessRows(rows, "2026-07-02", ["pm25", "pm10"]),
+    {
+      checked: true,
+      ready: false,
+      already_completed: false,
+      as_of_day_utc: "2026-07-02",
+      final_hour_observed_at: "2026-07-03T00:00:00Z",
+      pollutant_rows: rows,
+    },
+  );
+  // A ready row for only some configured pollutants is not ready.
+  assert.equal(
+    summarizeReadinessRows([rows[0]], "2026-07-02", ["pm25", "pm10"]).ready,
+    false,
+  );
+});
+
+const ingestScope = {
+  dayUtc: "2026-07-02",
+  connectorId: 1,
+  sourceNetworkCode: "gov_uk_aurn",
+  pollutantCodes: ["pm25"],
+  minFinalHourCoverageRatio: 0.5,
+};
+
+function sourceDayPayload() {
+  const start = "2026-07-02T00:00:00+00:00";
+  const end = "2026-07-03T00:00:00+00:00";
+  const identity = { pollutant_code: "pm25" };
+  return {
+    contract: "who_2021_source_day",
+    version: 1,
+    complete: true,
+    read_at_utc: "2026-07-03T04:30:00.000000+00:00",
+    day_utc: "2026-07-02",
+    connector_id: 1,
+    source_network_code: "gov_uk_aurn",
+    pollutant_codes: ["pm25"],
+    window_start_exclusive_utc: start,
+    window_end_inclusive_utc: end,
+    eligible_timeseries_count: 2,
+    timeseries: [
+      {
+        ...identity,
+        timeseries_id: 1,
+        station_id: 10,
+        valid_hour_count: 24,
+        daily_mean_ugm3: 8,
+      },
+      {
+        ...identity,
+        timeseries_id: 2,
+        station_id: 11,
+        valid_hour_count: 0,
+        daily_mean_ugm3: null,
+      },
+    ],
+    pollutants: [{
+      ...identity,
+      eligible_timeseries_count: 2,
+      stored_timeseries_count: 1,
+      recent_eligible_timeseries_count: 2,
+      final_hour_timeseries_count: 1,
+      final_hour_coverage_ratio: 0.5,
+      final_hour_observed_at: end,
+      pollutant_ready: true,
+    }],
+    hour_coverage: Array.from({ length: 24 }, (_, index) => ({
+      ...identity,
+      hour_ending_utc: new Date(Date.parse(start) + (index + 1) * 3_600_000)
+        .toISOString(),
+      stored_timeseries_count: 1,
+    })),
+    boundary_row_count: 1,
+    boundary_rows: [{
+      ...identity,
+      timeseries_id: 1,
+      station_id: 10,
+      observed_at: end,
+      value: 7,
+    }],
+    prune_evidence: ["2026-07-02", "2026-07-03"].map((day) => ({
+      day_utc: day,
+      first_delete_state: "none",
+      published_row_count: null,
+      stored_row_count: null,
+    })),
+  };
+}
+
+Deno.test("database settings stay separate and errors name variables", () => {
+  const env = {
+    SUPABASE_URL: "https://ingest.example.test/",
+    SB_SECRET_KEY: "ingest-placeholder",
+    OBS_AQIDB_SUPABASE_URL: "https://obs.example.test",
+    OBS_AQIDB_SECRET_KEY: "obs-placeholder",
+  };
+  const resolve = (overrides: Record<string, string>) =>
+    resolveDatabaseSettings((name) =>
+      ({ ...env, ...overrides } as Record<string, string>)[name]
+    );
+
+  assert.equal(resolve({}).ingest.url, "https://ingest.example.test");
+  assert.equal(resolve({}).obs.url, "https://obs.example.test");
+  assert.throws(() => resolve({ SB_SECRET_KEY: "" }), /SB_SECRET_KEY/);
+  assert.throws(
+    () => resolve({ SUPABASE_URL: env.OBS_AQIDB_SUPABASE_URL }),
+    /different hosts/,
+  );
+  assert.throws(
+    () => resolve({ SB_SECRET_KEY: env.OBS_AQIDB_SECRET_KEY }),
+    /must differ/,
+  );
+  assert.throws(
+    () => resolve({ SUPABASE_URL: "http://ingest.example.test" }),
+    /plain https/,
+  );
+});
+
+Deno.test("partial IngestDB responses and wrong boundary instants fail", () => {
+  const payload = sourceDayPayload();
+  assert.equal(
+    parseIngestSourceDay(payload, ingestScope).series.length,
+    2,
+  );
+  for (
+    const broken of [
+      { complete: false },
+      { eligible_timeseries_count: 3 },
+      { boundary_row_count: 2 },
+      { hour_coverage: payload.hour_coverage.slice(1) },
+      { pollutants: [] },
+      {
+        boundary_rows: [{
+          ...payload.boundary_rows[0],
+          observed_at: "2026-07-03T01:00:00+00:00",
+        }],
+      },
+    ]
+  ) {
+    assert.throws(
+      () => parseIngestSourceDay({ ...payload, ...broken }, ingestScope),
+      IngestSourceReadError,
+    );
+  }
+});
+
+Deno.test("coverage needs stored rows and honours the Prune marker", () => {
+  const source = parseIngestSourceDay(sourceDayPayload(), ingestScope);
+  assert.equal(assessIngestCoverage(source, "full_day").covered, true);
+  assert.equal(assessIngestCoverage(source, "boundary").covered, true);
+  assert.deepEqual(
+    assessIngestCoverage({ ...source, boundaryRows: [] }, "boundary").reasons,
+    ["boundary_timeseries_below_half:pm25"],
+  );
+  const consumed = {
+    ...source,
+    pruneEvidence: [
+      { ...source.pruneEvidence[0], firstDeleteState: "consumed" },
+      source.pruneEvidence[1],
+    ],
+  };
+  assert.deepEqual(assessIngestCoverage(consumed, "full_day").reasons, [
+    "prune_consumed:2026-07-02",
+  ]);
+  // Only D+1 matters for the boundary instant.
+  assert.equal(assessIngestCoverage(consumed, "boundary").covered, true);
+  const [readiness] = ingestReadinessRows(source, null);
+  assert.equal(readiness.eligible_timeseries_count, 2);
+  assert.equal(
+    summarizeReadinessRows([readiness], "2026-07-02", ["pm25"])
+      .already_completed,
+    null,
+  );
+});
+
+Deno.test("a mirror difference is distinct from a failed identity call", async () => {
+  const source = parseIngestSourceDay(sourceDayPayload(), ingestScope);
+  const reply = (count: number): RpcResult<unknown> => ({
+    data: [{
+      candidate_timeseries_count: count,
+      prepared_row_count: count,
+    }],
+    error: null,
   });
+  const failure = (code: string | null): RpcResult<unknown> => ({
+    data: null,
+    error: { message: "rejected", code, status: 400 },
+  });
+  const run = (replies: RpcResult<unknown>[]) =>
+    checkIdentityAlignment({
+      client: {
+        post: <T>() => Promise.resolve(replies.shift() as RpcResult<T>),
+      },
+      rpcName: "prepared_upsert",
+      source,
+      minValidHoursPerDay: 18,
+    });
+
+  await run([reply(2), reply(2)]);
+  await assert.rejects(run([reply(3)]), IdentityMismatchError);
+  await assert.rejects(
+    run([reply(2), failure("P0001")]),
+    IdentityMismatchError,
+  );
+  await assert.rejects(run([failure("P0001")]), IdentityCheckFailedError);
+  await assert.rejects(
+    run([reply(2), failure(null)]),
+    IdentityCheckFailedError,
+  );
 });
 
 Deno.test("refresh summaries merge chunk rows", () => {

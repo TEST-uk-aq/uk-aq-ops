@@ -23,14 +23,9 @@ export type RunConfig = {
   dryRun: boolean;
 };
 
-export type DailyRefreshRpcPayload = {
-  p_start_day_utc: string;
-  p_end_day_utc: string;
-  p_connector_id: number;
-  p_source_network_code: string;
-  p_pollutant_codes: string[];
-  p_min_valid_hours_per_day: number;
-  p_dry_run: boolean;
+export type DatabaseSettings = {
+  ingest: { url: string; key: string };
+  obs: { url: string; key: string };
 };
 
 export type DailyRefreshRpcRow = {
@@ -63,14 +58,6 @@ export type PreparedUpsertRpcRow = {
   dry_run: boolean;
 };
 
-export type ReadinessRpcPayload = {
-  p_as_of_day_utc: string;
-  p_connector_id: number;
-  p_source_network_code: string;
-  p_pollutant_codes: string[];
-  p_min_final_hour_coverage_ratio: number;
-};
-
 export type ReadinessRpcRow = {
   as_of_day_utc: string;
   connector_id: number;
@@ -82,13 +69,13 @@ export type ReadinessRpcRow = {
   final_hour_observed_at: string;
   pollutant_ready: boolean;
   all_pollutants_ready: boolean;
-  already_completed: boolean;
+  already_completed: boolean | null;
 };
 
 export type ReadinessSummary = {
   checked: boolean;
   ready: boolean;
-  already_completed: boolean;
+  already_completed: boolean | null;
   as_of_day_utc: string;
   final_hour_observed_at: string | null;
   pollutant_rows: ReadinessRpcRow[];
@@ -141,6 +128,68 @@ export type DailyRefreshSummary = {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+// Matches the report's daily_sources bound, so every dry_run day is reported.
+const DRY_RUN_MAX_DAYS = 366;
+
+// IngestDB and Obs AQI DB are configured separately, with no aliases or
+// fallbacks. Errors name the variables only, never their values.
+export function resolveDatabaseSettings(
+  readEnv: (name: string) => string | undefined,
+): DatabaseSettings {
+  const read = (name: string) => (readEnv(name) || "").trim();
+  const missing = [
+    "SUPABASE_URL",
+    "SB_SECRET_KEY",
+    "OBS_AQIDB_SUPABASE_URL",
+    "OBS_AQIDB_SECRET_KEY",
+  ].filter((name) => !read(name));
+  if (missing.length) {
+    throw new Error(
+      `Missing required environment variable: ${missing.join(", ")}`,
+    );
+  }
+  // Rejected here so that no request-header error can ever quote a key.
+  const malformed = ["SB_SECRET_KEY", "OBS_AQIDB_SECRET_KEY"]
+    .filter((name) => !/^[\x21-\x7e]+$/.test(read(name)));
+  if (malformed.length) {
+    throw new Error(
+      `Environment variable contains characters a key cannot hold: ${
+        malformed.join(", ")
+      }`,
+    );
+  }
+  const origin = (name: string): URL => {
+    let url: URL | null = null;
+    try {
+      url = new URL(read(name));
+    } catch {
+      url = null;
+    }
+    if (
+      !url || url.protocol !== "https:" || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash
+    ) {
+      throw new Error(
+        `${name} must be a plain https URL without credentials, path, query or fragment`,
+      );
+    }
+    return url;
+  };
+  const ingestUrl = origin("SUPABASE_URL");
+  const obsUrl = origin("OBS_AQIDB_SUPABASE_URL");
+  if (ingestUrl.hostname === obsUrl.hostname) {
+    throw new Error(
+      "SUPABASE_URL and OBS_AQIDB_SUPABASE_URL must name different hosts",
+    );
+  }
+  if (read("SB_SECRET_KEY") === read("OBS_AQIDB_SECRET_KEY")) {
+    throw new Error("SB_SECRET_KEY and OBS_AQIDB_SECRET_KEY must differ");
+  }
+  return {
+    ingest: { url: ingestUrl.origin, key: read("SB_SECRET_KEY") },
+    obs: { url: obsUrl.origin, key: read("OBS_AQIDB_SECRET_KEY") },
+  };
+}
 
 export function parseRunMode(raw: string | null | undefined): RunMode {
   const value = String(raw || "").trim().toLowerCase();
@@ -273,6 +322,14 @@ export function buildRunConfig(params: {
       `backfill range exceeds ${backfillMaxDays} inclusive days`,
     );
   }
+  if (
+    params.runMode === "dry_run" &&
+    daysBetweenInclusive(startDay, endDay) > DRY_RUN_MAX_DAYS
+  ) {
+    throw new Error(
+      `dry_run range exceeds ${DRY_RUN_MAX_DAYS} inclusive days`,
+    );
+  }
   if (!Number.isInteger(params.connectorId) || params.connectorId <= 0) {
     throw new Error("connector_id must be a positive integer");
   }
@@ -327,35 +384,6 @@ export function buildDayChunks(
   return chunks;
 }
 
-export function buildReadinessPayload(
-  config: RunConfig,
-  asOfDayUtc = config.endDayUtc,
-): ReadinessRpcPayload {
-  assertIsoDay(asOfDayUtc, "asOfDayUtc");
-  return {
-    p_as_of_day_utc: asOfDayUtc,
-    p_connector_id: config.connectorId,
-    p_source_network_code: config.sourceNetworkCode,
-    p_pollutant_codes: config.pollutantCodes,
-    p_min_final_hour_coverage_ratio: config.minFinalHourCoverageRatio,
-  };
-}
-
-export function buildDailyRefreshPayload(
-  config: RunConfig,
-  chunk: { startDayUtc: string; endDayUtc: string },
-): DailyRefreshRpcPayload {
-  return {
-    p_start_day_utc: chunk.startDayUtc,
-    p_end_day_utc: chunk.endDayUtc,
-    p_connector_id: config.connectorId,
-    p_source_network_code: config.sourceNetworkCode,
-    p_pollutant_codes: config.pollutantCodes,
-    p_min_valid_hours_per_day: config.minValidHoursPerDay,
-    p_dry_run: config.dryRun,
-  };
-}
-
 export function buildSummaryRefreshPayload(
   config: RunConfig,
   asOfDayUtc = config.endDayUtc,
@@ -397,11 +425,18 @@ export function mergeDailyRefreshRows(
 export function summarizeReadinessRows(
   rows: ReadinessRpcRow[],
   asOfDayUtc: string,
+  pollutantCodes: string[],
 ): ReadinessSummary {
   return {
     checked: true,
-    ready: rows.length > 0 && rows.every((row) => row.pollutant_ready),
-    already_completed: rows.some((row) => row.already_completed),
+    ready: pollutantCodes.length > 0 &&
+      rows.every((row) => row.pollutant_ready) &&
+      pollutantCodes.every((code) =>
+        rows.filter((row) => row.pollutant_code === code).length === 1
+      ),
+    already_completed: rows.some((row) => row.already_completed === null)
+      ? null
+      : rows.some((row) => row.already_completed === true),
     as_of_day_utc: asOfDayUtc,
     final_hour_observed_at: rows[0]?.final_hour_observed_at || null,
     pollutant_rows: rows,

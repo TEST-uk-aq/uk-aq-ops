@@ -6,13 +6,15 @@ derived status in Obs AQI DB. It does not start an HTTP server.
 The batch:
 
 - recalculates yesterday and the day before yesterday on every normal daily run;
-- uses Obs AQI DB first for each daily target and validated R2 v2
-  observations as the exact-day fallback;
+- takes recent observations and readiness evidence from IngestDB, with validated
+  R2 v2 observations as the exact-day fallback;
+- never reads Obs AQI DB observations, which remains the home of all WHO
+  results, summaries and run records;
 - selects historical backfill sources from actual storage authority: validated
-  R2 when a target day manifest exists, or Obs AQI DB when that top-level
-  manifest is absent;
+  R2 when a target day manifest exists, or IngestDB when that top-level
+  manifest is absent and IngestDB can show it still holds the window;
 - selects the following `00:00` boundary independently, including mixed
-  validated-R2/Obs-AQI-DB crossover days;
+  validated-R2/IngestDB crossover days;
 - preserves the 18-valid-hour daily rule and 274-valid-day period rule;
 - refreshes rolling-year and last-complete-year status through the existing
   service-role RPCs;
@@ -28,7 +30,11 @@ The batch:
 
 - `main.ts`: direct WHO calculation and publication batch.
 - `upload_report.ts`: uploads the completed bounded report to Dropbox.
-- `who_2021_daily_core.ts`: date, readiness, RPC payload and stable JSON logic.
+- `who_2021_daily_core.ts`: database settings, date, readiness, RPC payload and
+  stable JSON logic.
+- `ingest_source.ts`: IngestDB source-day read and validation, coverage evidence
+  and the Core identity check.
+- `supabase_rpc.ts`: service-role RPC and table-read client.
 - `who_2021_parquet.ts`: Arrow/parquet conversion.
 - `r2_objects.ts`: signed R2 comparison and conditional PUT.
 - `r2_observations.ts`: signed R2 manifest/parquet validation and hour-ending
@@ -40,27 +46,50 @@ Cloudflare Scheduler is the only schedule authority.
 
 ## Run modes
 
-- `daily`: always targets yesterday and the day before yesterday.
+- `daily`: always targets yesterday and the day before yesterday. IngestDB is
+  used when readiness passes; otherwise the exact day is taken from R2.
 - `backfill`: requires `UK_AQ_WHO_2021_START_DAY_UTC` and
-  `UK_AQ_WHO_2021_END_DAY_UTC`, resolves validated R2 and Obs AQI DB authority
+  `UK_AQ_WHO_2021_END_DAY_UTC`, resolves validated R2 and IngestDB authority
   per day, commits one day at a time, and rejects ranges longer than 31
   inclusive days.
-- `dry_run`: calculates RPC counts without database upserts or R2 writes.
+- `dry_run`: reads IngestDB only, never R2, and calculates counts without
+  database upserts or R2 writes. A day without IngestDB coverage is reported as
+  unavailable. Ranges longer than 366 inclusive days are rejected.
 
 For hour-ending GOV.UK AURN data, a `day_utc` window is
 `(day 00:00, next day 00:00]`.
 When R2 is authoritative, its partition for `day` contributes only `01:00`
 through `23:00`; the following `00:00` boundary comes from validated R2 when
-the `day + 1` top-level manifest exists, or from Obs AQI DB when that initial
+the `day + 1` top-level manifest exists, or from IngestDB when that initial
 manifest is absent. Any R2 partition whose top-level manifest exists must pass
 the existing v2 day/connector/pollutant manifest and parquet checks.
 
+## IngestDB source
+
+`uk_aq_public.uk_aq_rpc_who_2021_source_day_v1` returns one day's readiness,
+daily input, boundary rows and coverage evidence as a single result. A failed or
+incomplete response is never written.
+
+Coverage needs a finished window, no sign that Prune Daily has removed needed
+rows, and at least one eligible timeseries for every pollutant. A full day also
+needs stored rows in all 24 hours and for at least half of each pollutant's
+eligible timeseries. A boundary needs a row at exactly `00:00` for at least half.
+In `daily` mode readiness decides, and only the Prune evidence also blocks.
+
+The IngestDB and Obs AQI DB eligible timeseries sets are compared on every day
+read. A difference is reported as `core_identity_mismatch`: nothing is written
+from that IngestDB input, and the run ends `failed` after its other work.
+
 ## Required runtime configuration
 
-Database:
+Database (all four are required in every run mode):
 
-- `OBS_AQIDB_SUPABASE_URL`
-- `OBS_AQIDB_SECRET_KEY`
+- `SUPABASE_URL` and `SB_SECRET_KEY` (IngestDB)
+- `OBS_AQIDB_SUPABASE_URL` and `OBS_AQIDB_SECRET_KEY` (Obs AQI DB)
+
+Each URL must be a plain `https` origin. The two databases must have different
+hosts and keys, and one database's settings never stand in for the other's.
+`UK_AQ_PUBLIC_SCHEMA` applies to Obs AQI DB only.
 
 R2 for backfill, daily fallback, JSON publication, or parquet publication:
 

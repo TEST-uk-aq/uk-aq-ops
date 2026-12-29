@@ -47,6 +47,6 @@ Deno.test("mixed-source boundary rows must be exact next-day midnight", async ()
         }],
       }),
     Error,
-    "Invalid Obs AQI DB boundary row",
+    "Invalid IngestDB boundary row",
   );
 });

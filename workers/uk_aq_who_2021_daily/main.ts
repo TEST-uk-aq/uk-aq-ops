@@ -1,10 +1,8 @@
 import { resolveWho2021Prefix } from "../shared/uk_aq_who_2021_storage.mjs";
 import {
   addDays,
-  buildDailyRefreshPayload,
   buildDayChunks,
   buildR2PublishPlan,
-  buildReadinessPayload,
   buildRunConfig,
   buildSummaryRefreshPayload,
   DailyRefreshRpcRow,
@@ -15,12 +13,29 @@ import {
   parseRunMode,
   parseTriggerMode,
   PreparedUpsertRpcRow,
-  ReadinessRpcRow,
+  resolveDatabaseSettings,
   shouldRunReadinessGate,
   stableJson,
   summarizeReadinessRows,
   SummaryRefreshRpcRow,
 } from "./who_2021_daily_core.ts";
+import {
+  assertUpsertMatchesSent,
+  assessIngestCoverage,
+  buildIngestPreparedRows,
+  checkIdentityAlignment,
+  IdentityCheckFailedError,
+  IdentityMismatch,
+  IdentityMismatchError,
+  INGEST_PUBLIC_SCHEMA,
+  ingestBoundaryRows,
+  IngestCoverageScope,
+  ingestReadinessRows,
+  IngestScope,
+  IngestSourceDay,
+  pruneEvidenceReasons,
+  readIngestSourceDay,
+} from "./ingest_source.ts";
 import {
   rowsToWho2021ParquetBytes,
   translateWho2021ParquetBatch,
@@ -54,10 +69,9 @@ import { SupabaseRpcClient } from "./supabase_rpc.ts";
 
 type RuntimeSettings = {
   outputPrefix: string;
-  client: SupabaseRpcClient;
-  dailyRefreshRpc: string;
+  ingestClient: SupabaseRpcClient;
+  obsClient: SupabaseRpcClient;
   preparedUpsertRpc: string;
-  readinessRpc: string;
   summaryRefreshRpc: string;
   parquetRowsRpc: string;
   runLogRpc: string;
@@ -74,21 +88,9 @@ type PublishSummary = {
   bytesUpdated: number;
 };
 
-const OBS_HISTORY_DAY_ROWS_RPC = "uk_aq_rpc_observs_history_day_rows";
-const TIMESERIES_AQI_HOURLY_SOURCE_RPC =
-  "uk_aq_rpc_timeseries_aqi_hourly_source";
-const OBS_BOUNDARY_PAGE_LIMIT = 20_000;
-const OBS_BOUNDARY_MAX_PAGES = 100;
-
 function optionalEnv(name: string): string | null {
   const value = (Deno.env.get(name) || "").trim();
   return value || null;
-}
-
-function requiredEnv(name: string): string {
-  const value = optionalEnv(name);
-  if (!value) throw new Error(`Missing required environment variable: ${name}`);
-  return value;
 }
 
 function parseBoolean(
@@ -111,6 +113,8 @@ function parseRatio(
 }
 
 function readSettings(now: Date): RuntimeSettings {
+  // Both databases must be configured before any database or R2 work.
+  const databases = resolveDatabaseSettings((name) => Deno.env.get(name));
   const runMode = parseRunMode(Deno.env.get("UK_AQ_WHO_2021_RUN_MODE"));
   const r2PublishEnabled = parseBoolean(
     Deno.env.get("UK_AQ_WHO_2021_R2_PUBLISH_ENABLED"),
@@ -199,20 +203,26 @@ function readSettings(now: Date): RuntimeSettings {
       );
     }
   }
+  const rpcRetries = parsePositiveInt(
+    Deno.env.get("UK_AQ_WHO_2021_RPC_RETRIES"),
+    3,
+  );
   return {
     outputPrefix: resolveWho2021Prefix({ UK_AQ_WHO_2021_R2_PREFIX: Deno.env.get("UK_AQ_WHO_2021_R2_PREFIX") }),
-    client: new SupabaseRpcClient(
-      requiredEnv("OBS_AQIDB_SUPABASE_URL"),
-      requiredEnv("OBS_AQIDB_SECRET_KEY"),
-      optionalEnv("UK_AQ_PUBLIC_SCHEMA") || "uk_aq_public",
-      parsePositiveInt(Deno.env.get("UK_AQ_WHO_2021_RPC_RETRIES"), 3),
+    ingestClient: new SupabaseRpcClient(
+      databases.ingest.url,
+      databases.ingest.key,
+      INGEST_PUBLIC_SCHEMA,
+      rpcRetries,
     ),
-    dailyRefreshRpc: optionalEnv("UK_AQ_WHO_2021_DAILY_REFRESH_RPC") ||
-      "uk_aq_rpc_who_2021_daily_status_refresh",
+    obsClient: new SupabaseRpcClient(
+      databases.obs.url,
+      databases.obs.key,
+      optionalEnv("UK_AQ_PUBLIC_SCHEMA") || "uk_aq_public",
+      rpcRetries,
+    ),
     preparedUpsertRpc: optionalEnv("UK_AQ_WHO_2021_PREPARED_UPSERT_RPC") ||
       "uk_aq_rpc_who_2021_daily_status_upsert_prepared",
-    readinessRpc: optionalEnv("UK_AQ_WHO_2021_READINESS_RPC") ||
-      "uk_aq_rpc_who_2021_readiness_check",
     summaryRefreshRpc: optionalEnv("UK_AQ_WHO_2021_SUMMARY_REFRESH_RPC") ||
       "uk_aq_rpc_who_2021_summary_refresh",
     parquetRowsRpc: "uk_aq_rpc_who_2021_r2_parquet_rows",
@@ -280,7 +290,7 @@ async function publishOutputs(args: {
   const results: R2ObjectResult[] = [];
 
   if (settings.config.parquetR2WriteEnabled) {
-    const response = await settings.client.post<unknown>(
+    const response = await settings.obsClient.post<unknown>(
       settings.parquetRowsRpc,
       {
         p_as_of_day_utc: args.publicationDay,
@@ -388,7 +398,7 @@ async function logProcessingRun(args: {
   finishedAt: string;
 }): Promise<string> {
   const { config } = args.settings;
-  const response = await args.settings.client.post<unknown>(
+  const response = await args.settings.obsClient.post<unknown>(
     args.settings.runLogRpc,
     {
       p_run_mode: config.runMode,
@@ -418,12 +428,34 @@ async function logProcessingRun(args: {
   return first.run_id;
 }
 
-type DailySourceMode = "obs_aqidb" | "r2_v2" | "unavailable";
+type ObservationSource = "ingestdb" | "r2_v2";
+type DailySourceMode = ObservationSource | "unavailable";
+
+type IdentityEvidence = {
+  identity_check: "aligned" | "mismatch" | "not_checked";
+  identity_mismatch: IdentityMismatch | null;
+};
+
+type IngestCoverageReport = {
+  covered: boolean;
+  reasons: string[];
+  read_at_utc: string;
+};
 
 type DailySourceResult = {
   day_utc: string;
   source: DailySourceMode;
-  boundary_source: "obs_aqidb" | "r2_v2" | null;
+  boundary_source: ObservationSource | null;
+  source_composition:
+    | "full_ingestdb"
+    | "full_r2"
+    | "r2_with_ingestdb_boundary"
+    | "unavailable";
+  attempted_source: ObservationSource | null;
+  attempted_boundary_source: ObservationSource | null;
+  identity_check: IdentityEvidence["identity_check"];
+  identity_mismatch: IdentityMismatch | null;
+  ingest_coverage: IngestCoverageReport | null;
   calculation_status: "usable" | "unusable" | "failed";
   valid_timeseries_days: number;
   not_enough_data_timeseries_days: number;
@@ -461,20 +493,24 @@ type R2RunEvidence = {
 };
 
 class R2PreparedRpcError extends Error {
-  constructor(message: string, readonly prepared: R2PreparedDay) {
+  constructor(
+    message: string,
+    readonly prepared: R2PreparedDay,
+    readonly mismatch: IdentityMismatch | null,
+  ) {
     super(message);
     this.name = "R2PreparedRpcError";
   }
 }
 
-class ObsBackfillSourceError extends Error {
+class IngestBackfillSourceError extends Error {
   constructor(
     message: string,
     readonly metrics: R2ReadMetrics,
-    readonly reason: "database_full_day_failed" | "database_boundary_failed",
+    readonly reasons: string[],
   ) {
     super(message);
-    this.name = "ObsBackfillSourceError";
+    this.name = "IngestBackfillSourceError";
   }
 }
 
@@ -524,252 +560,141 @@ function preparedRowAsDailyRefresh(
   };
 }
 
-async function refreshObsDay(
-  settings: RuntimeSettings,
+function messageOf(error: unknown, limit = 300): string {
+  return String(error instanceof Error ? error.message : error).slice(0, limit);
+}
+
+function ingestScope(
+  config: RuntimeSettings["config"],
   dayUtc: string,
-): Promise<DailyRefreshRpcRow> {
-  const response = await settings.client.post<unknown>(
-    settings.dailyRefreshRpc,
-    buildDailyRefreshPayload(settings.config, {
-      startDayUtc: dayUtc,
-      endDayUtc: dayUtc,
-    }),
-  );
-  if (response.error) {
-    throw new Error(`daily refresh RPC failed: ${response.error.message}`);
-  }
-  const row = parseRows<DailyRefreshRpcRow>(response.data)[0];
-  if (!row) throw new Error(`daily refresh RPC returned no row for ${dayUtc}`);
-  return row;
-}
-
-type ObsHistoryRow = {
-  timeseriesId: number;
-  observedAtUtc: string;
-  value: number | null;
-};
-
-function parseObsHistoryRows(
-  payload: unknown,
-  dayUtc: string,
-): ObsHistoryRow[] {
-  if (!Array.isArray(payload)) {
-    throw new Error(
-      `Obs AQI DB history RPC returned no row array for ${dayUtc}`,
-    );
-  }
-  const startMs = Date.parse(`${dayUtc}T00:00:00.000Z`);
-  const endMs = startMs + 24 * 60 * 60 * 1000;
-  return payload.map((value, index) => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error(
-        `Obs AQI DB history RPC row ${index} is not an object for ${dayUtc}`,
-      );
-    }
-    const row = value as Record<string, unknown>;
-    const timeseriesId = Number(row.timeseries_id);
-    const observedMs = Date.parse(String(row.observed_at || ""));
-    const numericValue = row.value === null || row.value === undefined
-      ? null
-      : Number(row.value);
-    if (
-      !Number.isSafeInteger(timeseriesId) ||
-      timeseriesId <= 0 ||
-      !Number.isFinite(observedMs) ||
-      observedMs < startMs ||
-      observedMs >= endMs ||
-      (numericValue !== null && !Number.isFinite(numericValue))
-    ) {
-      throw new Error(
-        `Obs AQI DB history RPC row ${index} is invalid for ${dayUtc}`,
-      );
-    }
-    return {
-      timeseriesId,
-      observedAtUtc: new Date(observedMs).toISOString(),
-      value: numericValue,
-    };
-  });
-}
-
-function compareObsHistoryRows(
-  left: Pick<ObsHistoryRow, "timeseriesId" | "observedAtUtc">,
-  right: Pick<ObsHistoryRow, "timeseriesId" | "observedAtUtc">,
-): number {
-  if (left.timeseriesId !== right.timeseriesId) {
-    return left.timeseriesId - right.timeseriesId;
-  }
-  return left.observedAtUtc.localeCompare(right.observedAtUtc);
-}
-
-async function readObsBoundaryRows(
-  settings: RuntimeSettings,
-  boundaryDayUtc: string,
-): Promise<R2ObservationRow[]> {
-  const boundaryAt = `${boundaryDayUtc}T00:00:00.000Z`;
-  let cursor: Pick<ObsHistoryRow, "timeseriesId" | "observedAtUtc"> | null =
-    null;
-  const exactRows: ObsHistoryRow[] = [];
-
-  for (let page = 0; page < OBS_BOUNDARY_MAX_PAGES; page += 1) {
-    const response = await settings.client.post<unknown>(
-      OBS_HISTORY_DAY_ROWS_RPC,
-      {
-        p_day_utc: boundaryDayUtc,
-        p_connector_id: settings.config.connectorId,
-        p_after_timeseries_id: cursor?.timeseriesId || null,
-        p_after_observed_at: cursor?.observedAtUtc || null,
-        p_limit: OBS_BOUNDARY_PAGE_LIMIT,
-      },
-    );
-    if (response.error) {
-      throw new Error(
-        `Obs AQI DB boundary history RPC failed for ${boundaryDayUtc}: ${response.error.message}`,
-      );
-    }
-    const rows = parseObsHistoryRows(response.data, boundaryDayUtc);
-    if (!rows.length) {
-      return await identifyObsBoundaryRows(
-        settings,
-        boundaryAt,
-        exactRows,
-      );
-    }
-    for (const row of rows) {
-      if (cursor && compareObsHistoryRows(row, cursor) <= 0) {
-        throw new Error(
-          `Obs AQI DB boundary history RPC did not advance for ${boundaryDayUtc}`,
-        );
-      }
-      cursor = row;
-      if (row.observedAtUtc === boundaryAt) exactRows.push(row);
-    }
-    if (rows.length < OBS_BOUNDARY_PAGE_LIMIT) {
-      return await identifyObsBoundaryRows(settings, boundaryAt, exactRows);
-    }
-  }
-  throw new Error(
-    `Obs AQI DB boundary history RPC exceeded ${OBS_BOUNDARY_MAX_PAGES} pages for ${boundaryDayUtc}`,
-  );
-}
-
-async function identifyObsBoundaryRows(
-  settings: RuntimeSettings,
-  boundaryAt: string,
-  rows: ObsHistoryRow[],
-): Promise<R2ObservationRow[]> {
-  const timeseriesIds = [...new Set(rows.map((row) => row.timeseriesId))];
-  if (!timeseriesIds.length) return [];
-  const boundaryEnd = new Date(Date.parse(boundaryAt) + 60 * 60 * 1000)
-    .toISOString();
-  const response = await settings.client.post<unknown>(
-    TIMESERIES_AQI_HOURLY_SOURCE_RPC,
-    {
-      p_window_start: boundaryAt,
-      p_window_end: boundaryEnd,
-      p_timeseries_ids: timeseriesIds,
-    },
-  );
-  if (response.error) {
-    throw new Error(
-      `Obs AQI DB boundary identity RPC failed for ${boundaryAt}: ${response.error.message}`,
-    );
-  }
-  if (!Array.isArray(response.data)) {
-    throw new Error(
-      `Obs AQI DB boundary identity RPC returned no row array for ${boundaryAt}`,
-    );
-  }
-
-  const identities = new Map<
-    number,
-    { stationId: number | null; pollutantCode: string }
-  >();
-  for (const [index, value] of response.data.entries()) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error(
-        `Obs AQI DB boundary identity row ${index} is not an object for ${boundaryAt}`,
-      );
-    }
-    const row = value as Record<string, unknown>;
-    const timeseriesId = Number(row.timeseries_id);
-    const connectorId = Number(row.connector_id);
-    const pollutantCode = String(row.pollutant_code || "").trim()
-      .toLowerCase();
-    const timestampMs = Date.parse(String(row.timestamp_hour_utc || ""));
-    const stationId = row.station_id === null || row.station_id === undefined
-      ? null
-      : Number(row.station_id);
-    if (
-      !Number.isSafeInteger(timeseriesId) ||
-      timeseriesId <= 0 ||
-      !Number.isSafeInteger(connectorId) ||
-      !Number.isFinite(timestampMs) ||
-      new Date(timestampMs).toISOString() !== boundaryAt ||
-      (
-        stationId !== null &&
-        (!Number.isSafeInteger(stationId) || stationId <= 0)
-      )
-    ) {
-      throw new Error(
-        `Obs AQI DB boundary identity row ${index} is invalid for ${boundaryAt}`,
-      );
-    }
-    if (
-      connectorId !== settings.config.connectorId ||
-      !settings.config.pollutantCodes.includes(pollutantCode)
-    ) {
-      continue;
-    }
-    const existing = identities.get(timeseriesId);
-    if (
-      existing &&
-      (
-        existing.stationId !== stationId ||
-        existing.pollutantCode !== pollutantCode
-      )
-    ) {
-      throw new Error(
-        `Obs AQI DB boundary identity is contradictory for timeseries_id ${timeseriesId}`,
-      );
-    }
-    identities.set(timeseriesId, { stationId, pollutantCode });
-  }
-
-  return rows.flatMap((row) => {
-    const identity = identities.get(row.timeseriesId);
-    if (!identity) return [];
-    return [{
-      connectorId: settings.config.connectorId,
-      stationId: identity.stationId,
-      timeseriesId: row.timeseriesId,
-      pollutantCode: identity.pollutantCode,
-      observedAtUtc: boundaryAt,
-      value: row.value,
-    }];
-  });
-}
-
-async function readinessForDay(
-  settings: RuntimeSettings,
-  dayUtc: string,
-): Promise<ReturnType<typeof summarizeReadinessRows>> {
-  const response = await settings.client.post<unknown>(
-    settings.readinessRpc,
-    buildReadinessPayload(settings.config, dayUtc),
-  );
-  if (response.error) {
-    throw new Error(`readiness RPC failed: ${response.error.message}`);
-  }
-  return summarizeReadinessRows(
-    parseRows<ReadinessRpcRow>(response.data),
+): IngestScope {
+  return {
     dayUtc,
+    connectorId: config.connectorId,
+    sourceNetworkCode: config.sourceNetworkCode,
+    pollutantCodes: config.pollutantCodes,
+    minFinalHourCoverageRatio: config.minFinalHourCoverageRatio,
+  };
+}
+
+function coverageReport(
+  source: IngestSourceDay,
+  scope: IngestCoverageScope,
+): IngestCoverageReport {
+  return {
+    ...assessIngestCoverage(source, scope),
+    read_at_utc: source.readAtUtc,
+  };
+}
+
+async function checkDayIdentity(
+  settings: RuntimeSettings,
+  source: IngestSourceDay,
+  warnings: string[],
+): Promise<IdentityEvidence> {
+  try {
+    await checkIdentityAlignment({
+      client: settings.obsClient,
+      rpcName: settings.preparedUpsertRpc,
+      source,
+      minValidHoursPerDay: settings.config.minValidHoursPerDay,
+    });
+    return { identity_check: "aligned", identity_mismatch: null };
+  } catch (error) {
+    warnings.push(messageOf(error, 400));
+    return error instanceof IdentityMismatchError
+      ? { identity_check: "mismatch", identity_mismatch: error.mismatch }
+      : { identity_check: "not_checked", identity_mismatch: null };
+  }
+}
+
+// The mirror can change between the day's identity check and a write, so a
+// failed write compares the sets again to keep a difference's own reason.
+async function mismatchAfterFailedWrite(
+  settings: RuntimeSettings,
+  source: IngestSourceDay,
+): Promise<IdentityMismatch | null> {
+  // The caller reports the write error, so the recheck's warning is not kept.
+  return (await checkDayIdentity(settings, source, [])).identity_mismatch;
+}
+
+// Informational only: a failed lookup never affects readiness or recalculation.
+async function priorSuccessfulRun(
+  settings: RuntimeSettings,
+  dayUtc: string,
+  warnings: string[],
+): Promise<boolean | null> {
+  const response = await settings.obsClient.selectRows<unknown>(
+    "who_2021_processing_runs",
+    {
+      select: "run_id",
+      latest_complete_day_utc: `eq.${dayUtc}`,
+      source_network_code: `eq.${settings.config.sourceNetworkCode}`,
+      run_status: "eq.ok",
+      "summary_json->>phase_3_completed": "eq.true",
+      limit: "1",
+    },
+    "uk_aq_ops",
   );
+  if (response.error || !Array.isArray(response.data)) {
+    warnings.push(
+      `Earlier-run indication was unavailable for ${dayUtc}: ${
+        (response.error?.message || "no row array").slice(0, 300)
+      }`,
+    );
+    return null;
+  }
+  return response.data.length > 0;
+}
+
+function dailySourceRecord(args: {
+  dayUtc: string;
+  source: DailySourceMode;
+  boundarySource?: ObservationSource;
+  attemptedSource: ObservationSource | null;
+  attemptedBoundarySource: ObservationSource | null;
+  identity: IdentityEvidence;
+  coverage: IngestCoverageReport | null;
+  calculationStatus: DailySourceResult["calculation_status"];
+  row?: DailyRefreshRpcRow;
+  preparedRowCount?: number;
+  reasons: string[];
+  error?: string;
+}): DailySourceResult {
+  const boundarySource = args.source === "unavailable"
+    ? null
+    : args.boundarySource || args.source;
+  return {
+    day_utc: args.dayUtc,
+    source: args.source,
+    boundary_source: boundarySource,
+    source_composition: args.source === "unavailable"
+      ? "unavailable"
+      : args.source === "ingestdb"
+      ? "full_ingestdb"
+      : boundarySource === "ingestdb"
+      ? "r2_with_ingestdb_boundary"
+      : "full_r2",
+    attempted_source: args.attemptedSource,
+    attempted_boundary_source: args.attemptedBoundarySource,
+    identity_check: args.identity.identity_check,
+    identity_mismatch: args.identity.identity_mismatch,
+    ingest_coverage: args.coverage,
+    calculation_status: args.calculationStatus,
+    valid_timeseries_days: args.row?.valid_timeseries_days || 0,
+    not_enough_data_timeseries_days:
+      args.row?.not_enough_data_timeseries_days || 0,
+    rows_upserted: args.row?.rows_upserted || 0,
+    prepared_daily_row_count: args.preparedRowCount || 0,
+    reasons: args.reasons,
+    error: args.error || null,
+  };
 }
 
 async function refreshR2Day(
   settings: RuntimeSettings,
   dayUtc: string,
+  ingest: IngestSourceDay | null,
 ): Promise<{ prepared: R2PreparedDay; rpc: DailyRefreshRpcRow }> {
   if (!settings.r2) {
     throw new Error("R2 fallback is unavailable because R2 is not configured");
@@ -783,16 +708,16 @@ async function refreshR2Day(
   });
   return {
     prepared,
-    rpc: await upsertPreparedDay(settings, dayUtc, prepared),
+    rpc: await upsertPreparedDay(settings, dayUtc, prepared, ingest),
   };
 }
 
-async function upsertPreparedDay(
+async function callPreparedUpsert(
   settings: RuntimeSettings,
   dayUtc: string,
-  prepared: R2PreparedDay,
-): Promise<DailyRefreshRpcRow> {
-  const response = await settings.client.post<unknown>(
+  preparedRows: R2PreparedDay["preparedRows"],
+): Promise<PreparedUpsertRpcRow> {
+  const response = await settings.obsClient.post<unknown>(
     settings.preparedUpsertRpc,
     {
       p_day_utc: dayUtc,
@@ -800,22 +725,57 @@ async function upsertPreparedDay(
       p_source_network_code: settings.config.sourceNetworkCode,
       p_pollutant_codes: settings.config.pollutantCodes,
       p_min_valid_hours_per_day: settings.config.minValidHoursPerDay,
-      p_prepared_rows: prepared.preparedRows,
+      p_prepared_rows: preparedRows,
       p_dry_run: settings.config.dryRun,
     },
   );
   if (response.error) {
-    throw new R2PreparedRpcError(
-      `prepared upsert RPC failed: ${response.error.message}`,
-      prepared,
-    );
+    throw new Error(`prepared upsert RPC failed: ${response.error.message}`);
   }
   const row = parseRows<PreparedUpsertRpcRow>(response.data)[0];
   if (!row) {
-    throw new R2PreparedRpcError(
-      `prepared upsert RPC returned no row for ${dayUtc}`,
-      prepared,
+    throw new Error(`prepared upsert RPC returned no row for ${dayUtc}`);
+  }
+  return row;
+}
+
+async function upsertPreparedDay(
+  settings: RuntimeSettings,
+  dayUtc: string,
+  prepared: R2PreparedDay,
+  ingest: IngestSourceDay | null,
+): Promise<DailyRefreshRpcRow> {
+  try {
+    return preparedRowAsDailyRefresh(
+      await callPreparedUpsert(settings, dayUtc, prepared.preparedRows),
     );
+  } catch (error) {
+    throw new R2PreparedRpcError(
+      error instanceof Error ? error.message : String(error),
+      prepared,
+      ingest ? await mismatchAfterFailedWrite(settings, ingest) : null,
+    );
+  }
+}
+
+async function upsertIngestDay(
+  settings: RuntimeSettings,
+  source: IngestSourceDay,
+): Promise<DailyRefreshRpcRow> {
+  const preparedRows = buildIngestPreparedRows(
+    source,
+    settings.config.minValidHoursPerDay,
+  );
+  let row: PreparedUpsertRpcRow;
+  try {
+    row = await callPreparedUpsert(settings, source.dayUtc, preparedRows);
+  } catch (error) {
+    const mismatch = await mismatchAfterFailedWrite(settings, source);
+    if (mismatch) throw new IdentityMismatchError(source.dayUtc, mismatch);
+    throw error;
+  }
+  if (!settings.config.dryRun) {
+    assertUpsertMatchesSent(source, preparedRows, row);
   }
   return preparedRowAsDailyRefresh(row);
 }
@@ -866,8 +826,13 @@ export async function runWho2021Daily(): Promise<void> {
       ) {
         const metrics = createR2ReadMetrics();
         const manifestCache = createR2ManifestCache();
-        let attemptedTargetSource: DailySourceMode = "unavailable";
-        let attemptedBoundarySource: "obs_aqidb" | "r2_v2" | null = null;
+        let attemptedTargetSource: ObservationSource | null = null;
+        let attemptedBoundarySource: ObservationSource | null = null;
+        let identity: IdentityEvidence = {
+          identity_check: "not_checked",
+          identity_mismatch: null,
+        };
+        let coverage: IngestCoverageReport | null = null;
         try {
           if (!settings.r2) {
             throw new Error(
@@ -876,6 +841,7 @@ export async function runWho2021Daily(): Promise<void> {
           }
           const readObject: R2ObjectReader = createR2ObjectReader(settings.r2);
           attemptedTargetSource = "r2_v2";
+          let targetInR2 = true;
           try {
             await probeValidatedObservationDayManifest({
               readObject,
@@ -884,106 +850,10 @@ export async function runWho2021Daily(): Promise<void> {
               manifestCache,
             });
           } catch (error) {
-            if (isAbsentR2ObservationDayManifest(error, dayUtc)) {
-              attemptedTargetSource = "obs_aqidb";
-              attemptedBoundarySource = "obs_aqidb";
-              let row: DailyRefreshRpcRow;
-              try {
-                row = await refreshObsDay(settings, dayUtc);
-              } catch (databaseError) {
-                throw new ObsBackfillSourceError(
-                  `Obs AQI DB full-day source failed for ${dayUtc}: ${
-                    String(
-                      databaseError instanceof Error
-                        ? databaseError.message
-                        : databaseError,
-                    ).slice(0, 320)
-                  }`,
-                  metrics,
-                  "database_full_day_failed",
-                );
-              }
-              dailyRows.push(row);
-              completedDays.push(dayUtc);
-              dailySources.push({
-                day_utc: dayUtc,
-                source: "obs_aqidb",
-                boundary_source: "obs_aqidb",
-                calculation_status: row.valid_timeseries_days > 0
-                  ? "usable"
-                  : "unusable",
-                valid_timeseries_days: row.valid_timeseries_days,
-                not_enough_data_timeseries_days:
-                  row.not_enough_data_timeseries_days,
-                rows_upserted: row.rows_upserted,
-                prepared_daily_row_count: 0,
-                reasons: row.valid_timeseries_days > 0
-                  ? [
-                    "r2_target_manifest_absent",
-                    "database_backfill_used",
-                  ]
-                  : [
-                    "r2_target_manifest_absent",
-                    "database_backfill_zero_valid_days",
-                  ],
-                error: null,
-              });
-              continue;
-            }
-            throw new R2ObservationReadError(
-              `WHO target day manifest ${dayUtc} failed validation: ${
-                String(error instanceof Error ? error.message : error).slice(
-                  0,
-                  320,
-                )
-              }`,
-              {
-                ...metrics,
-                manifestKeys: [...new Set(metrics.manifestKeys)],
-              },
-            );
-          }
-
-          const boundaryDayUtc = addDays(dayUtc, 1);
-          let boundarySource: "r2_v2" | "obs_aqidb" = "r2_v2";
-          attemptedBoundarySource = boundarySource;
-          let boundaryRows: R2ObservationRow[] | undefined;
-          try {
-            await probeValidatedObservationDayManifest({
-              readObject,
-              dayUtc: boundaryDayUtc,
-              metrics,
-              manifestCache,
-            });
-          } catch (error) {
-            if (isAbsentR2ObservationDayManifest(error, boundaryDayUtc)) {
-              boundarySource = "obs_aqidb";
-              attemptedBoundarySource = boundarySource;
-              try {
-                boundaryRows = await readObsBoundaryRows(
-                  settings,
-                  boundaryDayUtc,
-                );
-              } catch (boundaryError) {
-                throw new ObsBackfillSourceError(
-                  `Obs AQI DB boundary source failed for ${boundaryDayUtc}: ${
-                    String(
-                      boundaryError instanceof Error
-                        ? boundaryError.message
-                        : boundaryError,
-                    ).slice(0, 320)
-                  }`,
-                  metrics,
-                  "database_boundary_failed",
-                );
-              }
-            } else {
+            if (!isAbsentR2ObservationDayManifest(error, dayUtc)) {
               throw new R2ObservationReadError(
-                `WHO boundary day manifest ${boundaryDayUtc} failed validation: ${
-                  String(error instanceof Error ? error.message : error).slice(
-                    0,
-                    320,
-                  )
+                `WHO target day manifest ${dayUtc} failed validation: ${
+                  messageOf(error, 320)
                 }`,
                 {
                   ...metrics,
@@ -991,6 +861,159 @@ export async function runWho2021Daily(): Promise<void> {
                 },
               );
             }
+            targetInR2 = false;
+          }
+
+          const boundaryDayUtc = addDays(dayUtc, 1);
+          let boundarySource: ObservationSource = "ingestdb";
+          if (targetInR2) {
+            boundarySource = "r2_v2";
+            attemptedBoundarySource = boundarySource;
+            try {
+              await probeValidatedObservationDayManifest({
+                readObject,
+                dayUtc: boundaryDayUtc,
+                metrics,
+                manifestCache,
+              });
+            } catch (error) {
+              if (!isAbsentR2ObservationDayManifest(error, boundaryDayUtc)) {
+                throw new R2ObservationReadError(
+                  `WHO boundary day manifest ${boundaryDayUtc} failed validation: ${
+                    messageOf(error, 320)
+                  }`,
+                  {
+                    ...metrics,
+                    manifestKeys: [...new Set(metrics.manifestKeys)],
+                  },
+                );
+              }
+              boundarySource = "ingestdb";
+            }
+          }
+
+          // IngestDB is read on every day for the identity check. Its rows are
+          // only used where R2 lacks part of the WHO window.
+          const needsIngest = !targetInR2 || boundarySource === "ingestdb";
+          if (!targetInR2) attemptedTargetSource = "ingestdb";
+          if (needsIngest) attemptedBoundarySource = "ingestdb";
+          let ingest: IngestSourceDay | null = null;
+          let ingestError: unknown = null;
+          try {
+            ingest = await readIngestSourceDay(
+              settings.ingestClient,
+              ingestScope(config, dayUtc),
+            );
+          } catch (error) {
+            ingestError = error;
+          }
+          if (ingest) {
+            identity = await checkDayIdentity(settings, ingest, warnings);
+          }
+
+          let boundaryRows: R2ObservationRow[] | undefined;
+          if (needsIngest) {
+            const failureReason = targetInR2
+              ? "ingestdb_boundary_failed"
+              : "ingestdb_full_day_failed";
+            const failurePrefix = `IngestDB ${
+              targetInR2 ? "boundary" : "full-day"
+            } source failed for ${dayUtc}`;
+            if (!ingest) {
+              throw new IngestBackfillSourceError(
+                `${failurePrefix}: ${messageOf(ingestError, 320)}`,
+                metrics,
+                [failureReason],
+              );
+            }
+            coverage = coverageReport(
+              ingest,
+              targetInR2 ? "boundary" : "full_day",
+            );
+            const blockers: string[] = [];
+            if (identity.identity_check === "not_checked") {
+              blockers.push("core_identity_check_failed");
+            }
+            if (!coverage.covered) blockers.push("ingestdb_coverage_unproven");
+            // A mismatch alone leaves the run going; anything else stops it.
+            const stopsRun = blockers.length > 0;
+            if (identity.identity_check === "mismatch") {
+              blockers.push("core_identity_mismatch");
+            }
+            if (stopsRun) {
+              throw new IngestBackfillSourceError(
+                `${failurePrefix}: ${
+                  [...blockers, ...coverage.reasons].join(", ")
+                }`,
+                metrics,
+                blockers,
+              );
+            }
+
+            let ingestRow: DailyRefreshRpcRow | null = null;
+            if (identity.identity_check === "aligned" && !targetInR2) {
+              try {
+                ingestRow = await upsertIngestDay(settings, ingest);
+              } catch (error) {
+                if (!(error instanceof IdentityMismatchError)) {
+                  throw new IngestBackfillSourceError(
+                    `${failurePrefix}: ${messageOf(error, 320)}`,
+                    metrics,
+                    [failureReason],
+                  );
+                }
+                identity = {
+                  identity_check: "mismatch",
+                  identity_mismatch: error.mismatch,
+                };
+                warnings.push(error.message);
+              }
+            }
+            if (identity.identity_check === "mismatch") {
+              accumulateR2Evidence(r2Evidence, metrics, 0);
+              dailySources.push(dailySourceRecord({
+                dayUtc,
+                source: "unavailable",
+                attemptedSource: attemptedTargetSource,
+                attemptedBoundarySource,
+                identity,
+                coverage,
+                calculationStatus: "failed",
+                reasons: ["core_identity_mismatch"],
+                error: `core_identity_mismatch for ${dayUtc}`,
+              }));
+              continue;
+            }
+            if (ingestRow) {
+              dailyRows.push(ingestRow);
+              completedDays.push(dayUtc);
+              dailySources.push(dailySourceRecord({
+                dayUtc,
+                source: "ingestdb",
+                attemptedSource: attemptedTargetSource,
+                attemptedBoundarySource,
+                identity,
+                coverage,
+                calculationStatus: ingestRow.valid_timeseries_days > 0
+                  ? "usable"
+                  : "unusable",
+                row: ingestRow,
+                reasons: [
+                  "r2_target_manifest_absent",
+                  ingestRow.valid_timeseries_days > 0
+                    ? "ingestdb_backfill_used"
+                    : "ingestdb_backfill_zero_valid_days",
+                ],
+              }));
+              continue;
+            }
+            boundaryRows = ingestBoundaryRows(ingest);
+          } else if (!ingest) {
+            warnings.push(
+              `Core identity was not checked for ${dayUtc}: ${
+                messageOf(ingestError)
+              }`,
+            );
           }
 
           const prepared = await prepareWhoDailyRowsFromR2({
@@ -1003,7 +1026,12 @@ export async function runWho2021Daily(): Promise<void> {
             metrics,
             manifestCache,
           });
-          const rpc = await upsertPreparedDay(settings, dayUtc, prepared);
+          const rpc = await upsertPreparedDay(
+            settings,
+            dayUtc,
+            prepared,
+            ingest,
+          );
           dailyRows.push(rpc);
           accumulateR2Evidence(
             r2Evidence,
@@ -1011,34 +1039,32 @@ export async function runWho2021Daily(): Promise<void> {
             prepared.preparedRows.length,
           );
           completedDays.push(dayUtc);
-          dailySources.push({
-            day_utc: dayUtc,
+          dailySources.push(dailySourceRecord({
+            dayUtc,
             source: "r2_v2",
-            boundary_source: boundarySource,
-            calculation_status: rpc.valid_timeseries_days > 0
+            boundarySource,
+            attemptedSource: attemptedTargetSource,
+            attemptedBoundarySource,
+            identity,
+            coverage,
+            calculationStatus: rpc.valid_timeseries_days > 0
               ? "usable"
               : "unusable",
-            valid_timeseries_days: rpc.valid_timeseries_days,
-            not_enough_data_timeseries_days:
-              rpc.not_enough_data_timeseries_days,
-            rows_upserted: rpc.rows_upserted,
-            prepared_daily_row_count: prepared.preparedRows.length,
-            reasons: rpc.valid_timeseries_days > 0
-              ? [
-                "r2_target_used",
-                boundarySource === "r2_v2"
-                  ? "r2_boundary_used"
-                  : "database_boundary_used",
-              ]
-              : [
-                "r2_target_used",
-                boundarySource === "r2_v2"
-                  ? "r2_boundary_used"
-                  : "database_boundary_used",
-                "backfill_zero_valid_days",
-              ],
-            error: null,
-          });
+            row: rpc,
+            preparedRowCount: prepared.preparedRows.length,
+            reasons: [
+              "r2_target_used",
+              boundarySource === "r2_v2"
+                ? "r2_boundary_used"
+                : "ingestdb_boundary_used",
+              ...(identity.identity_check === "mismatch"
+                ? ["core_identity_mismatch"]
+                : []),
+              ...(rpc.valid_timeseries_days > 0
+                ? []
+                : ["backfill_zero_valid_days"]),
+            ],
+          }));
         } catch (error) {
           failedDay = dayUtc;
           if (error instanceof R2PreparedRpcError) {
@@ -1047,29 +1073,38 @@ export async function runWho2021Daily(): Promise<void> {
               error.prepared.metrics,
               error.prepared.preparedRows.length,
             );
+            if (error.mismatch) {
+              identity = {
+                identity_check: "mismatch",
+                identity_mismatch: error.mismatch,
+              };
+            }
           } else if (error instanceof R2ObservationReadError) {
             accumulateR2Evidence(r2Evidence, error.metrics, 0);
             r2ValidationFailed = true;
-          } else if (error instanceof ObsBackfillSourceError) {
+          } else if (error instanceof IngestBackfillSourceError) {
             accumulateR2Evidence(r2Evidence, error.metrics, 0);
           } else {
             r2ValidationFailed = true;
           }
-          dailySources.push({
-            day_utc: dayUtc,
-            source: attemptedTargetSource,
-            boundary_source: attemptedBoundarySource,
-            calculation_status: "failed",
-            valid_timeseries_days: 0,
-            not_enough_data_timeseries_days: 0,
-            rows_upserted: 0,
-            prepared_daily_row_count: 0,
-            reasons: error instanceof ObsBackfillSourceError
-              ? [error.reason]
-              : ["r2_backfill_failed"],
-            error: String(error instanceof Error ? error.message : error)
-              .slice(0, 500),
-          });
+          dailySources.push(dailySourceRecord({
+            dayUtc,
+            source: "unavailable",
+            attemptedSource: attemptedTargetSource,
+            attemptedBoundarySource,
+            identity,
+            coverage,
+            calculationStatus: "failed",
+            reasons: error instanceof IngestBackfillSourceError
+              ? error.reasons
+              : [
+                "r2_backfill_failed",
+                ...(identity.identity_check === "mismatch"
+                  ? ["core_identity_mismatch"]
+                  : []),
+              ],
+            error: messageOf(error, 500),
+          }));
           throw error;
         }
       }
@@ -1090,117 +1125,149 @@ export async function runWho2021Daily(): Promise<void> {
           config.endDayUtc,
         )
       ) {
-        let readinessReady = false;
+        const gateEnabled = shouldRunReadinessGate(config);
         const sourceReasons: string[] = [];
-        try {
-          const dayReadiness = shouldRunReadinessGate(config)
-            ? await readinessForDay(settings, dayUtc)
-            : {
-              checked: false,
-              ready: true,
-              already_completed: false,
-              as_of_day_utc: dayUtc,
-              final_hour_observed_at: null,
-              pollutant_rows: [],
-            };
-          readinessByDay[dayUtc] = dayReadiness;
-          readinessReady = dayReadiness.ready;
-          if (!readinessReady) sourceReasons.push("database_not_ready");
-          if (dayReadiness.already_completed) {
-            warnings.push(
-              `A prior successful run covered ${dayUtc}; recalculation continued as required.`,
-            );
-          }
-        } catch (error) {
+        let ingest: IngestSourceDay | null = null;
+        let identity: IdentityEvidence = {
+          identity_check: "not_checked",
+          identity_mismatch: null,
+        };
+        let coverage: IngestCoverageReport | null = null;
+        if (!gateEnabled) {
           readinessByDay[dayUtc] = {
-            checked: true,
-            ready: false,
-            error: errorRecord(error),
+            checked: false,
+            ready: true,
+            already_completed: false,
+            as_of_day_utc: dayUtc,
+            final_hour_observed_at: null,
+            pollutant_rows: [],
           };
-          warnings.push(
-            `Obs AQI DB readiness was unavailable for ${dayUtc}; exact-day R2 fallback was attempted.`,
+        }
+        try {
+          ingest = await readIngestSourceDay(
+            settings.ingestClient,
+            ingestScope(config, dayUtc),
           );
-          sourceReasons.push("database_readiness_failed");
+        } catch (error) {
+          if (gateEnabled) {
+            readinessByDay[dayUtc] = {
+              checked: true,
+              ready: false,
+              error: errorRecord(error),
+            };
+          }
+          sourceReasons.push(
+            gateEnabled ? "ingestdb_readiness_failed" : "ingestdb_read_failed",
+          );
+          warnings.push(
+            `IngestDB was unavailable for ${dayUtc}; exact-day R2 fallback was attempted: ${
+              messageOf(error)
+            }`,
+          );
         }
 
-        if (readinessReady) {
-          try {
-            const row = await refreshObsDay(settings, dayUtc);
-            if (row.valid_timeseries_days > 0) {
-              dailyRows.push(row);
-              completedDays.push(dayUtc);
-              dailySources.push({
-                day_utc: dayUtc,
-                source: "obs_aqidb",
-                boundary_source: "obs_aqidb",
-                calculation_status: "usable",
-                valid_timeseries_days: row.valid_timeseries_days,
-                not_enough_data_timeseries_days:
-                  row.not_enough_data_timeseries_days,
-                rows_upserted: row.rows_upserted,
-                prepared_daily_row_count: 0,
-                reasons: ["database_used"],
-                error: null,
-              });
-              continue;
-            }
-            sourceReasons.push("database_ready_but_zero_valid_days");
-            warnings.push(
-              `Obs AQI DB refresh returned zero valid timeseries days for ${dayUtc}; exact-day R2 fallback was attempted.`,
+        if (ingest) {
+          identity = await checkDayIdentity(settings, ingest, warnings);
+          coverage = coverageReport(ingest, "full_day");
+          if (gateEnabled) {
+            const alreadyCompleted = await priorSuccessfulRun(
+              settings,
+              dayUtc,
+              warnings,
             );
+            const dayReadiness = summarizeReadinessRows(
+              ingestReadinessRows(ingest, alreadyCompleted),
+              dayUtc,
+              config.pollutantCodes,
+            );
+            readinessByDay[dayUtc] = dayReadiness;
+            if (!dayReadiness.ready) sourceReasons.push("ingestdb_not_ready");
+            if (dayReadiness.already_completed) {
+              warnings.push(
+                `A prior successful run covered ${dayUtc}; recalculation continued as required.`,
+              );
+            }
+          }
+          if (pruneEvidenceReasons(ingest, "full_day").length) {
+            sourceReasons.push("ingestdb_prune_evidence");
+          }
+          if (identity.identity_check === "mismatch") {
+            sourceReasons.push("core_identity_mismatch");
+          } else if (identity.identity_check === "not_checked") {
+            sourceReasons.push("core_identity_check_failed");
+          }
+          const usableRows = buildIngestPreparedRows(
+            ingest,
+            config.minValidHoursPerDay,
+          ).filter((row) => row.daily_mean_ugm3 !== null);
+          if (!usableRows.length) {
+            sourceReasons.push("ingestdb_zero_valid_days");
+          }
+        }
+
+        if (ingest && !sourceReasons.length) {
+          try {
+            const row = await upsertIngestDay(settings, ingest);
+            dailyRows.push(row);
+            completedDays.push(dayUtc);
+            dailySources.push(dailySourceRecord({
+              dayUtc,
+              source: "ingestdb",
+              attemptedSource: "ingestdb",
+              attemptedBoundarySource: "ingestdb",
+              identity,
+              coverage,
+              calculationStatus: "usable",
+              row,
+              reasons: ["ingestdb_used"],
+            }));
+            continue;
           } catch (error) {
-            sourceReasons.push("database_refresh_failed");
+            if (error instanceof IdentityMismatchError) {
+              identity = {
+                identity_check: "mismatch",
+                identity_mismatch: error.mismatch,
+              };
+              sourceReasons.push("core_identity_mismatch");
+            } else {
+              sourceReasons.push("ingestdb_write_failed");
+            }
             warnings.push(
-              `Obs AQI DB refresh failed for ${dayUtc}; exact-day R2 fallback was attempted: ${
-                String(error instanceof Error ? error.message : error).slice(
-                  0,
-                  300,
-                )
+              `IngestDB write failed for ${dayUtc}; exact-day R2 fallback was attempted: ${
+                messageOf(error)
               }`,
             );
           }
         }
 
         try {
-          const result = await refreshR2Day(settings, dayUtc);
+          const result = await refreshR2Day(settings, dayUtc, ingest);
           accumulateR2Evidence(
             r2Evidence,
             result.prepared.metrics,
             result.prepared.preparedRows.length,
           );
-          if (result.rpc.valid_timeseries_days > 0) {
+          const usable = result.rpc.valid_timeseries_days > 0;
+          if (usable) {
             dailyRows.push(result.rpc);
             completedDays.push(dayUtc);
-            dailySources.push({
-              day_utc: dayUtc,
-              source: "r2_v2",
-              boundary_source: "r2_v2",
-              calculation_status: "usable",
-              valid_timeseries_days: result.rpc.valid_timeseries_days,
-              not_enough_data_timeseries_days:
-                result.rpc.not_enough_data_timeseries_days,
-              rows_upserted: result.rpc.rows_upserted,
-              prepared_daily_row_count: result.prepared.preparedRows.length,
-              reasons: [...sourceReasons, "r2_fallback_used"],
-              error: null,
-            });
-          } else {
-            dailySources.push({
-              day_utc: dayUtc,
-              source: "unavailable",
-              boundary_source: "r2_v2",
-              calculation_status: "unusable",
-              valid_timeseries_days: 0,
-              not_enough_data_timeseries_days:
-                result.rpc.not_enough_data_timeseries_days,
-              rows_upserted: result.rpc.rows_upserted,
-              prepared_daily_row_count: result.prepared.preparedRows.length,
-              reasons: [
-                ...sourceReasons,
-                "r2_fallback_zero_valid_days",
-              ],
-              error: null,
-            });
+          }
+          dailySources.push(dailySourceRecord({
+            dayUtc,
+            source: usable ? "r2_v2" : "unavailable",
+            attemptedSource: "r2_v2",
+            attemptedBoundarySource: "r2_v2",
+            identity,
+            coverage,
+            calculationStatus: usable ? "usable" : "unusable",
+            row: result.rpc,
+            preparedRowCount: result.prepared.preparedRows.length,
+            reasons: [
+              ...sourceReasons,
+              usable ? "r2_fallback_used" : "r2_fallback_zero_valid_days",
+            ],
+          }));
+          if (!usable) {
             warnings.push(
               `R2 fallback returned zero valid timeseries days for ${dayUtc}; the calculated day is unusable and was not selected for publication.`,
             );
@@ -1212,31 +1279,35 @@ export async function runWho2021Daily(): Promise<void> {
               error.prepared.metrics,
               error.prepared.preparedRows.length,
             );
+            if (error.mismatch && identity.identity_check !== "mismatch") {
+              identity = {
+                identity_check: "mismatch",
+                identity_mismatch: error.mismatch,
+              };
+              sourceReasons.push("core_identity_mismatch");
+            }
           } else if (error instanceof R2ObservationReadError) {
             accumulateR2Evidence(r2Evidence, error.metrics, 0);
             r2ValidationFailed = true;
           } else {
             r2ValidationFailed = true;
           }
-          const message = String(
-            error instanceof Error ? error.message : error,
-          ).slice(0, 500);
-          dailySources.push({
-            day_utc: dayUtc,
+          const message = messageOf(error, 500);
+          dailySources.push(dailySourceRecord({
+            dayUtc,
             source: "unavailable",
-            boundary_source: null,
-            calculation_status: sourceReasons.includes(
-                "database_ready_but_zero_valid_days",
-              )
+            attemptedSource: "r2_v2",
+            attemptedBoundarySource: "r2_v2",
+            identity,
+            coverage,
+            // IngestDB was otherwise usable and simply had no valid days.
+            calculationStatus: sourceReasons.join() ===
+                "ingestdb_zero_valid_days"
               ? "unusable"
               : "failed",
-            valid_timeseries_days: 0,
-            not_enough_data_timeseries_days: 0,
-            rows_upserted: 0,
-            prepared_daily_row_count: 0,
             reasons: [...sourceReasons, "r2_fallback_failed"],
             error: message,
-          });
+          }));
           warnings.push(`No usable source for ${dayUtc}: ${message}`);
         }
       }
@@ -1252,33 +1323,99 @@ export async function runWho2021Daily(): Promise<void> {
           config.chunkDays,
         )
       ) {
-        const response = await settings.client.post<unknown>(
-          settings.dailyRefreshRpc,
-          buildDailyRefreshPayload(config, chunk),
-        );
-        if (response.error) {
-          throw new Error(
-            `daily refresh RPC failed: ${response.error.message}`,
-          );
-        }
-        const rows = parseRows<DailyRefreshRpcRow>(response.data);
-        dailyRows.push(...rows);
-        for (const row of rows) {
-          dailySources.push({
-            day_utc: row.end_day_utc,
-            source: "obs_aqidb",
-            boundary_source: "obs_aqidb",
-            calculation_status: Number(row.valid_timeseries_days) > 0
-              ? "usable"
-              : "unusable",
-            valid_timeseries_days: Number(row.valid_timeseries_days) || 0,
-            not_enough_data_timeseries_days:
-              Number(row.not_enough_data_timeseries_days) || 0,
-            rows_upserted: Number(row.rows_upserted) || 0,
-            prepared_daily_row_count: 0,
-            reasons: ["database_used"],
-            error: null,
-          });
+        for (
+          const dayUtc of listDaysInclusive(
+            chunk.startDayUtc,
+            chunk.endDayUtc,
+          )
+        ) {
+          let identity: IdentityEvidence = {
+            identity_check: "not_checked",
+            identity_mismatch: null,
+          };
+          let coverage: IngestCoverageReport | null = null;
+          try {
+            const ingest = await readIngestSourceDay(
+              settings.ingestClient,
+              ingestScope(config, dayUtc),
+            );
+            identity = await checkDayIdentity(settings, ingest, warnings);
+            coverage = coverageReport(ingest, "full_day");
+            if (identity.identity_check === "not_checked") {
+              throw new IdentityCheckFailedError(
+                `Core identity check failed for ${dayUtc}`,
+              );
+            }
+            const blockers = [
+              ...(coverage.covered ? [] : ["ingestdb_coverage_unproven"]),
+              ...(identity.identity_check === "mismatch"
+                ? ["core_identity_mismatch"]
+                : []),
+            ];
+            if (blockers.length) {
+              dailySources.push(dailySourceRecord({
+                dayUtc,
+                source: "unavailable",
+                attemptedSource: "ingestdb",
+                attemptedBoundarySource: "ingestdb",
+                identity,
+                coverage,
+                calculationStatus: "failed",
+                reasons: blockers,
+                error: `IngestDB day unavailable for ${dayUtc}: ${
+                  [...blockers, ...coverage.reasons].join(", ")
+                }`,
+              }));
+              continue;
+            }
+            const row = await upsertIngestDay(settings, ingest);
+            dailyRows.push(row);
+            dailySources.push(dailySourceRecord({
+              dayUtc,
+              source: "ingestdb",
+              attemptedSource: "ingestdb",
+              attemptedBoundarySource: "ingestdb",
+              identity,
+              coverage,
+              calculationStatus: row.valid_timeseries_days > 0
+                ? "usable"
+                : "unusable",
+              row,
+              reasons: ["ingestdb_used"],
+            }));
+          } catch (error) {
+            // A mismatch found at the upsert leaves the run going, as above.
+            const mismatch = error instanceof IdentityMismatchError
+              ? error.mismatch
+              : null;
+            if (mismatch) {
+              identity = {
+                identity_check: "mismatch",
+                identity_mismatch: mismatch,
+              };
+              warnings.push(messageOf(error, 400));
+            } else {
+              failedDay = dayUtc;
+            }
+            dailySources.push(dailySourceRecord({
+              dayUtc,
+              source: "unavailable",
+              attemptedSource: "ingestdb",
+              attemptedBoundarySource: "ingestdb",
+              identity,
+              coverage,
+              calculationStatus: "failed",
+              reasons: [
+                mismatch
+                  ? "core_identity_mismatch"
+                  : error instanceof IdentityCheckFailedError
+                  ? "core_identity_check_failed"
+                  : "ingestdb_full_day_failed",
+              ],
+              error: messageOf(error, 500),
+            }));
+            if (!mismatch) throw error;
+          }
         }
       }
       publicationDay = config.endDayUtc;
@@ -1286,7 +1423,7 @@ export async function runWho2021Daily(): Promise<void> {
     dailySummary = mergeDailyRefreshRows(dailyRows);
 
     if (config.summaryRefreshEnabled && publicationDay) {
-      const response = await settings.client.post<unknown>(
+      const response = await settings.obsClient.post<unknown>(
         settings.summaryRefreshRpc,
         buildSummaryRefreshPayload(config, publicationDay),
       );
@@ -1343,12 +1480,30 @@ export async function runWho2021Daily(): Promise<void> {
         (Number(summaryRefresh?.calendar_rows_upserted) || 0);
       outcome = changedRows > 0 ? "updated" : "unchanged";
     }
+
+    // The other work is finished first; any eligible-set difference then fails.
+    const mismatchDays = dailySources
+      .filter((result) => result.identity_check === "mismatch")
+      .map((result) => result.day_utc);
+    if (mismatchDays.length) {
+      capturedError = new Error(
+        `core_identity_mismatch: IngestDB and Obs AQI DB eligible timeseries differ for ${
+          mismatchDays.join(", ")
+        }`,
+      );
+      outcome = "failed";
+    }
   } catch (error) {
     capturedError = error;
     outcome = "failed";
   }
 
   dailySummary = mergeDailyRefreshRows(dailyRows);
+  const sourceMode = settings?.config.runMode === "backfill"
+    ? "source_aware_backfill"
+    : settings?.config.runMode === "dry_run"
+    ? "ingestdb_only"
+    : "source_priority";
   const finishedAt = new Date().toISOString();
   const rollingRows = Number(summaryRefresh?.rolling_rows_upserted) || 0;
   const calendarRows = Number(summaryRefresh?.calendar_rows_upserted) || 0;
@@ -1365,9 +1520,7 @@ export async function runWho2021Daily(): Promise<void> {
       .map((result) => result.day_utc),
     correction_day_utc: correctionDay,
     readiness: readinessByDay,
-    source_mode: settings?.config.runMode === "backfill"
-      ? "source_aware_backfill"
-      : "source_priority",
+    source_mode: sourceMode,
     daily_sources: dailySources,
     completed_days: completedDays,
     last_completed_day: completedDays.at(-1) || null,
@@ -1454,9 +1607,7 @@ export async function runWho2021Daily(): Promise<void> {
     completed_days: completedDays,
     last_completed_day: completedDays.at(-1) || null,
     failed_day: failedDay,
-    source_mode: settings?.config.runMode === "backfill"
-      ? "source_aware_backfill"
-      : "source_priority",
+    source_mode: sourceMode,
     daily_sources: dailySources,
     readiness: readinessByDay,
     manifest_keys_used: [...r2Evidence.manifestKeys],
