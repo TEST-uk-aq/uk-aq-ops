@@ -30,8 +30,8 @@ function harness(options = {}) {
   const reader = { earliest: async () => "2026-10-20T01:00:00.000Z",
     presence: async (from, to) => payload(from, to), ...options.reader };
   const args = { cutoff: CUTOFF, dryRun: false, progress, reader, now: () => NOW,
-    classifyDay: () => "repair", runId: "test-run",
-    processDay: async (d, route) => { calls.push([d, route]); return { run_id: d, alert_condition_count: 0 }; }, ...options };
+    runId: "test-run",
+    processDay: async (d, index) => { calls.push([d, index]); return { run_id: d, alert_condition_count: 0 }; }, ...options };
   return { progress, calls, args, run: () => discoverAndProcessLateArrivals(args) };
 }
 
@@ -45,20 +45,22 @@ test("bounded calendar discovery reaches later dates without fetching observatio
   assert.equal(h.progress.state.next_day_utc, null);
 });
 
-for (const route of ["repair", "direct_delete"]) {
-  test(`${route} stops at 14 and resumes at the first deferred positive`, async () => {
-    const h = harness({ cutoff: "2026-11-09T00:00:00.000Z", classifyDay: () => route });
-    const first = await h.run();
-    assert.equal(h.calls.length, 14);
-    assert.equal(first.report.status, "deferred");
-    assert.equal(first.report.deferred_day_count, 6);
-    assert.equal(h.progress.state.next_day_utc, "2026-11-03");
-    const resumed = harness({ ...h.args, progress: h.progress });
-    const second = await resumed.run();
-    assert.equal(second.report.processed_day_count, 6);
-    assert.equal(second.report.status, "complete");
-  });
-}
+test("one 14-day limit stops with day_budget and resumes at the first deferred positive", async () => {
+  assert.equal(LATE_ARRIVAL_LIMITS.maxDays, 14);
+  const h = harness({ cutoff: "2026-11-09T00:00:00.000Z" });
+  const first = await h.run();
+  assert.equal(h.calls.length, 14);
+  assert.deepEqual(h.calls.map(([, index]) => index), Array.from({ length: 14 }, (_, i) => i + 1));
+  assert.equal(first.report.target_day_count, 14);
+  assert.equal(first.report.stop_reason, "day_budget");
+  assert.equal(first.report.status, "deferred");
+  assert.equal(first.report.deferred_day_count, 6);
+  assert.equal(h.progress.state.next_day_utc, "2026-11-03");
+  const resumed = harness({ ...h.args, progress: h.progress });
+  const second = await resumed.run();
+  assert.equal(second.report.processed_day_count, 6);
+  assert.equal(second.report.status, "complete");
+});
 
 test("blocked dates durably record their outcome and do not starve following dates", async () => {
   const h = harness({ processDay: async (d) => ({ run_id: d, alert_condition_count: 1, connector_history_gate_blocked_bucket_count: 1 }) });
@@ -70,13 +72,28 @@ test("blocked dates durably record their outcome and do not starve following dat
   assert.ok(h.progress.writes.at(-1).report.outcomes.every((x) => x.outcome === "blocked"));
 });
 
+test("a timestamp-only block is reported as blocked with its reason and the cursor advances", async () => {
+  const preview = [{ connector_id: "7", reason: "observation_timestamp_check_failed" }];
+  // Delete mode reports the final check; dry-run has only the initial one.
+  for (const field of ["timestamp_check_final_blocked", "timestamp_check_blocked"]) {
+    const h = harness({ processDay: async (d) => ({ run_id: d, [`${field}_hour_count`]: 1,
+      [`${field}_preview`]: preview, connector_history_gate_blocked_buckets_preview: [] }) });
+    const { report } = await h.run();
+    assert.equal(report.blocked_day_count, 12);
+    assert.equal(report.attention_required, true);
+    assert.equal(report.outcomes[0].outcome, "blocked");
+    assert.deepEqual(report.outcomes[0].blocked_preview, preview);
+    assert.equal(h.progress.state.sweep_complete, true);
+  }
+});
+
 test("completed sweep wraps to new earliest data, including inserts behind the old cursor", async () => {
   const h = harness({ state: state(null), cutoff: "2026-11-02T00:00:00.000Z",
     reader: { earliest: async (cutoff) => { assert.equal(cutoff, "2026-11-02T00:00:00.000Z"); return "2026-09-01T00:00:00.000Z"; },
       presence: async (from, to) => payload(from, to, (d) => d === "2026-09-01") } });
   const { report } = await h.run();
   assert.equal(report.wraparound, true);
-  assert.deepEqual(h.calls, [["2026-09-01", "repair"]]);
+  assert.deepEqual(h.calls, [["2026-09-01", 1]]);
   assert.equal(report.sweep_complete, true);
 });
 
@@ -167,7 +184,7 @@ test("RPC and ambiguous day failures never advance the failed date", async () =>
     { reader: { presence: async () => { throw new Error("RPC timeout"); } } },
     { processDay: async () => { throw new Error("lost connection during work"); } },
     { processDay: async () => ({ delete_error_count: 1 }) },
-    { processDay: async () => ({ repair_replay_error_count: 1 }) },
+    { processDay: async () => ({ error_count: 1 }) },
   ]) {
     const h = harness({ state: state(), ...extra });
     const { report } = await h.run();
@@ -261,26 +278,30 @@ test("existing timestamp adapter uses one-row ordered seek and exact cutoff", as
   assert.ok(calls.some(([method, field, value]) => method === "lt" && field === "observed_at" && value === CUTOFF));
 });
 
-test("real cleanup routes days to existing processors with shared duplicate avoidance", async () => {
+test("real cleanup sends old and recent days to one processor with shared duplicate avoidance", async () => {
   const today = new Date().toISOString().slice(0, 10);
+  // These two dates straddle the retired 14-day ObsAQIDB route boundary.
   const first = addDiscoveryDays(today, -15);
   const boundary = addDiscoveryDays(today, -14);
   const cutoff = `${addDiscoveryDays(today, -13)}T00:00:00.000Z`;
   const shared = new Set(["already-considered"]);
-  const routes = [];
+  const days = [];
   const progress = memoryProgress(state(first, cutoff));
-  const summary = await runLateArrivalCleanup({ dryRun: true, obsAqidbObservsRetentionDays: 14 }, { window_start: cutoff },
+  const summary = await runLateArrivalCleanup({ dryRun: true }, { window_start: cutoff },
     { processed_connector_days: shared }, {
       ingestClient: {}, openProgress: async () => progress,
       reader: { presence: async (from, to) => payload(from, to, () => true, Date.now()) },
-      directDeleteDay: async (_config, _client, window, _run, _index, _count, seen) => {
-        assert.equal(seen, shared); routes.push(["direct", window.day_utc]); return {};
-      },
       pruneSingleWindow: async (_config, window, context) => {
-        assert.equal(context.processed_connector_days, shared); routes.push(["repair", window.day_utc]); return {};
+        assert.equal(context.processed_connector_days, shared);
+        assert.equal(context.budget_stage, "late_arrival_reconciliation");
+        assert.equal(window.window_start, `${window.day_utc}T00:00:00.000Z`);
+        assert.equal(Date.parse(window.window_end) - Date.parse(window.window_start), 86_400_000);
+        days.push([window.day_utc, context.batch_index]);
+        return {};
       },
     });
-  assert.deepEqual(routes, [["direct", first], ["repair", boundary]]);
+  assert.deepEqual(days, [[first, 1], [boundary, 2]]);
+  assert.equal(summary.target_day_count, 2);
   assert.equal(summary.status, "complete");
   assert.equal(progress.writes.length, 0);
 });
@@ -288,7 +309,7 @@ test("real cleanup routes days to existing processors with shared duplicate avoi
 test("outer runner never reports failed/deferred discovery as green success", async () => {
   for (const failure of [async () => { throw new Error("progress unavailable"); }, async () => ({ status: "deferred", attention_required: true })]) {
     await assert.rejects(runPruneForTest({ dryRun: false, maxHoursPerRun: 48, ingestDbRetentionDays: 5, phaseB: {} }, {
-      runPhaseARecent: async () => ({}), runPhaseBBackup: async () => ({ status: "completed" }),
+      runPhaseBBackup: async () => ({ status: "completed" }),
       runPruneSingleWindow: async () => ({}), runLateArrivalCleanup: failure,
     }), (error) => error.code === "UK_AQ_PRUNE_PARTIAL_ATTENTION_REQUIRED" && error.prune_summary.attention_required);
   }

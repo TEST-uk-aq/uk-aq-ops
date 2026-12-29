@@ -7,11 +7,13 @@ Authority: TEST system-docs `system_docs/r2_history/prune_late_arrival_discovery
 ## Behaviour
 
 `server.mjs` uses `late_arrival_discovery.mjs` for discovery/scheduling and
-`late_arrival_progress.mjs` for private PostgreSQL progress. It invokes the same
-`runLateArrivalDirectDeleteDay` and `runPruneSingleWindow` functions, sharing the
-normal run's processed-connector/day set. Phase B, committed-history admission,
-source identity, connector gates, READY/CONSUMED atomic deletion, global operation
-exclusion and PR #190's conditional ObsAQIDB comparisons are unchanged.
+`late_arrival_progress.mjs` for private PostgreSQL progress. Every discovered day
+takes one route, `runPruneSingleWindow`, sharing the normal run's
+processed-connector/day set: complete connector-day re-read, connector gate,
+timestamp check and atomic deletion. Phase B, committed-history admission, source
+identity, connector gates, READY/CONSUMED atomic deletion and global operation
+exclusion are unchanged. Prune no longer reads, compares or repairs ObsAQIDB
+observations.
 
 The existing `uk_aq_public.observations` view supplies an ordered one-row earliest
 timestamp seek. Complete dates use `uk_aq_rpc_observation_day_presence_v1(date,date)`;
@@ -30,7 +32,7 @@ Limits per invocation are fixed:
 - 120 seconds to admit requests/new day work, including time spent processing
   earlier days. An already-started existing day operation finishes safely before
   checkpoint/stop; this is not a cancellation deadline for an atomic deletion.
-- At most 14 repair days and, separately, 14 direct-delete days.
+- At most 14 late-arrival days.
 - Progress SQL: 15-second connection/statement and 20-second client query limits.
 
 The normal 48-hour Prune window is unchanged. Each sweep freezes its start as an
@@ -49,8 +51,9 @@ the session releases the lock; the next owner resumes the last acknowledged or
 committed checkpoint. The connection must be direct/session-preserving, as for
 the existing Prune PostgreSQL safety paths; transaction-pooling is unsuitable.
 
-Absent days and explicitly reported gate-blocked days can advance. Deferred
-positive dates remain at the cursor; ambiguous processing/repair/deletion errors,
+Absent days and explicitly reported blocked days (gate, timestamp check or source
+identity) can advance. Deferred
+positive dates remain at the cursor; ambiguous processing/deletion errors,
 malformed RPC responses and ownership/checkpoint failures stop without advancing
 that date. Unknown checkpoint acknowledgements are reported explicitly and not
 blindly retried. Replays remain subject to the unchanged single-use deletion gates.
@@ -82,7 +85,7 @@ late-arrival work makes the outer run attention-required rather than green.
    so fewer rows transferred is not a guaranteed index-only plan or runtime bound
    for PostgreSQL scanning. HTTP timeout does not prove server-side cancellation.
 4. Authorise controlled write-enabled TEST work: verify cursor versions/outcomes,
-   14-day caps, continuation, blocked-scope reporting and a later wraparound.
+   the 14-day limit, continuation, blocked-scope reporting and a later wraparound.
    Observe overlap/restart handling without manufacturing source mutations or
    weakening gates. Check existing full connector-day/R2/source/READY safeguards
    on any naturally eligible deletion. A green workflow alone proves neither

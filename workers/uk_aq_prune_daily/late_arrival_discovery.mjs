@@ -2,12 +2,10 @@ import { PruneWorkBudgetDeferred, requirePruneWork } from "./worker_budget.mjs";
 
 const DAY_MS = 86_400_000;
 const PROGRESS_QUERY_MS = 20_000;
-export const MAX_LATE_ARRIVAL_WINDOWS_PER_RUN = 14;
-export const MAX_LATE_ARRIVAL_DIRECT_DELETE_DAYS_PER_RUN = 14;
+export const MAX_LATE_ARRIVAL_DAYS_PER_RUN = 14;
 export const LATE_ARRIVAL_LIMITS = Object.freeze({
   pageDays: 31, maxPages: 8, maxRequests: 10, maxMilliseconds: 120_000,
-  requestMilliseconds: 20_000, repairDays: MAX_LATE_ARRIVAL_WINDOWS_PER_RUN,
-  directDeleteDays: MAX_LATE_ARRIVAL_DIRECT_DELETE_DAYS_PER_RUN,
+  requestMilliseconds: 20_000, maxDays: MAX_LATE_ARRIVAL_DAYS_PER_RUN,
 });
 
 function timestamp(value) {
@@ -90,7 +88,7 @@ function validateState(state, now) {
 // Pure orchestration with injected I/O; all authority stays in processDay's
 // existing Prune paths. A checkpoint is evidence of consideration, never deletion.
 export async function discoverAndProcessLateArrivals({
-  cutoff, dryRun, progress, reader, processDay, classifyDay, runId,
+  cutoff, dryRun, progress, reader, processDay, runId,
   now = Date.now, limits = LATE_ARRIVAL_LIMITS,
   workerBudget = null,
 }) {
@@ -104,7 +102,7 @@ export async function discoverAndProcessLateArrivals({
     progress_persisted: false, status: "running", attention_required: false,
     scanned_page_count: 0, discovery_request_count: 0, discovered_day_count: 0,
     examined_day_count: 0, absent_day_count: 0, processed_day_count: 0,
-    direct_delete_day_count: 0, repair_day_count: 0, blocked_day_count: 0,
+    target_day_count: 0, blocked_day_count: 0,
     failed_day_count: 0, deferred_day_count: 0, outcomes: [], wraparound: false,
     persisted_cursor_start: cursor?.next_day_utc ?? null,
     persisted_next_day_utc: cursor?.next_day_utc ?? null,
@@ -200,34 +198,38 @@ export async function discoverAndProcessLateArrivals({
         requirePruneWork(workerBudget, "late_arrival_day", 3 * PROGRESS_QUERY_MS + 1_000);
         await progress.assertOwned();
         if (entry.present) {
-          const route = classifyDay(entry.day_utc);
-          if (!["direct_delete", "repair"].includes(route)) throw new Error("Unknown late-arrival route");
-          const field = route === "repair" ? "repair_day_count" : "direct_delete_day_count";
-          const maximum = route === "repair" ? limits.repairDays : limits.directDeleteDays;
-          if (report[field] >= maximum) { report.stop_reason = `${route}_day_budget`; break; }
-          report[field]++;
+          if (report.target_day_count >= limits.maxDays) { report.stop_reason = "day_budget"; break; }
+          report.target_day_count++;
           let result;
           try {
-            result = await processDay(entry.day_utc, route, report.direct_delete_day_count + report.repair_day_count);
+            result = await processDay(entry.day_utc, report.target_day_count);
           } catch (error) {
             if (error instanceof PruneWorkBudgetDeferred) throw error;
             report.failed_day_count++;
-            report.outcomes.push({ day_utc: entry.day_utc, route, outcome: "failed", error: String(error.message || error).slice(0, 500) });
+            report.outcomes.push({ day_utc: entry.day_utc, outcome: "failed", error: String(error.message || error).slice(0, 500) });
             throw error;
           }
           if (!result || typeof result !== "object") throw new Error("Missing late-arrival day outcome");
           batchSummaries.push(result);
-          const errors = Number(result.delete_error_count || 0) + Number(result.delete_after_repair_error_count || 0)
-            + Number(result.repair_replay_error_count || 0) + Number(result.error_count || 0) + (result.error ? 1 : 0);
+          const errors = Number(result.delete_error_count || 0) + Number(result.error_count || 0) + (result.error ? 1 : 0);
+          // The final timestamp count is absent in dry-run, which has one check.
           const blocked = Number(result.alert_condition_count || 0) > 0
             || Number(result.connector_history_gate_blocked_bucket_count || 0) > 0
-            || Number(result.connector_history_gate_blocked_after_repair_bucket_count || 0) > 0
-            || Number(result.source_identity_blocked_bucket_count || 0) > 0;
-          report.outcomes.push({ day_utc: entry.day_utc, route, run_id: result.run_id ?? null,
+            || Number(result.connector_history_gate_final_blocked_bucket_count || 0) > 0
+            || Number(result.source_identity_blocked_bucket_count || 0) > 0
+            || Number(result.timestamp_check_final_blocked_hour_count ?? result.timestamp_check_blocked_hour_count ?? 0) > 0;
+          const blockedPreview = [
+            result.timestamp_check_final_blocked_preview,
+            result.timestamp_check_blocked_preview,
+            result.connector_history_gate_blocked_buckets_preview,
+            result.connector_history_gate_final_blocked_buckets_preview,
+            result.source_identity_blocked_buckets_preview,
+          ].find((preview) => Array.isArray(preview) && preview.length > 0) || [];
+          report.outcomes.push({ day_utc: entry.day_utc, run_id: result.run_id ?? null,
             outcome: errors ? "failed" : result.status === "deferred_budget" ? "deferred_budget" : blocked ? "blocked" : "processed",
             gate_blocked_bucket_count: Number(result.connector_history_gate_blocked_bucket_count || 0),
             alert_condition_count: Number(result.alert_condition_count || 0),
-            blocked_preview: (result.connector_history_gate_blocked_buckets_preview || result.source_identity_blocked_buckets_preview || [])
+            blocked_preview: blockedPreview
               .slice(0, 3).map((item) => ({ connector_id: item.connector_id,
                 reason: String(item.reason || item.blocked_reason || "gate_or_source_blocked").slice(0, 200) })) });
           if (errors) {
@@ -272,6 +274,5 @@ export async function discoverAndProcessLateArrivals({
   }
   position();
   report.elapsed_ms = Math.max(0, now() - started);
-  report.target_day_count = report.direct_delete_day_count + report.repair_day_count;
   return { report, batchSummaries };
 }

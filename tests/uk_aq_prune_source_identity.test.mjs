@@ -364,13 +364,17 @@ test("complete legacy candidate without source identity is ineligible", async ()
   assert.equal(client.queries.some((sql) => /^with target_rows as/im.test(sql)), false);
 });
 
-test("normal Prune has one final atomic deletion stage and late arrivals use the same helper", () => {
+test("normal Prune and late arrivals share one final atomic deletion call", () => {
   const server = readFileSync("workers/uk_aq_prune_daily/server.mjs", "utf8");
+  assert.equal(
+    server.match(/(?<!async function )deleteBucketsWithConnectorSourceIdentity\(/g).length,
+    1,
+  );
   assert.match(server, /deleteBucketsWithConnectorSourceIdentity\([\s\S]+?"final_connector_day_atomic_delete"/);
-  assert.match(server, /deleteBucketsWithConnectorSourceIdentity\([\s\S]+?"late_arrival_final_connector_day_atomic_delete"/);
   assert.doesNotMatch(server, /deleteBucketsWithConnectorSourceIdentity\([\s\S]{0,300}?"pre_repair"/);
   assert.doesNotMatch(server, /deleteBucketsWithConnectorSourceIdentity\([\s\S]{0,300}?"post_repair"/);
-  assert.match(server, /const finalDeletion = !repairOnlyMode\s+\? await deleteBucketsWithConnectorSourceIdentity/);
+  assert.match(server, /const finalDeletion = await deleteBucketsWithConnectorSourceIdentity\(/);
+  assert.doesNotMatch(server, /observsClient|uk_aq_rpc_observs_|uk_aq_rpc_observations_select_hour_bucket/);
   assert.match(server, /claimConnectorDaysForParentRun\([\s\S]+?completeInitialState = await recheckCompleteConnectorDays/);
   const helper = readFileSync("workers/uk_aq_prune_daily/source_identity_deletion.mjs", "utf8");
   assert.match(helper, /begin isolation level repeatable read/i);
@@ -402,7 +406,7 @@ test("raw rows outside canonical metadata scope block before delete and preserve
   assert.match(client.queries.at(-1), /rollback/i);
 });
 
-test("final plan combines initially matched and repaired buckets into one connector-day", async () => {
+test("final plan combines every hour of a connector-day into one atomic transaction", async () => {
   const buckets = [
     {
       connector_id: 7,
@@ -447,24 +451,24 @@ test("final plan combines initially matched and repaired buckets into one connec
   assert.equal(client.queries.filter((sql) => /^commit$/i.test(sql)).length, 1);
 });
 
-test("one remaining mismatch blocks the whole connector-day before deletion", () => {
-  const matched = {
+test("one failed timestamp check blocks the whole connector-day before deletion", () => {
+  const passed = {
     connector_id: 7,
     hour_start: "2026-07-21T01:00:00.000Z",
     observation_count: 1n,
   };
-  const mismatched = {
+  const failed = {
     connector_id: 7,
     hour_start: "2026-07-21T02:00:00.000Z",
     observation_count: 1n,
   };
   const plan = buildAtomicConnectorDayDeletionPlan({
-    currentBuckets: [matched, mismatched],
-    eligibleBuckets: [matched],
+    currentBuckets: [passed, failed],
+    eligibleBuckets: [passed],
     unresolvedBuckets: [{
       connector_id: 7,
-      hour_start: mismatched.hour_start,
-      reason: "fingerprint_mismatch",
+      hour_start: failed.hour_start,
+      reason: "observation_timestamp_check_failed",
     }],
   });
   assert.equal(plan.plannedBuckets.length, 0);
@@ -687,7 +691,6 @@ test("non-day-aligned parent batches claim a connector-day once and retain atomi
     dryRun: false,
     maxHoursPerRun: 25,
     ingestDbRetentionDays: 5,
-    repairOneMismatchBucket: false,
     phaseB: { enabled: true, history_write_version: "v2" },
   };
   const repeatedBucket = {
@@ -700,7 +703,6 @@ test("non-day-aligned parent batches claim a connector-day once and retain atomi
   let lateDuplicateConnectorDays = 0;
   let healthSummary = null;
   const summary = await executePruneDaily(config, {
-    runPhaseARecent: async () => ({ enabled: false, skipped: true }),
     runPhaseBBackup: async () => ({ enabled: true, status: "completed" }),
     runPruneSingleWindow: async (_config, _batch, runContext) => {
       batchCalls += 1;

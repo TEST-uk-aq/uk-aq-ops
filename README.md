@@ -2,7 +2,7 @@
 
 Cloud Run operations services for:
 
-- pruning verified ingest rows after parity checks against `obs_aqidb` (`uk_aq_observs`)
+- pruning ingest rows once their R2 history is verified
 - flushing ingest outbox rows into `obs_aqidb` (`uk_aq_observs`)
 - maintaining `uk_aq_observs` partitions/index policy/retention
 - enforcing `uk_aq_aqilevels` retention with manifest-gated day cleanup
@@ -91,9 +91,10 @@ npm run dashboards:stop
 ### 1) UK AQ Prune Daily (`workers/uk_aq_prune_daily/server.mjs`)
 
 - `POST /run`
-- verifies hourly fingerprints (ingest vs `obs_aqidb` `uk_aq_observs`)
-- prunes only verified ingest hour buckets
-- can repair mismatches through outbox replay before re-check
+- checks the timestamps of every current IngestDB hour, and repeats the check immediately before deletion; one failing hour blocks its whole connector-day
+- requires the complete connector-day history gate, which depends on verified R2 history
+- deletes each eligible connector-day in one atomic transaction with exact row counts
+- does not read, compare or repair `obs_aqidb` observations
 - Phase B R2 History export writes both `observations` and `aqilevels` domains (AQI export follows completed observation days and fills missing AQI day manifests)
 - observations export uses server-side projection + resume checkpoints so failed exports can continue without re-reading completed parts
 
@@ -108,6 +109,8 @@ Required env:
 - one bucket mapping: `R2_BUCKET_PROD` / `R2_BUCKET_STAGE` / `R2_BUCKET_DEV` (or fallback `CFLARE_R2_BUCKET`)
 - `CFLARE_R2_ACCESS_KEY_ID`
 - `CFLARE_R2_SECRET_ACCESS_KEY`
+
+`OBS_AQIDB_SUPABASE_URL` and `OBS_AQIDB_SECRET_KEY` are needed for task health records. Prune Daily stops with an error if either is missing.
 
 Primary controls:
 

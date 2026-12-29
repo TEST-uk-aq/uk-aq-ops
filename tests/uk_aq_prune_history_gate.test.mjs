@@ -2097,7 +2097,6 @@ test("top-level stopped-budget path skips every downstream adapter, finishes tas
     phaseB: { enabled: true, history_write_version: "v2" },
   };
   const adapters = {
-    runPhaseARecent: async () => ({ enabled: true }),
     runPhaseBBackup: async () => stoppedPhaseB,
     runPruneSingleWindow: async () => { calls.prune += 1; },
     runLateArrivalCleanup: async () => { calls.late += 1; },
@@ -2146,7 +2145,6 @@ test("real Phase B failures override budget stops and reach the job error report
       const result = await runPruneDailyJob({
         env: {}, buildRunConfigAdapter: () => config,
         executePruneDailyAdapter: () => executePruneDaily(config, {
-          runPhaseARecent: async () => ({ enabled: true }),
           runPhaseBBackup: async () => phaseB,
           runPruneSingleWindow: async () => { pruneCalls++; },
           runLateArrivalCleanup: async () => { lateCalls++; },
@@ -2180,7 +2178,6 @@ test("completed Phase B proceeds directly to normal prune and late-arrival stage
     phaseB: { enabled: true, history_write_version: "v2" },
   };
   const summary = await runPruneForTest(config, {
-    runPhaseARecent: async () => ({ enabled: true }),
     runPhaseBBackup: async () => ({ enabled: true, status: "completed", stopped_for_budget: false }),
     runPruneSingleWindow: async () => {
       calls.push("prune");
@@ -2206,7 +2203,6 @@ test("isolated historical scope permits both deletion stages but finishes attent
   };
   const config = { dryRun: false, maxHoursPerRun: 24, ingestDbRetentionDays: 5, phaseB: { enabled: true } };
   await assert.rejects(runPruneForTest(config, {
-    runPhaseARecent: async () => ({ enabled: true }),
     runPhaseBBackup: async () => ({
       enabled: true, status: "partial_attention_required", failed_candidates: 0,
       failures: [], aggregate_day_failures: [], blocked_scope_count: 1,
@@ -2252,7 +2248,6 @@ test("budget stop with retained blocked scope reports attention without entering
   let deletionCalls = 0;
   const config = { dryRun: false, maxHoursPerRun: 24, ingestDbRetentionDays: 5, phaseB: { enabled: true } };
   await assert.rejects(runPruneForTest(config, {
-    runPhaseARecent: async () => ({ enabled: true }),
     runPhaseBBackup: async () => ({
       enabled: true, status: "stopped_budget", failed_candidates: 0,
       failures: [], aggregate_day_failures: [], blocked_scope_count: 1,
@@ -2437,7 +2432,6 @@ test("late successful Phase B defers the unfunded run manifest and leaves downst
   const published = { ...phaseBSummary, completed_candidates: 1 };
   const summary = await runPruneForTest({ dryRun: false, maxHoursPerRun: 24, ingestDbRetentionDays: 5, phaseB }, {
     workerBudget,
-    runPhaseARecent: async () => ({ skipped: true }),
     runPhaseBBackup: async () => published,
     runPruneSingleWindow: () => assert.fail("unfunded deletion cannot start"),
     runLateArrivalCleanup: () => assert.fail("unfunded late-arrival work cannot start"),
@@ -2447,6 +2441,35 @@ test("late successful Phase B defers the unfunded run manifest and leaves downst
   assert.equal(summary.phase_b_history, published);
   assert.equal(summary.phase_b_history.completed_candidates, 1);
   assert.equal(summary.late_arrival.status, "deferred_budget");
+});
+
+test("a short worker budget still calls Phase B once with no earlier deferral", async () => {
+  const origin = 1_000_000;
+  const workerBudget = createWorkerBudget(origin, () => origin + 10_680_000 - 30_000);
+  assert.ok(workerBudget.deadlineMs - workerBudget.nowMs() <= 30_000);
+  const deferredBeforePhaseB = [];
+  let healthSummary = null;
+  const summary = await executePruneDaily(
+    { dryRun: false, maxHoursPerRun: 24, ingestDbRetentionDays: 5, phaseB: { enabled: true } },
+    {
+      workerBudget,
+      runPhaseBBackup: async () => {
+        deferredBeforePhaseB.push(workerBudget.report().deferred);
+        return { enabled: true, status: "completed" };
+      },
+      runPruneSingleWindow: () => assert.fail("unfunded deletion cannot start"),
+      runLateArrivalCleanup: () => assert.fail("unfunded late-arrival work cannot start"),
+      withDailyTaskRun: async (input, fn) => {
+        const result = await fn();
+        healthSummary = input.buildFinishedSummary(result);
+        return result;
+      },
+    },
+  );
+  assert.deepEqual(deferredBeforePhaseB, [null]);
+  assert.equal(summary.status, "deferred_budget");
+  assert.equal(Object.hasOwn(summary, "phase_a_recent"), false);
+  assert.equal(Object.hasOwn(healthSummary, "phase_a_recent"), false);
 });
 
 test("the supervised job saves the local report before optional bounded terminal health", async () => {

@@ -30,13 +30,9 @@ jobs:
       OBS_AQIDB_SUPABASE_URL: ${{ vars.OBS_AQIDB_SUPABASE_URL || '' }}
       INGESTDB_PRUNE_DRY_RUN: ${{ vars.INGESTDB_PRUNE_DRY_RUN || 'true' }}
       INGESTDB_RETENTION_DAYS: ${{ vars.INGESTDB_RETENTION_DAYS || '5' }}
-      OBS_AQIDB_OBSERVS_RETENTION_DAYS: ${{ vars.OBS_AQIDB_OBSERVS_RETENTION_DAYS || '14' }}
       MAX_HOURS_PER_RUN: ${{ vars.INGESTDB_PRUNE_MAX_HOURS_PER_RUN || '48' }}
       DELETE_BATCH_SIZE: ${{ vars.INGESTDB_PRUNE_DELETE_BATCH_SIZE || '50000' }}
       MAX_DELETE_BATCHES_PER_HOUR: ${{ vars.INGESTDB_PRUNE_MAX_DELETE_BATCHES_PER_HOUR || '10' }}
-      REPAIR_ONE_MISMATCH_BUCKET: ${{ vars.INGESTDB_PRUNE_REPAIR_ONE_MISMATCH_BUCKET || 'true' }}
-      INGESTDB_PRUNE_PHASE_A_ENABLED: ${{ vars.INGESTDB_PRUNE_PHASE_A_ENABLED || 'true' }}
-      INGESTDB_PRUNE_PHASE_A_RECENT_DAYS: ${{ vars.INGESTDB_PRUNE_PHASE_A_RECENT_DAYS || '3' }}
       UK_AQ_R2_HISTORY_MAX_CANDIDATES_PER_RUN: ${{ vars.UK_AQ_R2_HISTORY_MAX_CANDIDATES_PER_RUN || '500' }}
     steps:
       - name: Checkout TEST main
@@ -92,12 +88,8 @@ jobs:
             assert(boolean('UK_AQ_JSONGEN_PRUNE_PENDING_SOURCE_ENABLED', 'false'), 'pending_capture_disabled');
             const flags = {
               dry_run_when_unchecked: boolean('INGESTDB_PRUNE_DRY_RUN', 'true'),
-              phase_a_enabled: boolean('INGESTDB_PRUNE_PHASE_A_ENABLED', 'true'),
-              repair_one_mismatch_bucket: boolean('REPAIR_ONE_MISMATCH_BUCKET', 'true'),
               retention_days: positive('INGESTDB_RETENTION_DAYS', '5', 3650),
-              obs_aqidb_retention_days: positive('OBS_AQIDB_OBSERVS_RETENTION_DAYS', '14', 3650),
               max_hours_per_run: positive('MAX_HOURS_PER_RUN', '48', 744),
-              recent_days: positive('INGESTDB_PRUNE_PHASE_A_RECENT_DAYS', '3', 14),
               delete_batch_size: positive('DELETE_BATCH_SIZE', '50000', 500000),
               max_delete_batches_per_hour: positive('MAX_DELETE_BATCHES_PER_HOUR', '10', 100),
               history_candidate_limit: positive('UK_AQ_R2_HISTORY_MAX_CANDIDATES_PER_RUN', '500', 50000),
@@ -130,8 +122,6 @@ jobs:
             output('Approximate normal hourly deletion inspection window (not a deletion forecast)', {
               start_utc: new Date(windowEnd - flags.max_hours_per_run * 3600000).toISOString(),
               end_utc: new Date(windowEnd).toISOString(),
-              phase_a_recent_from_utc: flags.phase_a_enabled
-                ? new Date(midnight + 86400000 - flags.recent_days * 86400000).toISOString() : null,
             });
             console.log('Unchecked Prune workflow dry_run uses configured default shown above; checked forces true');
             const { Client } = await import('pg');
@@ -185,7 +175,7 @@ jobs:
               + "ORDER BY accepted_at DESC LIMIT 10"));
             console.log('UNVERIFIED: dedicated private reader TLS/login (credential remains local-only)');
             console.log('UNVERIFIED: Cloudflare D1 scheduler pause (separate live check required)');
-            console.log('UNVERIFIED: genuine new first-publication scope, all scope caps, exact repair/deletion impact');
+            console.log('UNVERIFIED: genuine new first-publication scope, all scope caps, exact deletion impact');
             console.log('NO-GO: preflight is informational; it never authorises real Prune or JSONgen retention');
             console.log('No Prune invocation, SQL writes, R2 reads/writes, scheduler changes or publication');
           } catch (error) {
