@@ -841,11 +841,13 @@ export async function runWho2021Daily(): Promise<void> {
           }
           const readObject: R2ObjectReader = createR2ObjectReader(settings.r2);
           attemptedTargetSource = "r2_v2";
-          let targetInR2 = true;
+          let targetInR2 = false;
+          let targetManifestAbsent = false;
           try {
-            await probeValidatedObservationDayManifest({
+            targetInR2 = await probeValidatedObservationDayManifest({
               readObject,
               dayUtc,
+              connectorId: settings.config.connectorId,
               metrics,
               manifestCache,
             });
@@ -861,7 +863,7 @@ export async function runWho2021Daily(): Promise<void> {
                 },
               );
             }
-            targetInR2 = false;
+            targetManifestAbsent = true;
           }
 
           const boundaryDayUtc = addDays(dayUtc, 1);
@@ -870,12 +872,14 @@ export async function runWho2021Daily(): Promise<void> {
             boundarySource = "r2_v2";
             attemptedBoundarySource = boundarySource;
             try {
-              await probeValidatedObservationDayManifest({
+              const boundaryInR2 = await probeValidatedObservationDayManifest({
                 readObject,
                 dayUtc: boundaryDayUtc,
+                connectorId: settings.config.connectorId,
                 metrics,
                 manifestCache,
               });
+              if (!boundaryInR2) boundarySource = "ingestdb";
             } catch (error) {
               if (!isAbsentR2ObservationDayManifest(error, boundaryDayUtc)) {
                 throw new R2ObservationReadError(
@@ -999,7 +1003,9 @@ export async function runWho2021Daily(): Promise<void> {
                   : "unusable",
                 row: ingestRow,
                 reasons: [
-                  "r2_target_manifest_absent",
+                  targetManifestAbsent
+                    ? "r2_target_manifest_absent"
+                    : "r2_target_connector_absent",
                   ingestRow.valid_timeseries_days > 0
                     ? "ingestdb_backfill_used"
                     : "ingestdb_backfill_zero_valid_days",

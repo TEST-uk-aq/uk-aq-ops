@@ -414,12 +414,15 @@ async function readJsonManifest(
   return manifest;
 }
 
+// True when the validated day manifest lists the connector. Another connector
+// can create the day manifest before this one has reached R2.
 export async function probeValidatedObservationDayManifest(args: {
   readObject: R2ObjectReader;
   dayUtc: string;
+  connectorId: number;
   metrics?: R2ReadMetrics;
   manifestCache?: R2ManifestCache;
-}): Promise<void> {
+}): Promise<boolean> {
   assertIsoDay(args.dayUtc, "dayUtc");
   const metrics = args.metrics || createR2ReadMetrics();
   const dayKey = r2ObservationDayManifestKey(args.dayUtc);
@@ -431,6 +434,17 @@ export async function probeValidatedObservationDayManifest(args: {
   );
   validateManifestIdentity(dayManifest, dayKey, args.dayUtc);
   validateColumns(dayManifest, dayKey);
+  const listed = ["connector_manifests", "child_manifests"].flatMap((name) =>
+    Array.isArray(dayManifest[name]) ? dayManifest[name] as unknown[] : []
+  ).map((value, index) =>
+    Number(
+      asRecord(value, `${dayKey}.connector_manifests[${index}]`).connector_id,
+    )
+  );
+  if (listed.length === 0 || !listed.every((id) => Number.isInteger(id))) {
+    throw new Error(`${dayKey} has no valid connector manifest list`);
+  }
+  return listed.includes(args.connectorId);
 }
 
 function exactChild(
