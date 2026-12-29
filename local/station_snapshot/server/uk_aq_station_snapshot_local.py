@@ -348,27 +348,6 @@ def _postgrest_get(
     return [row for row in payload if isinstance(row, dict)]
 
 
-def _postgrest_rpc(
-    rest_url: str,
-    api_key: str,
-    schema: str,
-    rpc_name: str,
-    body: Dict[str, Any],
-) -> List[Dict[str, Any]]:
-    url = f"{rest_url}/rpc/{rpc_name}"
-    headers = _postgrest_headers(api_key, schema)
-    headers["Content-Type"] = "application/json"
-    status, payload = _http_post_json(url, headers, body)
-    if status >= 400:
-        message = f"RPC {rpc_name} failed"
-        if isinstance(payload, dict):
-            message = str(payload.get("message") or payload.get("error") or message)
-        raise RuntimeError(f"{message} ({status})")
-    if not isinstance(payload, list):
-        return []
-    return [row for row in payload if isinstance(row, dict)]
-
-
 def _fetch_postgrest_all(
     rest_url: str,
     api_key: str,
@@ -530,8 +509,6 @@ def _build_snapshot_from_ingest_postgrest(
         "selected_timeseries_id": None,
         "observations": [],
         "observations_all": [],
-        "obs_aqidb_observations": [],
-        "obs_aqidb_observations_all": [],
         "obs_aqidb_timeseries_aqi_hourly": [],
         "obs_aqidb_timeseries_aqi_daily": [],
         "meta": {
@@ -663,138 +640,6 @@ def _build_snapshot_from_ingest_postgrest(
     return payload
 
 
-def _parse_iso_datetime(value: Any) -> Optional[datetime]:
-    text = str(value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
-
-
-def _fetch_obs_aqidb_observs_rows_via_rpc(
-    obs_rest_url: str,
-    obs_key: str,
-    timeseries_rows: List[Dict[str, Any]],
-    window_start_iso: str,
-    window_end_iso: str,
-    max_rows: int,
-) -> Tuple[List[Dict[str, Any]], bool]:
-    start_dt = _parse_iso_datetime(window_start_iso)
-    end_dt = _parse_iso_datetime(window_end_iso)
-    if start_dt is None or end_dt is None:
-        return [], False
-
-    timeseries_to_connector: Dict[int, int] = {}
-    for row in timeseries_rows:
-        if not isinstance(row, dict):
-            continue
-        try:
-            timeseries_id = int(row.get("id"))
-            connector_id = int(row.get("connector_id"))
-        except (TypeError, ValueError):
-            continue
-        if connector_id <= 0:
-            continue
-        timeseries_to_connector[timeseries_id] = connector_id
-
-    if not timeseries_to_connector:
-        return [], False
-
-    connector_ids = sorted(set(timeseries_to_connector.values()))
-    rpc_limit = 20000
-    rows: List[Dict[str, Any]] = []
-    truncated = False
-    day_cursor = start_dt.date()
-    end_day = end_dt.date()
-
-    while day_cursor <= end_day and not truncated:
-        day_iso = day_cursor.isoformat()
-        for connector_id in connector_ids:
-            after_timeseries_id: Optional[int] = None
-            after_observed_at: Optional[str] = None
-            while True:
-                rpc_body: Dict[str, Any] = {
-                    "p_day_utc": day_iso,
-                    "p_connector_id": connector_id,
-                    "p_after_timeseries_id": None,
-                    "p_after_observed_at": None,
-                    "p_limit": rpc_limit,
-                }
-                if after_timeseries_id is not None and after_observed_at is not None:
-                    rpc_body["p_after_timeseries_id"] = after_timeseries_id
-                    rpc_body["p_after_observed_at"] = after_observed_at
-
-                batch = _postgrest_rpc(
-                    rest_url=obs_rest_url,
-                    api_key=obs_key,
-                    schema="uk_aq_public",
-                    rpc_name="uk_aq_rpc_observs_history_day_rows",
-                    body=rpc_body,
-                )
-                if not batch:
-                    break
-
-                for item in batch:
-                    try:
-                        timeseries_id = int(item.get("timeseries_id"))
-                    except (TypeError, ValueError):
-                        continue
-                    if timeseries_to_connector.get(timeseries_id) != connector_id:
-                        continue
-                    observed_at = _parse_iso_datetime(item.get("observed_at"))
-                    if observed_at is None:
-                        continue
-                    if observed_at < start_dt or observed_at > end_dt:
-                        continue
-
-                    rows.append(
-                        {
-                            "connector_id": connector_id,
-                            "timeseries_id": timeseries_id,
-                            "observed_at": _isoz(observed_at),
-                            "value": item.get("value"),
-                        }
-                    )
-                    if len(rows) >= max_rows:
-                        rows = rows[:max_rows]
-                        truncated = True
-                        break
-
-                if truncated:
-                    break
-
-                if len(batch) < rpc_limit:
-                    break
-
-                last_row = batch[-1]
-                try:
-                    after_timeseries_id = int(last_row.get("timeseries_id"))
-                    after_observed_at = str(last_row.get("observed_at") or "").strip()
-                except (TypeError, ValueError):
-                    break
-                if after_timeseries_id is None or not after_observed_at:
-                    break
-
-            if truncated:
-                break
-
-        day_cursor += timedelta(days=1)
-
-    rows.sort(
-        key=lambda row: _parse_iso_datetime(row.get("observed_at"))
-        or datetime.min.replace(tzinfo=timezone.utc),
-        reverse=True,
-    )
-    return rows, truncated
-
-
 def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
@@ -840,58 +685,19 @@ def _psql_query_json_rows(obs_db_url: str, inner_select_sql: str) -> List[Dict[s
 def _fetch_obs_aqidb_snapshot_via_psql(
     obs_db_url: str,
     timeseries_ids: List[int],
-    selected_timeseries_id: Optional[int],
     window_start_iso: str,
     window_end_iso: str,
     window_start_day: str,
     window_end_day: str,
-    obs_limit: Optional[int],
     max_rows: int,
 ) -> Tuple[Dict[str, Any], bool]:
-    rows_limit = max_rows if obs_limit is None else min(obs_limit, max_rows)
     ids_sql = ",".join(str(ts_id) for ts_id in sorted(set(timeseries_ids)))
     has_timeseries = bool(ids_sql)
-    selected_limit_clause = f" limit {rows_limit}"
-    all_limit_clause = f" limit {rows_limit}"
     aqi_limit_clause = f" limit {max_rows}"
 
-    observations_selected: List[Dict[str, Any]] = []
-    observations_all: List[Dict[str, Any]] = []
     aqi_hourly_rows: List[Dict[str, Any]] = []
     aqi_daily_rows: List[Dict[str, Any]] = []
     truncated = False
-
-    if has_timeseries and selected_timeseries_id is not None:
-        observations_selected = _psql_query_json_rows(
-            obs_db_url,
-            (
-                "select connector_id, timeseries_id, observed_at, value "
-                "from uk_aq_observs.observations "
-                f"where timeseries_id = {selected_timeseries_id} "
-                f"and observed_at >= {_sql_literal(window_start_iso)}::timestamptz "
-                f"and observed_at <= {_sql_literal(window_end_iso)}::timestamptz "
-                "order by observed_at desc"
-                + selected_limit_clause
-            ),
-        )
-        if len(observations_selected) >= rows_limit:
-            truncated = True
-
-    if has_timeseries:
-        observations_all = _psql_query_json_rows(
-            obs_db_url,
-            (
-                "select connector_id, timeseries_id, observed_at, value "
-                "from uk_aq_observs.observations "
-                f"where timeseries_id = any(array[{ids_sql}]::integer[]) "
-                f"and observed_at >= {_sql_literal(window_start_iso)}::timestamptz "
-                f"and observed_at <= {_sql_literal(window_end_iso)}::timestamptz "
-                "order by observed_at desc"
-                + all_limit_clause
-            ),
-        )
-        if len(observations_all) >= rows_limit:
-            truncated = True
 
     if has_timeseries:
         aqi_hourly_rows = _psql_query_json_rows(
@@ -931,8 +737,6 @@ def _fetch_obs_aqidb_snapshot_via_psql(
             truncated = True
 
     return {
-        "observations_selected": observations_selected,
-        "observations_all": observations_all,
         "timeseries_aqi_hourly": aqi_hourly_rows,
         "timeseries_aqi_daily": aqi_daily_rows,
     }, truncated
@@ -943,7 +747,6 @@ def _augment_snapshot_with_obs_aqidb(
     obs_rest_url: str,
     obs_key: str,
     obs_db_url: str,
-    obs_limit: Optional[int],
     page_size: int,
     max_rows: int,
 ) -> None:
@@ -974,26 +777,6 @@ def _augment_snapshot_with_obs_aqidb(
             except (TypeError, ValueError):
                 continue
 
-    selected_timeseries_id_raw = payload.get("selected_timeseries_id")
-    selected_timeseries_id: Optional[int] = None
-    try:
-        if selected_timeseries_id_raw is not None:
-            selected_timeseries_id = int(selected_timeseries_id_raw)
-    except (TypeError, ValueError):
-        selected_timeseries_id = None
-
-    timeseries_rows_safe = timeseries_rows if isinstance(timeseries_rows, list) else []
-    timeseries_ids: List[int] = []
-    for row in timeseries_rows_safe:
-        if not isinstance(row, dict):
-            continue
-        try:
-            timeseries_ids.append(int(row.get("id")))
-        except (TypeError, ValueError):
-            continue
-
-    payload["obs_aqidb_observations"] = []
-    payload["obs_aqidb_observations_all"] = []
     payload["obs_aqidb_timeseries_aqi_hourly"] = []
     payload["obs_aqidb_timeseries_aqi_daily"] = []
 
@@ -1005,62 +788,16 @@ def _augment_snapshot_with_obs_aqidb(
             sql_payload, sql_truncated = _fetch_obs_aqidb_snapshot_via_psql(
                 obs_db_url=obs_db_url,
                 timeseries_ids=timeseries_ids,
-                selected_timeseries_id=selected_timeseries_id,
                 window_start_iso=window_start_iso,
                 window_end_iso=window_end_iso,
                 window_start_day=window_start_day,
                 window_end_day=window_end_day,
-                obs_limit=obs_limit,
                 max_rows=max_rows,
             )
-            payload["obs_aqidb_observations"] = sql_payload["observations_selected"]
-            payload["obs_aqidb_observations_all"] = sql_payload["observations_all"]
             payload["obs_aqidb_timeseries_aqi_hourly"] = sql_payload["timeseries_aqi_hourly"]
             payload["obs_aqidb_timeseries_aqi_daily"] = sql_payload["timeseries_aqi_daily"]
             obs_aqidb_truncated = sql_truncated
             meta["obs_aqidb_source"] = "direct_sql_psql"
-        except Exception as exc:
-            obs_aqidb_errors.append(str(exc))
-
-    if not payload["obs_aqidb_observations_all"] and obs_rest_url and obs_key:
-        try:
-            obs_all_rows, obs_all_truncated = _fetch_obs_aqidb_observs_rows_via_rpc(
-                obs_rest_url=obs_rest_url,
-                obs_key=obs_key,
-                timeseries_rows=timeseries_rows_safe,
-                window_start_iso=window_start_iso,
-                window_end_iso=window_end_iso,
-                max_rows=max_rows,
-            )
-            if obs_limit is not None and len(obs_all_rows) > obs_limit:
-                obs_all_rows = obs_all_rows[:obs_limit]
-                obs_all_truncated = True
-
-            if selected_timeseries_id is not None:
-                obs_selected_rows = []
-                for row in obs_all_rows:
-                    try:
-                        ts_id = int((row or {}).get("timeseries_id"))
-                    except (TypeError, ValueError):
-                        continue
-                    if ts_id == selected_timeseries_id:
-                        obs_selected_rows.append(row)
-            else:
-                obs_selected_rows = []
-            obs_selected_truncated = False
-            if obs_limit is not None and len(obs_selected_rows) > obs_limit:
-                obs_selected_rows = obs_selected_rows[:obs_limit]
-                obs_selected_truncated = True
-
-            payload["obs_aqidb_observations"] = obs_selected_rows
-            payload["obs_aqidb_observations_all"] = obs_all_rows
-            obs_aqidb_truncated = bool(
-                obs_aqidb_truncated
-                or obs_all_truncated
-                or obs_selected_truncated
-            )
-            if meta.get("obs_aqidb_source") != "direct_sql_psql":
-                meta["obs_aqidb_source"] = "service_role_postgrest_rpc"
         except Exception as exc:
             obs_aqidb_errors.append(str(exc))
 
@@ -1107,15 +844,13 @@ def _augment_snapshot_with_obs_aqidb(
                 or aqi_hourly_truncated
                 or aqi_daily_truncated
             )
-            if meta.get("obs_aqidb_source") not in {"direct_sql_psql", "service_role_postgrest_rpc"}:
+            if meta.get("obs_aqidb_source") != "direct_sql_psql":
                 meta["obs_aqidb_source"] = "service_role_postgrest_views"
         except Exception as exc:
             obs_aqidb_errors.append(str(exc))
 
     if not any(
         [
-            payload["obs_aqidb_observations"],
-            payload["obs_aqidb_observations_all"],
             payload["obs_aqidb_timeseries_aqi_hourly"],
             payload["obs_aqidb_timeseries_aqi_daily"],
         ]
@@ -1129,8 +864,6 @@ def _augment_snapshot_with_obs_aqidb(
 
     meta["obs_aqidb_truncated"] = bool(obs_aqidb_truncated)
     meta["obs_aqidb_counts"] = {
-        "observations_selected": len(payload["obs_aqidb_observations"]),
-        "observations_all": len(payload["obs_aqidb_observations_all"]),
         "timeseries_aqi_hourly": len(payload["obs_aqidb_timeseries_aqi_hourly"]),
         "timeseries_aqi_daily": len(payload["obs_aqidb_timeseries_aqi_daily"]),
     }
@@ -1212,8 +945,8 @@ def _fetch_snapshot_via_edge(
         raise RuntimeError("Snapshot response was not JSON object")
 
     payload.setdefault("observations_all", list(payload.get("observations") or []))
-    payload.setdefault("obs_aqidb_observations", [])
-    payload.setdefault("obs_aqidb_observations_all", [])
+    payload.pop("obs_aqidb_observations", None)
+    payload.pop("obs_aqidb_observations_all", None)
     payload.setdefault("obs_aqidb_timeseries_aqi_hourly", [])
     payload.setdefault("obs_aqidb_timeseries_aqi_daily", [])
     meta = payload.setdefault("meta", {})
@@ -1269,7 +1002,6 @@ def _build_snapshot_payload(
         obs_rest_url=obs_rest_url,
         obs_key=obs_key,
         obs_db_url=obs_db_url,
-        obs_limit=obs_limit,
         page_size=page_size,
         max_rows=max_rows,
     )

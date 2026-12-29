@@ -28,10 +28,8 @@ test('station_snapshot_v2 selects timeseries by canonical observed property', ()
     fullSource,
     /select: "id,connector_id,station_id,label,uom,phenomenon"/,
   );
-  assert.match(
-    fullSource,
-    /obsAqidbObservs = await rows[\s\S]+catch \(_err\) \{\}\s+try \{[\s\S]+ingestAqi = await rows/,
-  );
+  assert.doesNotMatch(fullSource, /obsAqidbObservs|obsaqidb_observs/);
+  assert.match(fullSource, /ingestAqi = await rows\(env, ob, "uk_aq_timeseries_aqi_hourly"/);
 });
 
 test('station_snapshot_v2 merge logic covers source values, overlap, -99, and AQI colours', () => {
@@ -40,7 +38,6 @@ test('station_snapshot_v2 merge logic covers source values, overlap, -99, and AQ
       { observed_at: '2026-06-17T08:15:00Z', value: 12.34567 },
       { observed_at: '2026-06-17T07:00:00Z', value: -99 },
     ],
-    obsAqidbObservs: [{ observed_at: '2026-06-17T08:00:00Z', value: 13 }],
     r2Observs: [{ observed_at: '2026-06-17T06:00:00Z', value: 14 }],
     ingestAqi: [
       { observed_at: '2026-06-17T08:00:00Z', hourly_mean_ugm3: 11, rolling24h_mean_ugm3: 10, hourly_sample_count: 3, daqi_index_level: 2, eaqi_index_level: 1 },
@@ -53,12 +50,9 @@ test('station_snapshot_v2 merge logic covers source values, overlap, -99, and AQ
   assert.equal(exact.hour_bucket, '2026-06-17T08:00:00.000Z');
   assert.equal(exact.aqi_source, 'R2 History');
   assert.equal(exact.ingestdb_observs_value, 12.34567);
-  assert.equal(exact.obsaqidb_observs_value, null);
   assert.equal(exact.daqi_colour, '#31CF00');
   assert.equal(exact.eaqi_colour, '#50CCAA');
-  const obsExact = result.rows.find((row) => row.observed_at === '2026-06-17T08:00:00.000Z');
-  assert.equal(obsExact.obsaqidb_observs_value, 13);
-  assert.equal(obsExact.aqi_source, 'R2 History');
+  assert.ok(result.rows.every((row) => !('obsaqidb_observs_value' in row) && !('has_obsaqidb_observs_row' in row)));
   const minus = result.rows.find((row) => row.observed_at === '2026-06-17T07:00:00.000Z');
   assert.equal(minus.ingestdb_observs_value, -99);
   assert.equal(minus.aqi_source, 'ObsAQIDB');

@@ -245,7 +245,7 @@ def provenance(product):
     return {"builder": product, "authority": {
         "dashboard": "ingestdb_dashboard_adapters_plus_local_rolling_ingest_runs",
         "metric_context": "local_rolling_db_schema_egress_plus_cloudflare_history_metadata",
-        "storage_coverage": "ingestdb_obsaqidb_selected_history_dropbox_adapters",
+        "storage_coverage": "ingestdb_selected_history_dropbox_adapters",
         "r2_metrics": "cloudflare_selected_history_days",
         "daily_task_runs": "local_rolling_copy_of_operational_postgresql",
     }[product]}
@@ -261,7 +261,7 @@ def assert_complete(product, payload):
         rows = payload.get("storage_coverage_days")
         if not isinstance(rows, list) or any(
             not isinstance(row, dict) or any(type(row.get(key)) is not bool for key in (
-                "ingest", "obs_aqi_observs", "r2_observs", "dropbox_observs"
+                "ingest", "r2_observs", "dropbox_observs"
             )) for row in rows
         ):
             raise RuntimeError("storage_coverage_evidence_unavailable")

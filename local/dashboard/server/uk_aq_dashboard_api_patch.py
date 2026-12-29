@@ -301,7 +301,7 @@ def _build_storage_coverage_payload(*args: Any, **kwargs: Any) -> Dict[str, Any]
         and all(
             isinstance(row, dict)
             and all(type(row.get(key)) is bool for key in (
-                "ingest", "obs_aqi_observs", "r2_observs", "dropbox_observs"
+                "ingest", "r2_observs", "dropbox_observs"
             ))
             for row in rows
         )

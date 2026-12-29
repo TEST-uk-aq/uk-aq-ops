@@ -30,7 +30,6 @@ type DashboardPayload = {
   storage_coverage_days?: unknown;
   ingest_coverage?: unknown;
   ingest_coverage_error?: unknown;
-  obs_aqidb_coverage_error?: unknown;
 };
 
 function arrayLength(value: unknown): number {
@@ -153,7 +152,6 @@ export async function handleStatusHistoryRoute(
       storage_coverage_source: payload.storage_coverage_source || null,
       ingest_coverage: payload.ingest_coverage || null,
       ingest_coverage_error: payload.ingest_coverage_error || null,
-      obs_aqidb_coverage_error: payload.obs_aqidb_coverage_error || null,
       storage_coverage_days: Array.isArray(payload.storage_coverage_days)
         ? payload.storage_coverage_days
         : [],
@@ -175,7 +173,6 @@ export async function handleHistoryManifestsRoute(
       storage_coverage_source: payload.storage_coverage_source || null,
       ingest_coverage: payload.ingest_coverage || null,
       ingest_coverage_error: payload.ingest_coverage_error || null,
-      obs_aqidb_coverage_error: payload.obs_aqidb_coverage_error || null,
       storage_coverage_days: Array.isArray(payload.storage_coverage_days)
         ? payload.storage_coverage_days
         : [],

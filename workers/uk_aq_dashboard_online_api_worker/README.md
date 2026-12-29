@@ -63,10 +63,11 @@ Structured routes (JSON envelope):
 Station snapshot v2 selects timeseries through the canonical
 `timeseries.observed_property_id -> observed_properties.code` relationship.
 Derived/index series without a canonical observed property are excluded from
-raw pollutant selection. ObsAQIDB observation-history and AQI reads are
-independent, so an unavailable observation view does not suppress valid AQI
-rows. R2 observation reads follow the stable observations-history generation
-descriptor; the separate legacy AQI history read remains explicitly v2.
+raw pollutant selection. R2 observation and AQI reads are independent, so an
+unavailable R2 observation source does not suppress valid AQI rows. The route
+does not read ObsAQIDB observations. R2 observation reads follow the stable
+observations-history generation descriptor; the separate legacy AQI history
+read remains explicitly v2.
 
 Envelope response shape:
 
@@ -123,10 +124,9 @@ are checked in complete chunks of at most 366 days, with strict response
 validation and five-minute evidence caching. Ordinary timestamp cache-busting
 does not force a new source lookup; explicit Refresh does. The
 `ingest_coverage` metadata preserves check/expiry timestamps and errors.
-The four independent observation flags are `ingest`, `obs_aqi_observs`,
-`r2_observs` and `dropbox_observs`: true, false or null when unavailable.
-No R2 flag suppresses IngestDB. Hosted ObsAQIDB observations use its existing
-day-count summary, not an oldest-date span. Local fingerprints remain unchanged.
+The three independent observation flags are `ingest`, `r2_observs` and
+`dropbox_observs`: true, false or null when unavailable. No R2 flag suppresses
+IngestDB.
 See [the Stage 2 handover](../../docs/handovers/2026-11-06-storage-coverage-calendar.md)
 for local-only status, deployment acceptance, failed-refresh behaviour and rollback.
 

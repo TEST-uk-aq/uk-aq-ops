@@ -30,7 +30,6 @@
         --shadow: 0 20px 40px rgba(34, 24, 12, 0.12);
         --color-ingest-db: #FE2E2E;
         --color-r2-observs: #F48021;
-        --color-obsaqi-observs: #3C82F5;
       }
 
       * {
@@ -919,10 +918,6 @@
 
       .coverage-bar-r2-observs {
         background: var(--color-r2-observs);
-      }
-
-      .coverage-bar-obsaqi-observs {
-        background: var(--color-obsaqi-observs);
       }
 
       .coverage-bar.is-unknown,
@@ -4531,7 +4526,6 @@
       // Four independent source states; R2 and Dropbox share one visual position.
       const COVERAGE_SOURCES = [
         { field: "ingest", rawField: "ingest", label: "IngestDB", className: "coverage-bar-ingest" },
-        { field: "obsAqiObservs", rawField: "obs_aqi_observs", alias: "observs", label: "ObsAQIDB observations", className: "coverage-bar-obsaqi-observs" },
         { field: "r2Observs", rawField: "r2_observs", alias: "r2", label: "R2 observations", className: "coverage-bar-r2-observs" },
         { field: "dropboxObservs", rawField: "dropbox_observs", label: "Dropbox observations" },
       ];
@@ -4601,7 +4595,7 @@
       }
 
       function resolveCoverageBarLayers(coverage) {
-        const layers = COVERAGE_SOURCES.slice(0, 2).map((source) => {
+        const layers = COVERAGE_SOURCES.slice(0, 1).map((source) => {
           if (coverage.excluded || coverage[source.field] === false) return null;
           const unknown = coverage[source.field] !== true;
           return {
@@ -4706,10 +4700,10 @@
             || Date.parse(payload.ingest_coverage?.expires_at_utc || "") < Date.now()) warnings.push("Cached coverage is stale; showing previous evidence.");
         if (cache.last_error_code) warnings.push(`Local cache: ${cache.last_error_code}`);
         [payload.ingest_coverage_error, payload.ingest_coverage_warning, payload.r2_history_days_error,
-          payload.dropbox_backup_state_error, payload.obs_aqidb_coverage_error, payload.storage_coverage_response_warning]
+          payload.dropbox_backup_state_error, payload.storage_coverage_response_warning]
           .filter(Boolean).forEach((warning) => warnings.push(String(warning)));
         const independent = payload.storage_coverage_independent_sources || {};
-        if (independent.r2_stale || independent.backup_stale || payload.obs_aqidb_coverage_stale) {
+        if (independent.r2_stale || independent.backup_stale) {
           warnings.push("Some source evidence is stale; source timestamps identify the retained checks.");
         }
         Object.entries(independent).forEach(([key, value]) => {
@@ -5315,7 +5309,7 @@
         if (isYearMode) {
           const yearStartUtc = new Date(Date.UTC(monthStartUtc.getUTCFullYear(), 0, 1, 0, 0, 0, 0));
           bodyMarkup = renderCoverageYearGrid(yearStartUtc, resolved.rows);
-          footnoteText = "Complete days only (today excluded). Visible source squares pack left-to-right, then top-to-bottom, without gaps for absent sources: IngestDB (red), ObsAQIDB observations (blue), R2 observations / Dropbox backup (orange). A Dropbox icon marks confirmed backup, including backup-only days. ? marks unknown source evidence; tooltips list each source independently. The orange indicator appears only when R2 or Dropbox evidence is present or uncertain.";
+          footnoteText = "Complete days only (today excluded). Visible source squares pack left-to-right, then top-to-bottom, without gaps for absent sources: IngestDB (red), R2 observations / Dropbox backup (orange). A Dropbox icon marks confirmed backup, including backup-only days. ? marks unknown source evidence; tooltips list each source independently. The orange indicator appears only when R2 or Dropbox evidence is present or uncertain.";
         } else {
           const cellsMarkup = calendarCells
             .map((cell) => {
@@ -5330,11 +5324,9 @@
                 const halfClass = isToday ? " is-half" : "";
                 const shortLabel = layer.primaryDropboxIcon
                   ? "Backup - Obs"
-                  : layer.field === "obsAqiObservs"
-                    ? "ObsAQIDB - Obs"
-                    : layer.className === "coverage-bar-r2-observs"
-                      ? "R2 History - Obs"
-                      : layer.label;
+                  : layer.className === "coverage-bar-r2-observs"
+                    ? "R2 History - Obs"
+                    : layer.label;
                 const label = layer.unknown ? "?" : shortLabel;
                 const icon = layer.primaryDropboxIcon
                   ? `<img class="coverage-bar-label-primary-icon" src="${DASHBOARD_DROPBOX_ICON_PATH}" alt="" aria-hidden="true">`
@@ -5362,7 +5354,7 @@
             })
             .join("");
           bodyMarkup = `<div class="coverage-calendar-grid">${cellsMarkup}</div>`;
-          footnoteText = "Up to three compact rows, without gaps for absent sources: IngestDB (red), ObsAQIDB - Obs (blue), R2 History - Obs / Backup - Obs (orange). A small Dropbox icon marks confirmed backup; backup-only days use the same orange row. ? marks unknown source evidence; tooltips list each source independently. The orange row is empty only when both R2 and Dropbox are confirmed absent. A black 'Black Carbon Only' badge identifies dates when connector 8 is the only connector represented in R2 observations. Today shows half-width bars without labels.";
+          footnoteText = "Up to two compact rows, without gaps for absent sources: IngestDB (red), R2 History - Obs / Backup - Obs (orange). A small Dropbox icon marks confirmed backup; backup-only days use the same orange row. ? marks unknown source evidence; tooltips list each source independently. The orange row is empty only when both R2 and Dropbox are confirmed absent. A black 'Black Carbon Only' badge identifies dates when connector 8 is the only connector represented in R2 observations. Today shows half-width bars without labels.";
         }
 
         panel.innerHTML = `
@@ -5854,8 +5846,7 @@
           status: rows.length ? "loaded" : "unavailable", generation: payload.r2_history_read_version?.version,
           range: [rows[0]?.date, rows[rows.length - 1]?.date], dates: rows.length,
           ingest_status: payload.ingest_coverage?.status,
-          errors: { ingest: errorKind(payload.ingest_coverage_error), obs_aqidb: errorKind(payload.obs_aqidb_coverage_error),
-            r2: errorKind(payload.r2_history_days_error), dropbox: errorKind(payload.dropbox_backup_state_error || backup.error) },
+          errors: { ingest: errorKind(payload.ingest_coverage_error), r2: errorKind(payload.r2_history_days_error), dropbox: errorKind(payload.dropbox_backup_state_error || backup.error) },
           dropbox: { status: backup.status, collection_complete: backup.complete, checkpoint_complete: backup.checkpoint_complete,
             checked: backup.checked_shards, remaining: backup.remaining_shards, total: backup.total_shards,
             retained: Boolean(backup.retained_complete), checked_at: payload.storage_coverage_independent_sources?.backup_checked_at_utc,
@@ -6031,7 +6022,6 @@
         const previousRows = new Map(previous.storage_coverage_days.map((row) => [row.date, row]));
         const sourceTimes = {
           ingest: incoming.ingest_coverage?.checked_at_utc || incoming.ingest_coverage_diagnostics_updated_at || incomingTime,
-          obs_aqi_observs: incoming.obs_aqidb_coverage_generated_at || incomingTime,
           r2_observs: incoming.storage_coverage_independent_sources?.r2_checked_at_utc || incoming.storage_coverage_independent_sources?.generated_at || incomingTime,
           dropbox_observs: incoming.dropbox_coverage?.protocol === "checkpoint_batches_v1" && !incoming.dropbox_coverage.complete
             ? null : incoming.storage_coverage_independent_sources?.backup_checked_at_utc || incoming.storage_coverage_independent_sources?.generated_at || incomingTime,
@@ -6056,9 +6046,6 @@
             ["ingest_coverage_error", "ingest_coverage_warning", "ingest_coverage_failed_days", "ingest_coverage_diagnostics_updated_at"]
               .forEach((key) => { payload[key] = previous[key]; });
             payload.ingest_coverage = previous.ingest_coverage ? { ...previous.ingest_coverage, stale: true } : undefined;
-          } else if (source.rawField === "obs_aqi_observs") {
-            payload.obs_aqidb_coverage_generated_at = previous.obs_aqidb_coverage_generated_at;
-            payload.obs_aqidb_coverage_stale = true;
           } else {
             const prefix = source.rawField === "r2_observs" ? "r2" : "backup";
             payload.storage_coverage_independent_sources = {
@@ -6080,7 +6067,6 @@
       function recordCoverageSourceWatermarks(payload) {
         const sourceTimes = {
           ingest: payload.ingest_coverage?.checked_at_utc || payload.ingest_coverage_diagnostics_updated_at || coveragePayloadTime(payload),
-          obs_aqi_observs: payload.obs_aqidb_coverage_generated_at || coveragePayloadTime(payload),
           r2_observs: payload.storage_coverage_independent_sources?.r2_checked_at_utc || payload.storage_coverage_independent_sources?.generated_at || coveragePayloadTime(payload),
           dropbox_observs: payload.dropbox_coverage?.protocol === "checkpoint_batches_v1" && !payload.dropbox_coverage.complete
             ? null : payload.storage_coverage_independent_sources?.backup_checked_at_utc || payload.storage_coverage_independent_sources?.generated_at || coveragePayloadTime(payload),

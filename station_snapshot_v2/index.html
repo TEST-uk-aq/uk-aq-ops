@@ -8,13 +8,13 @@
 </style>
 </head>
 <body><main>
-<div class="card"><h1>station_snapshot_v2</h1><div class="muted">Lightweight diagnostic for ingestdb, ObsAQIDB, R2 history, and AQI/hourly rows. v1 remains available separately.</div></div>
+<div class="card"><h1>station_snapshot_v2</h1><div class="muted">Lightweight diagnostic for ingestdb and R2 history observations, and AQI/hourly rows including ObsAQIDB AQI. v1 remains available separately.</div></div>
 <div id="snapshotCard" class="card loading-scope"><div id="loadingOverlay" class="loading-overlay" hidden aria-live="polite" aria-label="Loading"><img class="uk-aq-loader" src="/images/UKAQ-Loading.svg" alt="UK AQ loading"></div><div class="controls"><div><label for="q">Station search</label><input id="q" placeholder="Marylebone, station_id, station_ref, network"></div><div><label>Pollutant</label><button data-pollutant="pm25" class="active">PM2.5</button> <button data-pollutant="pm10">PM10</button> <button data-pollutant="no2">NO2</button></div><div><label>Range</label><button data-range="24h" class="active">24hrs</button> <button data-range="7d">7 days</button> <button data-range="31d">31 days</button> <button data-range="90d">90 days</button></div><div id="tsBox" hidden><label for="ts">Timeseries</label><select id="ts"></select></div></div><div id="results" class="results"></div></div>
 <div id="warning" class="status warn" hidden></div><div id="status" class="status">Search for a station to begin.</div><details id="debugPanel" class="card debug-panel" hidden><summary>Rows debug</summary><pre id="debugPre"></pre></details>
 <div class="card table-wrap"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
 </main><script>
-const cols=['hour bucket','observed_at','ingestdb.observs.value','obsaqidb.observs.value','r2.observs.value','aqi_source','hourly_mean_ugm3','rolling24h_mean_ugm3','hourly_sample_count','DAQI colour','daqi_index_level','EAQI colour','eaqi_index_level'];
-const keys=['hour_bucket','observed_at','ingestdb_observs_value','obsaqidb_observs_value','r2_observs_value','aqi_source','hourly_mean_ugm3','rolling24h_mean_ugm3','hourly_sample_count','daqi_colour','daqi_index_level','eaqi_colour','eaqi_index_level'];
+const cols=['hour bucket','observed_at','ingestdb.observs.value','r2.observs.value','aqi_source','hourly_mean_ugm3','rolling24h_mean_ugm3','hourly_sample_count','DAQI colour','daqi_index_level','EAQI colour','eaqi_index_level'];
+const keys=['hour_bucket','observed_at','ingestdb_observs_value','r2_observs_value','aqi_source','hourly_mean_ugm3','rolling24h_mean_ugm3','hourly_sample_count','daqi_colour','daqi_index_level','eaqi_colour','eaqi_index_level'];
 let station=null,pollutant='pm25',range='24h',timer=null,currentRows=[],sortAsc=true;
 let searchController=null,rowsController=null,searchToken=0,rowsToken=0,activeLoads=0,hideLoaderTimer=null;
 function selectedTimeseriesMeta(){
@@ -69,7 +69,6 @@ function fmt(v){if(typeof v==='number')return Number.isInteger(v)?String(v):Stri
 function fmtNullable(v){return isNullish(v)?'NULL':fmt(v)}
 function fieldPresenceFlag(k){
   if(k==='ingestdb_observs_value')return 'has_ingestdb_observs_row';
-  if(k==='obsaqidb_observs_value')return 'has_obsaqidb_observs_row';
   if(k==='r2_observs_value')return 'has_r2_observs_row';
   if(['aqi_source','hourly_mean_ugm3','rolling24h_mean_ugm3','hourly_sample_count','daqi_index_level','eaqi_index_level','daqi_colour','eaqi_colour'].includes(k))return 'has_aqi_row';
   return null;
@@ -123,7 +122,7 @@ function sortedRows(){
 function compactDebug(debug){
   if(!debug)return null;
   const ordered={};
-  ['selected_timeseries_id','selected_timeseries_ref','selected_station_ref','selected_connector_id','selected_service_ref','selected_phenomenon_id','range_start_utc','range_end_utc','observation_key_mode','aqi_key_mode','exact_observation_row_count','same_hour_observation_group_count','max_observations_in_hour_bucket','collapsed_hour_collision_count','pre_fix_hour_collision_source_bucket_count','non_hourly_observation_count','standalone_aqi_only_row_count','direct_r2_observs_row_count','r2_observs_source_used','r2_lookup_key_or_filter','chart_history_row_count','chart_history_rows_used_for_r2_column','chart_history_source_mode','chart_history_r2_row_count','chart_history_ingest_row_count','chart_history_r2_coverage_end','chart_history_used_r2','chart_history_used_supabase','chart_history_source_routing_decision','chart_history_route_used','chart_history_params_equivalent','chart_history_object_rows_read','chart_history_candidate_key_count','chart_history_candidate_keys_checked','chart_history_candidate_manifest_match_count','chart_history_candidate_manifest_matches','chart_history_first_matching_key','chart_history_first_matching_key_reason','r2_aqi_row_count','r2_aqi_source_used','obsaqidb_aqi_row_count','aqi_row_count','aqi_overlap_detected','r2_aqi_lookup_key_or_filter','ingestdb_row_count','obsaqidb_row_count','merged_row_count','selected_timeseries_latest_at_utc','selected_timeseries_latest_in_range'].forEach(k=>{if(debug[k]!==undefined)ordered[k]=debug[k];});
+  ['selected_timeseries_id','selected_timeseries_ref','selected_station_ref','selected_connector_id','selected_service_ref','selected_phenomenon_id','range_start_utc','range_end_utc','observation_key_mode','aqi_key_mode','exact_observation_row_count','same_hour_observation_group_count','max_observations_in_hour_bucket','collapsed_hour_collision_count','pre_fix_hour_collision_source_bucket_count','non_hourly_observation_count','standalone_aqi_only_row_count','direct_r2_observs_row_count','r2_observs_source_used','r2_lookup_key_or_filter','chart_history_row_count','chart_history_rows_used_for_r2_column','chart_history_source_mode','chart_history_r2_row_count','chart_history_ingest_row_count','chart_history_r2_coverage_end','chart_history_used_r2','chart_history_used_supabase','chart_history_source_routing_decision','chart_history_route_used','chart_history_params_equivalent','chart_history_object_rows_read','chart_history_candidate_key_count','chart_history_candidate_keys_checked','chart_history_candidate_manifest_match_count','chart_history_candidate_manifest_matches','chart_history_first_matching_key','chart_history_first_matching_key_reason','r2_aqi_row_count','r2_aqi_source_used','obsaqidb_aqi_row_count','aqi_row_count','aqi_overlap_detected','r2_aqi_lookup_key_or_filter','ingestdb_row_count','merged_row_count','selected_timeseries_latest_at_utc','selected_timeseries_latest_in_range'].forEach(k=>{if(debug[k]!==undefined)ordered[k]=debug[k];});
   Object.keys(debug).forEach(k=>{if(ordered[k]===undefined)ordered[k]=debug[k];});
   return ordered;
 }

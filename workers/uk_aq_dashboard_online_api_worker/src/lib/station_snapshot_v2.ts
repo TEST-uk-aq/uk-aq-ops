@@ -96,11 +96,10 @@ async function calculatedAqiHead(
   return { rows: selectedRows, complete, start: aqi.output_start_utc ?? null };
 }
 
-export function mergeStationSnapshotV2Rows(input: { ingestObservs?: SnapshotV2InputRow[]; obsAqidbObservs?: SnapshotV2InputRow[]; r2Observs?: SnapshotV2InputRow[]; ingestAqi?: SnapshotV2InputRow[]; r2Aqi?: SnapshotV2InputRow[] }) {
+export function mergeStationSnapshotV2Rows(input: { ingestObservs?: SnapshotV2InputRow[]; r2Observs?: SnapshotV2InputRow[]; ingestAqi?: SnapshotV2InputRow[]; r2Aqi?: SnapshotV2InputRow[] }) {
   const byAt = new Map<string, JsonObject>();
-  const ensure = (at: string, bucket?: string | null) => { if (!byAt.has(at)) byAt.set(at, { hour_bucket: bucket || isoHour(at), observed_at: at, ingestdb_observs_value: null, obsaqidb_observs_value: null, r2_observs_value: null, aqi_source: "", hourly_mean_ugm3: null, rolling24h_mean_ugm3: null, hourly_sample_count: null, daqi_index_level: null, daqi_colour: null, eaqi_index_level: null, eaqi_colour: null, has_ingestdb_observs_row: false, has_obsaqidb_observs_row: false, has_r2_observs_row: false, has_aqi_row: false }); return byAt.get(at)!; };
+  const ensure = (at: string, bucket?: string | null) => { if (!byAt.has(at)) byAt.set(at, { hour_bucket: bucket || isoHour(at), observed_at: at, ingestdb_observs_value: null, r2_observs_value: null, aqi_source: "", hourly_mean_ugm3: null, rolling24h_mean_ugm3: null, hourly_sample_count: null, daqi_index_level: null, daqi_colour: null, eaqi_index_level: null, eaqi_colour: null, has_ingestdb_observs_row: false, has_r2_observs_row: false, has_aqi_row: false }); return byAt.get(at)!; };
   for (const row of input.ingestObservs || []) { const at = isoExact(row.observed_at); if (at) { const out = ensure(at, isoHour(at)); out.ingestdb_observs_value = n(row.value); out.has_ingestdb_observs_row = true; } }
-  for (const row of input.obsAqidbObservs || []) { const at = isoExact(row.observed_at); if (at) { const out = ensure(at, isoHour(at)); out.obsaqidb_observs_value = n(row.value); out.has_obsaqidb_observs_row = true; } }
   for (const row of input.r2Observs || []) { const at = isoExact(row.observed_at); if (at) { const out = ensure(at, isoHour(at)); out.r2_observs_value = n(row.value); out.has_r2_observs_row = true; } }
   const ingestAqi = new Map<string, SnapshotV2InputRow>(); const apiAqi = new Map<string, { row: SnapshotV2InputRow; label: string; isR2: boolean }>();
   const classifyAqi = (row: SnapshotV2InputRow): { label: string; isR2: boolean } => { const source = String(row.source || "").trim().toLowerCase().replace(/_/g, " "); const coverage = String(row.source_coverage || "").trim().toLowerCase().replace(/_/g, " "); if (source === "r2") return { label: "R2 History", isR2: true }; if (source === "calculated from observations") return { label: "Calculated from observations", isR2: false }; if (["obs aqidb", "obsaqidb", "obs aqi db"].includes(source)) return { label: coverage === "retention" ? "ObsAQIDB retention" : "ObsAQIDB", isR2: false }; if (coverage === "retention") return { label: "ObsAQIDB retention", isR2: false }; return { label: "AQI history API", isR2: false }; };
@@ -145,7 +144,6 @@ export async function handleStationSnapshotV2Rows(env: WorkerEnv, search: URLSea
   const selected = Number.isFinite(requestedTs) && matching.some(r => n(r.id) === requestedTs) ? requestedTs : (matching.length === 1 ? n(matching[0].id) : n(matching[0]?.id));
   if (!selected) return buildJsonResponse({ station_id: stationId, pollutant, range, timeseries: [], selected_timeseries_id: null, overlap_detected: false, rows: [] }, 200, "no-store");
   const ingestObservs = await rows(env, base, "observations", h, { select: "timeseries_id,observed_at,value", timeseries_id: `eq.${selected}`, observed_at: `gte.${start}`, order: "observed_at.desc", limit: "3000" });
-  let obsAqidbObservs: JsonObject[] = [];
   let ingestAqi: JsonObject[] = [];
   let obsAqidbAqiAvailable = false;
   let r2Observs: JsonObject[] = [];
@@ -227,16 +225,6 @@ export async function handleStationSnapshotV2Rows(env: WorkerEnv, search: URLSea
   try {
     const ob = restBase(env, true);
     const oh = headers(serviceKey(env, true), String(env.UK_AQ_PUBLIC_SCHEMA || "uk_aq_public"));
-    obsAqidbObservs = await rows(env, ob, "observations", oh, {
-      select: "timeseries_id,observed_at,value",
-      timeseries_id: `eq.${selected}`, observed_at: `gte.${start}`, order: "observed_at.desc", limit: "3000",
-    });
-  } catch {
-    // Preserve the other observation and AQI sources.
-  }
-  try {
-    const ob = restBase(env, true);
-    const oh = headers(serviceKey(env, true), String(env.UK_AQ_PUBLIC_SCHEMA || "uk_aq_public"));
     ingestAqi = await rows(env, ob, "uk_aq_timeseries_aqi_hourly", oh, {
       select: "timeseries_id,timestamp_hour_utc,hourly_mean_ugm3,rolling24h_mean_ugm3,hourly_sample_count,daqi_index_level,eaqi_index_level",
       timeseries_id: `eq.${selected}`, timestamp_hour_utc: `gte.${start}`, order: "timestamp_hour_utc.desc", limit: "3000",
@@ -248,7 +236,6 @@ export async function handleStationSnapshotV2Rows(env: WorkerEnv, search: URLSea
   const aqiHistoryRows = readVersion === "v2" ? legacyAqi : calculatedAqi;
   const merged = mergeStationSnapshotV2Rows({
     ingestObservs: ingestObservs as SnapshotV2InputRow[],
-    obsAqidbObservs: obsAqidbObservs as SnapshotV2InputRow[],
     r2Observs: r2Observs as SnapshotV2InputRow[],
     ingestAqi: ingestAqi as SnapshotV2InputRow[],
     r2Aqi: aqiHistoryRows as SnapshotV2InputRow[],

@@ -8,7 +8,6 @@ import { billingConfigurationKey, billingConfigurationValid, billingPeriodError,
 import { applyIngestDayPresence, coverageDay, CoverageEvidenceError, coverageFailureReason, type IngestCoverageMetadata } from "./storage_day_presence";
 
 type JsonObject = Record<string, unknown>;
-type RowRangeProof = { valid: boolean; received: number; total: number | null };
 
 type DashboardPayload = {
   project_ref: string | null;
@@ -50,8 +49,6 @@ type DashboardPayload = {
   dropbox_coverage?: JsonObject;
   ingest_coverage?: IngestCoverageMetadata;
   ingest_coverage_error?: string | null;
-  obs_aqidb_coverage_error?: string | null;
-  obs_aqidb_coverage_generated_at?: string | null;
   storage_coverage_independent_sources?: JsonObject;
   pollutants: unknown[];
   dispatch_runs: unknown[];
@@ -186,13 +183,11 @@ let r2HistoryDaysCacheVersionKey: string | null = null;
 let storageCoverageCacheVersionKey: string | null = null;
 let dropboxMtimeCache: CacheEntry<{ payload: JsonObject; error: string | null }> | null = null;
 
-let obsObservationCache: { key: string; expires: number; counts: Map<string, boolean>; checked: string | null; error: string | null } | null = null;
 let coverageRefreshRevision = 0;
 
 function clearStorageCoverageCaches(): void {
   coverageRefreshRevision++;
   dashboardCache.clear();
-  obsObservationCache = null;
   storageCoverageCache = null;
   storageCoverageCacheVersionKey = null;
   r2HistoryDaysCache = null;
@@ -480,7 +475,6 @@ async function fetchJsonArray(
   errLabel?: string,
   metricEnv?: WorkerEnv,
   metricQueryName = "dashboard_read",
-  rangeProof?: RowRangeProof,
 ): Promise<unknown[]> {
   const startedAt = Date.now();
   const response = metricEnv?.coverageRequestBudget
@@ -504,20 +498,6 @@ async function fetchJsonArray(
   }
   if (!Array.isArray(parsed)) {
     throw new Error(`${errLabel || "Request failed"} returned non-array JSON payload.`);
-  }
-  if (rangeProof) {
-    // Optional proof for the full-scan summary consumer, using this same GET.
-    // A short page alone cannot distinguish exhaustion from a server row cap.
-    const range = /^(?:(\d+)-(\d+)|\*)\/(\d+)$/.exec(response.headers.get("content-range") || "");
-    const total = range ? Number(range[3]) : NaN;
-    const rangeUnit = response.headers.get("range-unit");
-    rangeProof.valid &&= (rangeUnit === null || rangeUnit === "items") && Number.isSafeInteger(total) && total >= 0
-      && (rangeProof.total === null || rangeProof.total === total)
-      && (parsed.length ? Number(range?.[1]) === rangeProof.received
-        && Number(range?.[2]) === rangeProof.received + parsed.length - 1
-        && Number(range?.[2]) < total : range?.[1] === undefined && rangeProof.received === total);
-    if (Number.isSafeInteger(total)) rangeProof.total = total;
-    rangeProof.received += parsed.length;
   }
   return parsed;
 }
@@ -650,8 +630,6 @@ async function fetchAllRows(
   pageSize = 1000,
   metricEnv?: WorkerEnv,
   maxRows = Number.POSITIVE_INFINITY,
-  signal?: AbortSignal,
-  rangeProof?: RowRangeProof,
 ): Promise<JsonObject[]> {
   const rows: JsonObject[] = [];
   let offset = 0;
@@ -663,18 +641,15 @@ async function fetchAllRows(
     };
     const batch = await fetchJsonArray(
       buildUrl(restBase, tableOrView, query),
-      { headers, method: "GET", signal },
+      { headers, method: "GET" },
       `Failed to fetch ${tableOrView}`,
       metricEnv,
-      undefined,
-      rangeProof,
     );
     const safeBatch = batch.filter((row): row is JsonObject => !!row && typeof row === "object" && !Array.isArray(row));
     rows.push(...safeBatch);
     if (rows.length >= maxRows) {
       return rows.slice(0, maxRows);
     }
-    if (rangeProof?.valid && rangeProof.received === rangeProof.total) break;
     if (safeBatch.length < pageSize) {
       break;
     }
@@ -1482,84 +1457,12 @@ function buildStorageCoverageRows(
     rows.push({
       date: day,
       ingest: null,
-      obs_aqi_observs: null,
       r2_observs: r2Days ? r2Days.observations.has(day) : null,
       dropbox_observs: dropboxDays.observations.has(day) ? true : dropboxAvailable ? false : null,
       isToday: cursor.getTime() === todayUtc.getTime(),
     });
   }
   return rows;
-}
-
-// Existing authoritative observation summary, also used by the local dashboard.
-// Never replace an unavailable day summary with a continuous oldest-date interval.
-async function addObsObservationCoverage(env: WorkerEnv, rows: unknown[], forceRefresh: boolean): Promise<{ error: string | null; checked: string | null }> {
-  if (!rows.length) return { error: null, checked: null };
-  const dates = rows.map(row => coverageDay((row as JsonObject).date)).filter((day): day is string => Boolean(day));
-  try {
-    const headers = postgrestHeaders(requireObsServiceKey(env), defaultPublicSchema(env));
-    headers.set("Prefer", "count=exact");
-    const revision = coverageRefreshRevision;
-    const key = obsRestBase(env) + "|" + defaultPublicSchema(env) + "|" + dates[0] + "|" + dates[dates.length - 1];
-    if (!forceRefresh && obsObservationCache?.key === key && Date.now() < obsObservationCache.expires) {
-      for (const value of rows) (value as JsonObject).obs_aqi_observs = obsObservationCache.counts.get(String((value as JsonObject).date)) ?? null;
-      return { error: obsObservationCache.error, checked: obsObservationCache.checked };
-    }
-    const rangeProof: RowRangeProof = { valid: true, received: 0, total: null };
-    const counts = await fetchAllRows(obsRestBase(env), "uk_aq_obs_aqidb_day_counts_current", headers, {
-      dataset: "eq.observs", select: "day_utc,row_count,recorded_at",
-      and: `(day_utc.gte.${dates[0]},day_utc.lte.${dates[dates.length - 1]})`, order: "day_utc.asc",
-    }, 1000, env, dates.length + 1, AbortSignal.timeout(15000), rangeProof);
-    const byDay = new Map<string, boolean>();
-    for (const row of counts) {
-      const day = coverageDay(row.day_utc);
-      const count = row.row_count;
-      if (!day || day < dates[0] || day > dates[dates.length - 1] || byDay.has(day)
-        || !(typeof count === "number" && Number.isSafeInteger(count) && count >= 0
-        || typeof count === "string" && /^[0-9]+$/.test(count))) throw new CoverageEvidenceError("invalid observation summary response");
-      byDay.set(day, Number(count) > 0);
-    }
-    const timestamps = counts.map(row => Date.parse(String(row.recorded_at || "")));
-    if (!counts.length) throw new CoverageEvidenceError("missing observation summary source dates");
-    if (timestamps.some(ms => !Number.isFinite(ms) || ms > Date.now() + 60000)) {
-      throw new CoverageEvidenceError("invalid observation summary source timestamp");
-    }
-    // The current producer refreshes recorded_at on every retained row. This
-    // checks snapshot evidence, never the age of the historical day_utc itself.
-    if (timestamps.some(ms => ms < Date.now() - 3 * 3600000)) throw new CoverageEvidenceError("stale authoritative observation summary");
-    const checked = new Date(Math.min(...timestamps)).toISOString();
-    const sourceDays = [...byDay.keys()];
-    const continuous = sourceDays.every((day, index) => index === 0
-      || Date.parse(day) - Date.parse(sourceDays[index - 1]) === 86400000);
-    const completeResult = rangeProof.valid && rangeProof.received === counts.length && rangeProof.total === counts.length;
-    const sameSnapshot = new Set(counts.map(row => row.recorded_at)).size === 1;
-    const first = sourceDays[0];
-    const problems: string[] = [];
-    if (!completeResult) problems.push("complete result count/range is unverified");
-    if (!continuous) problems.push("internal summary dates are missing or unordered");
-    if (!sameSnapshot) problems.push("producer snapshot timestamps differ");
-    if (first > dates[0] && byDay.get(first) !== true) problems.push("first observation boundary is unverified");
-    // The canonical producer scans actual observations, inserts every day from
-    // min through max (including zeroes), then removes obsolete dates in the
-    // same transaction. Matching fresh recorded_at values prove published
-    // producer evidence, not merely a successful HTTP read. Only a complete,
-    // coherent interval can establish absence before its first observation.
-    if (!problems.length) {
-      for (const day of dates) if (day < first) byDay.set(day, false);
-    }
-    const missing = dates.filter(day => !byDay.has(day)).length;
-    if (missing) problems.push(`${missing} calendar date(s) unavailable; absence is not confirmed`);
-    const error = problems.length ? `ObsAQIDB observation summary incomplete: ${problems.join("; ")}` : null;
-    if (revision === coverageRefreshRevision) obsObservationCache = { key,
-      expires: Math.min(Date.now() + STORAGE_COVERAGE_TTL_MS, Date.parse(checked) + 3 * 3600000), counts: byDay, checked, error };
-    for (const value of rows) {
-      const row = value as JsonObject;
-      // Gaps and dates AFTER the last summary row remain unknown (including
-      // today's unrefreshed product). Valid explicit daily evidence is retained.
-      row.obs_aqi_observs = byDay.get(String(row.date)) ?? null;
-    }
-    return { error, checked };
-  } catch (err) { return { error: `Authoritative ObsAQIDB observation-day summary unavailable: ${coverageFailureReason(err)}`, checked: null }; }
 }
 
 async function fetchServiceEgressMetrics(env: WorkerEnv, historyDays: number): Promise<{
@@ -1630,7 +1533,7 @@ async function fetchDashboardBaseData(
   },
 ): Promise<DashboardPayload> {
   const now = new Date();
-  // Calendar-only reads retain independent R2/Dropbox/ObsAQIDB evidence even
+  // Calendar-only reads retain independent R2/Dropbox evidence even
   // when the IngestDB connection is missing. Connector reads still fail closed.
   const ingestBase = options.includeIngestContext
     ? ingestRestBase(env) : String(env.SUPABASE_URL || "").trim().replace(/\/+$/, "") + "/rest/v1";
@@ -1867,8 +1770,6 @@ async function fetchDashboardBaseData(
   let dropbox_backup_observations_earliest_day: string | null = null;
   let dropbox_backup_observations_latest_day: string | null = null;
   let storage_coverage_days: unknown[] = [];
-  let obs_aqidb_coverage_error: string | null = null;
-  let obs_aqidb_coverage_generated_at: string | null = null;
   let storage_coverage_independent_sources: JsonObject = {};
 
   if (options.includeMetricContext || options.includeStorageCoverage) {
@@ -1952,9 +1853,6 @@ async function fetchDashboardBaseData(
       if (!storage_coverage_days.length) {
         r2_history_days_error ||= "Storage calendar range unavailable: selected-generation R2 history has no valid committed observation days";
       }
-      const obsCoverage = await addObsObservationCoverage(env, storage_coverage_days, options.forceRefresh);
-      obs_aqidb_coverage_error = obsCoverage.error;
-      obs_aqidb_coverage_generated_at = obsCoverage.checked;
       storage_coverage_independent_sources = {
         generated_at: now.toISOString(),
         r2_status: storage_coverage_days.length ? "ok" : "unavailable",
@@ -2020,8 +1918,6 @@ async function fetchDashboardBaseData(
     dropbox_coverage: options.includeStorageCoverage ? {
       protocol: "checkpoint_batches_v1", status: "pending", complete: false,
     } : undefined,
-    obs_aqidb_coverage_error,
-    obs_aqidb_coverage_generated_at,
     storage_coverage_independent_sources,
     r2_history_read_version,
     r2_history_read_version_effective,
@@ -2072,9 +1968,8 @@ export async function getDirectDashboardPayload(
     payload.r2_domain_size_metrics_error = "Historical domain byte metrics have no generation identity; unavailable for v3";
   }
   const freshUntil = billingTimestamp(payload.r2_usage?.billing_period_fresh_until_utc);
-  const obsFreshUntil = Date.parse(payload.obs_aqidb_coverage_generated_at || "") + 3 * 3600000;
   if (revision === coverageRefreshRevision) dashboardCache.set(cacheKey, { value: payload, expiresAt: Math.min(Date.now() + DASHBOARD_TTL_MS,
-    Number.isFinite(freshUntil) ? freshUntil : Infinity, Number.isFinite(obsFreshUntil) ? obsFreshUntil : Infinity) });
+    Number.isFinite(freshUntil) ? freshUntil : Infinity) });
   payload.r2_usage = guardR2Usage(payload.r2_usage, env);
   return payload;
 }
@@ -2090,8 +1985,6 @@ export async function getDirectStorageCoveragePayload(
   storage_coverage_request_budget?: JsonObject;
   ingest_coverage?: IngestCoverageMetadata;
   ingest_coverage_error?: string | null;
-  obs_aqidb_coverage_error?: string | null;
-  obs_aqidb_coverage_generated_at?: string | null;
   storage_coverage_independent_sources?: JsonObject;
   r2_backup_window: JsonObject | null;
   r2_backup_window_error: string | null;
@@ -2141,8 +2034,6 @@ export async function getDirectStorageCoveragePayload(
     storage_coverage_request_budget: { used: budget.used, limit: budget.limit },
     ingest_coverage: payload.ingest_coverage,
     ingest_coverage_error: payload.ingest_coverage_error,
-    obs_aqidb_coverage_error: payload.obs_aqidb_coverage_error,
-    obs_aqidb_coverage_generated_at: payload.obs_aqidb_coverage_generated_at,
     storage_coverage_independent_sources: payload.storage_coverage_independent_sources,
     storage_coverage_days: Array.isArray(payload.storage_coverage_days) ? payload.storage_coverage_days : [],
     r2_backup_window: payload.r2_backup_window || null,
@@ -2163,9 +2054,7 @@ export async function getDirectStorageCoveragePayload(
   };
   if (revision === coverageRefreshRevision) {
     storageCoverageCacheVersionKey = cacheKey;
-    const obsFreshUntil = Date.parse(response.obs_aqidb_coverage_generated_at || "") + 3 * 3600000;
-    storageCoverageCache = { value: response, expiresAt: Math.min(Date.now() + STORAGE_COVERAGE_TTL_MS,
-      Number.isFinite(obsFreshUntil) ? obsFreshUntil : Infinity) };
+    storageCoverageCache = { value: response, expiresAt: Date.now() + STORAGE_COVERAGE_TTL_MS };
   }
   return response;
 }
@@ -2418,8 +2307,8 @@ export async function getDirectSnapshotPayload(env: WorkerEnv, search: URLSearch
   const observations = Array.isArray(response.observations) ? response.observations : [];
   response.observations = observations;
   response.observations_all = Array.isArray(response.observations_all) ? response.observations_all : [...observations];
-  response.obs_aqidb_observations = Array.isArray(response.obs_aqidb_observations) ? response.obs_aqidb_observations : [];
-  response.obs_aqidb_observations_all = Array.isArray(response.obs_aqidb_observations_all) ? response.obs_aqidb_observations_all : [];
+  delete response.obs_aqidb_observations;
+  delete response.obs_aqidb_observations_all;
   response.obs_aqidb_timeseries_aqi_hourly = Array.isArray(response.obs_aqidb_timeseries_aqi_hourly) ? response.obs_aqidb_timeseries_aqi_hourly : [];
   response.obs_aqidb_timeseries_aqi_daily = Array.isArray(response.obs_aqidb_timeseries_aqi_daily) ? response.obs_aqidb_timeseries_aqi_daily : [];
   return response;
@@ -2470,7 +2359,6 @@ export async function updateDirectConnectors(env: WorkerEnv, request: Request): 
     }
   }
   dashboardCache.clear();
-  obsObservationCache = null;
   return buildJsonResponse({ status: "ok" }, 200, "no-store");
 }
 
@@ -2503,7 +2391,6 @@ export async function updateDirectDispatcherSettings(env: WorkerEnv, request: Re
     return errorEnvelope("UPSTREAM_HTTP_ERROR", `Failed to update dispatcher settings (${response.status}): ${detail}`, 502);
   }
   dashboardCache.clear();
-  obsObservationCache = null;
   return buildJsonResponse({ status: "ok" }, 200, "no-store");
 }
 
