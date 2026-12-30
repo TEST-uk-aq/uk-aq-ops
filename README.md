@@ -3,8 +3,6 @@
 Cloud Run operations services for:
 
 - pruning ingest rows once their R2 history is verified
-- flushing ingest outbox rows into `obs_aqidb` (`uk_aq_observs`)
-- maintaining `uk_aq_observs` partitions/index policy/retention
 - enforcing `uk_aq_aqilevels` retention with manifest-gated day cleanup
 - logging ingest/obs_aqidb database size samples
 - running operational backfill workflows across ingest/obs_aqidb
@@ -19,8 +17,6 @@ bootstrap operations require separate authorisation; this code does not publish.
 Each gcloud-facing service now lives under `workers/`:
 
 - `workers/uk_aq_prune_daily/server.mjs`
-- `workers/uk_aq_observs_outbox_flush_service/server.mjs`
-- `workers/uk_aq_observs_partition_maintenance_service/server.mjs`
 - `workers/uk_aq_aqilevels_retention_service/server.mjs`
 - `workers/uk_aq_db_size_logger_cloud_run/run_service.ts`
 - `workers/uk_aq_timeseries_aqi_hourly_cloud_run/run_service.ts`
@@ -95,7 +91,7 @@ npm run dashboards:stop
 - requires the complete connector-day history gate, which depends on verified R2 history
 - deletes each eligible connector-day in one atomic transaction with exact row counts
 - does not read, compare or repair `obs_aqidb` observations
-- Phase B R2 History export writes both `observations` and `aqilevels` domains (AQI export follows completed observation days and fills missing AQI day manifests)
+- Phase B R2 History export writes the `observations` domain only; the `aqilevels` stage is skipped
 - observations export uses server-side projection + resume checkpoints so failed exports can continue without re-reading completed parts
 
 Required env:
@@ -144,21 +140,7 @@ Primary controls:
 
 `ops_vars.txt` is a historical informational export captured on 5 July 2026, not a current settings snapshot. Its two retired observation-staging entries were removed; the remaining values have not been refreshed from GitHub.
 
-### 2) Observs Outbox Flush (`workers/uk_aq_observs_outbox_flush_service/server.mjs`)
-
-- `POST /run`
-- claims outbox rows in ingest DB
-- upserts to `obs_aqidb` (`uk_aq_observs`)
-- writes receipts and resolves outbox rows
-
-### 3) Observs Partition Maintenance (`workers/uk_aq_observs_partition_maintenance_service/server.mjs`)
-
-- `POST /run`
-- ensures daily partitions, enforces hot/cold indexes
-- runs default partition diagnostics
-- applies retention drops with R2 History manifest gate checks
-
-### 4) DB Size Logger (`workers/uk_aq_db_size_logger_cloud_run/run_service.ts`)
+### 2) DB Size Logger (`workers/uk_aq_db_size_logger_cloud_run/run_service.ts`)
 
 - `GET /` health
 - `POST /` executes logger job
@@ -167,7 +149,7 @@ Primary controls:
 - degrades to warning on single-source DB-size failures; fails only if both DB sources fail
 - default GitHub deploy keeps Cloud Scheduler disabled; Supabase `pg_cron` is the primary hourly scheduler
 
-### 5) AQI Levels Retention (`workers/uk_aq_aqilevels_retention_service/server.mjs`)
+### 3) AQI Levels Retention (`workers/uk_aq_aqilevels_retention_service/server.mjs`)
 
 - `POST /run`
 - computes retention cutoff using Europe/London local-day policy
@@ -176,7 +158,7 @@ Primary controls:
   - `history/v1/aqilevels/hourly/day_utc=YYYY-MM-DD/manifest.json`
 - deletes only days with confirmed committed manifest
 
-### 6) DB + R2 Metrics API Worker (`workers/uk_aq_db_size_metrics_api_worker/worker.mjs`)
+### 4) DB + R2 Metrics API Worker (`workers/uk_aq_db_size_metrics_api_worker/worker.mjs`)
 
 - `GET /v1/db-size-metrics`
 - `GET /v1/r2-history-days`
@@ -186,7 +168,7 @@ Primary controls:
 - preserves null `oldest_observed_at` values for placeholder rendering in dashboard tooltips
 - optional bearer token gate (`UK_AQ_DB_SIZE_API_TOKEN`)
 
-### 7) Observs History R2 API Worker (`workers/uk_aq_observs_history_r2_api_worker/worker.mjs`)
+### 5) Observs History R2 API Worker (`workers/uk_aq_observs_history_r2_api_worker/worker.mjs`)
 
 - `GET /v1/observations` (alias: `GET /`)
 - reads only committed R2 history days/manifests under `history/v1/observations/...`
@@ -197,7 +179,7 @@ Primary controls:
 - consumed by ingest edge function `uk_aq_timeseries` for windows older than the recent obs_aqidb overlap
 - website observations now use ingestdb for the freshest `24` hours, `obs_aqidb` for the next `13` days inside the local `14`-day window, and R2 for older history; keep `obs_aqidb` retention at `14` days or more if that local coverage should remain available before R2 fallback
 
-### 8) Timeseries AQI Hourly Worker (`workers/uk_aq_timeseries_aqi_hourly_cloud_run/run_service.ts`)
+### 6) Timeseries AQI Hourly Worker (`workers/uk_aq_timeseries_aqi_hourly_cloud_run/run_service.ts`)
 
 - `GET /` health
 - `POST /` executes AQI run job
@@ -206,14 +188,13 @@ Primary controls:
 - upserts `timeseries_aqi_hourly` and refreshes daily/monthly rollups in `uk_aq_aqilevels`
 - logs run telemetry (`aqi_compute_runs`) with 7-day retention cleanup
 
-### 9) Backfill Worker (`workers/uk_aq_backfill_cloud_run/run_service.ts`)
+### 7) Backfill Worker (`workers/uk_aq_backfill_cloud_run/run_service.ts`)
 
 - `GET /` health
 - `POST /` executes backfill job
 - `POST /run` executes backfill job (alias)
 - run modes:
   - `local_to_aqilevels` (Phase 1 implemented)
-  - `obs_aqi_to_r2` (implemented: dry-run planning + non-dry R2 export for both `observations` and `aqilevels` domains)
   - `source_to_r2` (Phase 1 stubbed)
   - `r2_history_obs_to_aqilevels` (implemented: reads committed `history/v1/observations` parquet/manifests and rewrites committed `history/v1/aqilevels/hourly` without obs_aqidb reads)
 - `local_to_aqilevels` behavior:
@@ -232,7 +213,7 @@ Primary controls:
   - `force_replace=true` removes old AQI connector objects for the targeted day+connector and rebuilds the AQI day manifest from the refreshed connector manifests
 - minimal run/day/checkpoint ledger wiring in `uk_aq_ops` (if schema is applied)
 
-### 10) Cache Proxy Worker (`workers/uk_aq_cache_proxy/src/index.ts`)
+### 8) Cache Proxy Worker (`workers/uk_aq_cache_proxy/src/index.ts`)
 
 - Cloudflare cache/auth proxy for website AQ read routes.
 - Session endpoints:
@@ -254,7 +235,7 @@ Primary controls:
   handover](workers/uk_aq_station_history/RECENT_HOURLY_PROTOTYPE.md) for the
   six-hour schema, bounded AURN allowlist and manual deployment/validation.
 
-### 11) Dashboard Backend API Source (`local/dashboard/server/uk_aq_dashboard_api.py`)
+### 9) Dashboard Backend API Source (`local/dashboard/server/uk_aq_dashboard_api.py`)
 
 - source implementation for the dashboard upstream API used by the hosted dashboard worker
 - serves compatibility API routes:
@@ -277,8 +258,6 @@ Primary controls:
 ```bash
 npm install
 npm run start:prune
-npm run start:flush
-npm run start:observs-partitions
 npm run start:aqilevels-retention
 deno run --allow-env --allow-net --allow-read --allow-write --allow-run workers/uk_aq_backfill_cloud_run/run_service.ts
 ```
@@ -358,8 +337,6 @@ Apply in Supabase SQL editor:
 ## Deployment workflows
 
 - `/.github/workflows/uk_aq_prune_daily_cloud_run_deploy.yml`
-- `/.github/workflows/uk_aq_observs_outbox_flush_service_cloud_run_deploy.yml`
-- `/.github/workflows/uk_aq_observs_partition_maintenance_cloud_run_deploy.yml`
 - `/.github/workflows/uk_aq_aqilevels_retention_cloud_run_deploy.yml`
 - `/.github/workflows/uk_aq_db_size_logger_cloud_run_deploy.yml`
 - `/.github/workflows/uk_aq_ops_dashboard_pages_deploy.yml`
@@ -371,8 +348,6 @@ Apply in Supabase SQL editor:
 ## Setup docs
 
 - `system_docs/uk-aq-ingestdb-prune.md`
-- `system_docs/uk-aq-observs-outbox-flush-service.md`
-- `system_docs/uk-aq-observs-partition-maintenance.md`
 - `system_docs/uk-aq-aqilevels-retention.md`
 - `system_docs/uk-aq-timeseries-aqi-hourly.md`
 - `system_docs/uk-aq-backfill-cloud-run.md`

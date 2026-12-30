@@ -393,6 +393,11 @@ and retain all dispatch/minute receipts for operator reconciliation.
 
 ## Bounded GitHub dispatch retries in TEST
 
+**Retired in TEST.** Observs partition maintenance was removed with the ObsAQIDB
+observation copy (stage 5): the workflow no longer exists and the job stays in
+`jobs.toml` with `enabled = false` and retries off. Do not run the steps below in
+TEST. The shared retry code is unchanged, and this section records how it works.
+
 This rollout operates the
 [central scheduler reliability contract](https://github.com/TEST-uk-aq/uk-aq-system-docs/blob/ac9dc0d76c424a35ed3b4e68d3f2d1730b65f7af/system_docs/scheduling/ops_scheduler_reliability_contract.md#bounded-transient-github-dispatch-retries-approved-future-test-30-november-2026).
 The only initial opt-in is `github_dispatch_retry_enabled = true` in the

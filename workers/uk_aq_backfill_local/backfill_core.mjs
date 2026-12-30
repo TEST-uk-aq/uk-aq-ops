@@ -33,7 +33,6 @@ const DAY_MS = 24 * HOUR_MS;
 export const ALLOWED_TRIGGER_MODES = Object.freeze(["scheduler", "manual"]);
 export const ALLOWED_RUN_MODES = Object.freeze([
   "local_to_aqilevels",
-  "obs_aqi_to_r2",
   "source_to_r2",
   "r2_history_obs_to_aqilevels",
 ]);

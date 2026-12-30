@@ -10,7 +10,6 @@ import {
 
 const OBSERVS_RPC_FINGERPRINT = "uk_aq_rpc_observations_hourly_fingerprint";
 const AQI_RPC_DAY_CONNECTOR_COUNTS = "uk_aq_rpc_aqilevels_history_day_connector_counts";
-const OBSERVS_DROP_CANDIDATES_RPC = "uk_aq_rpc_observs_drop_candidates";
 const AQI_DROP_CANDIDATES_RPC = "uk_aq_rpc_aqilevels_drop_candidates";
 const PUBLIC_SCHEMA = "uk_aq_public";
 const DAY_PREFIX_RE = /day_utc=(\d{4}-\d{2}-\d{2})\/?$/;
@@ -381,25 +380,6 @@ async function fetchAqiDayCounts({ baseUrl, apiKey, dayUtc }) {
   return counts;
 }
 
-async function fetchObsAqiDbDaySetObservs({ baseUrl, apiKey }) {
-  const rows = await postgrestRpc({
-    baseUrl,
-    apiKey,
-    rpcName: OBSERVS_DROP_CANDIDATES_RPC,
-    body: {
-      cutoff_utc: "2100-01-01T00:00:00Z",
-    },
-  });
-  const days = new Set();
-  for (const row of rows) {
-    const day = String(row?.partition_day_utc || "").slice(0, 10);
-    if (isIsoDay(day)) {
-      days.add(day);
-    }
-  }
-  return days;
-}
-
 async function fetchObsAqiDbDaySetAqi({ baseUrl, apiKey }) {
   const rows = await postgrestRpc({
     baseUrl,
@@ -468,9 +448,6 @@ function diffOrNull(left, right) {
 
 function buildStatus(row) {
   const flags = [];
-  if (row.diff_ingestdb_obs_aqidb !== null && row.diff_ingestdb_obs_aqidb !== 0) {
-    flags.push("ingest_vs_obs_aqidb");
-  }
   if (row.diff_obs_aqidb_r2 !== null && row.diff_obs_aqidb_r2 !== 0) {
     flags.push("obs_aqidb_vs_r2");
   }
@@ -489,7 +466,6 @@ function toCsv(rows) {
     "obs_aqidb_row_count",
     "r2_history_row_count",
     "dropbox_backup_row_count",
-    "diff_ingestdb_obs_aqidb",
     "diff_obs_aqidb_r2",
     "diff_r2_dropbox",
     "status",
@@ -553,10 +529,7 @@ async function main() {
     dropbox_backup: Boolean(dropboxRoot),
   };
 
-  const [obsDbObservsDays, obsDbAqiDays] = await Promise.all([
-    fetchObsAqiDbDaySetObservs({ baseUrl: obsAqiBaseUrl, apiKey: obsAqiApiKey }),
-    fetchObsAqiDbDaySetAqi({ baseUrl: obsAqiBaseUrl, apiKey: obsAqiApiKey }),
-  ]);
+  const obsDbAqiDays = await fetchObsAqiDbDaySetAqi({ baseUrl: obsAqiBaseUrl, apiKey: obsAqiApiKey });
 
   const [r2ObservsDays, r2AqiDays] = canUseR2
     ? await Promise.all([
@@ -569,7 +542,7 @@ async function main() {
   const dropboxAqiDays = listDropboxDays({ dropboxRoot, domainPrefix: aqilevelsPrefix });
 
   const observsDays = filteredOutsideRetentionDays({
-    daySet: setUnion(obsDbObservsDays, r2ObservsDays, dropboxObservsDays),
+    daySet: setUnion(r2ObservsDays, dropboxObservsDays),
     cutoffDayUtc: observsCutoffDayUtc,
     todayDayUtc,
     scope: args.scope,
@@ -586,16 +559,14 @@ async function main() {
   const rows = [];
 
   for (const dayUtc of observsDays) {
-    const [ingestCounts, obsCounts, r2Counts, dropboxCounts] = await Promise.all([
+    const [ingestCounts, r2Counts, dropboxCounts] = await Promise.all([
       fetchObservsDayCounts({ baseUrl: ingestBaseUrl, apiKey: ingestApiKey, dayUtc }),
-      fetchObservsDayCounts({ baseUrl: obsAqiBaseUrl, apiKey: obsAqiApiKey, dayUtc }),
       canUseR2 ? readR2DayCounts({ r2, domainPrefix: observationsPrefix, dayUtc }) : new Map(),
       dropboxRoot ? readDropboxDayCounts({ dropboxRoot, domainPrefix: observationsPrefix, dayUtc }) : new Map(),
     ]);
 
     const connectorIds = Array.from(setUnion(
       new Set(ingestCounts.keys()),
-      new Set(obsCounts.keys()),
       new Set(r2Counts.keys()),
       new Set(dropboxCounts.keys()),
     )).sort((a, b) => Number(a) - Number(b));
@@ -606,12 +577,11 @@ async function main() {
         day_utc: dayUtc,
         connector_id: connectorId,
         ingestdb_row_count: mapGetOrNull(ingestCounts, connectorId),
-        obs_aqidb_row_count: mapGetOrNull(obsCounts, connectorId),
+        obs_aqidb_row_count: null,
         r2_history_row_count: mapGetOrNull(r2Counts, connectorId),
         dropbox_backup_row_count: mapGetOrNull(dropboxCounts, connectorId),
       };
-      row.diff_ingestdb_obs_aqidb = diffOrNull(row.ingestdb_row_count, row.obs_aqidb_row_count);
-      row.diff_obs_aqidb_r2 = diffOrNull(row.obs_aqidb_row_count, row.r2_history_row_count);
+      row.diff_obs_aqidb_r2 = null;
       row.diff_r2_dropbox = diffOrNull(row.r2_history_row_count, row.dropbox_backup_row_count);
       row.status = buildStatus(row);
       rows.push(row);
@@ -641,7 +611,6 @@ async function main() {
         r2_history_row_count: mapGetOrNull(r2Counts, connectorId),
         dropbox_backup_row_count: mapGetOrNull(dropboxCounts, connectorId),
       };
-      row.diff_ingestdb_obs_aqidb = null;
       row.diff_obs_aqidb_r2 = diffOrNull(row.obs_aqidb_row_count, row.r2_history_row_count);
       row.diff_r2_dropbox = diffOrNull(row.r2_history_row_count, row.dropbox_backup_row_count);
       row.status = buildStatus(row);

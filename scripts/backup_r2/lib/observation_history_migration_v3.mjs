@@ -1503,7 +1503,6 @@ const WRITER_FREEZE_EVIDENCE = Object.freeze([
       "UK_AQ_BACKFILL_RUN_MODE=\"source_to_r2\"",
       "UK_AQ_BACKFILL_RUN_MODE",
       "source_to_r2",
-      "obs_aqi_to_r2",
     ],
   },
   {

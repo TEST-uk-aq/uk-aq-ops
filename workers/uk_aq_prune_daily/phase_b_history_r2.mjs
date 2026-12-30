@@ -131,11 +131,7 @@ import {
 } from "../shared/uk_aq_r2_history_canonical.mjs";
 import {
   AQI_SUPPORTED_POLLUTANTS,
-  buildAqilevelHistoryRowsForDayFromHourlyRows,
   buildAqilevelHistoryRowsForDayFromSourceObservations,
-  dedupeSourceObservationRows,
-  mergeAqiHourlyRowsPreferTargetDay,
-  sourceObservationsToNarrowRows,
 } from "../../lib/aqi/aqi_levels.mjs";
 
 const jsongenOriginalMetadataCaptures = new WeakMap();
@@ -227,13 +223,8 @@ const PHASE_B_V3_TRACKING_START_MS = pruneR2AllowanceMs(
 );
 const DEFAULT_RUNS_PREFIX_V2 = "history/v2/_ops/observations/runs";
 const DEFAULT_INGESTDB_RETENTION_DAYS = 5;
-const DEFAULT_OBSAQIDB_OBSERVS_RETENTION_DAYS = 14;
 const DEFAULT_PHASE_B_OBSERVATION_SNAPSHOT_MAX_ROWS = 250_000;
 const DEFAULT_PHASE_B_OBSERVATION_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
-const DEFAULT_PHASE_B_PM_CONTEXT_RPC = "uk_aq_rpc_observs_aqi_pm_hourly_context";
-const DEFAULT_PHASE_B_PM_CONTEXT_PAGE_SIZE = 1_000;
-const DEFAULT_PHASE_B_PM_CONTEXT_MAX_PAGES = 100;
-const DEFAULT_PHASE_B_PM_CONTEXT_MAX_ROWS = 50_000;
 const DEFAULT_PHASE_B_SOS_CONNECTOR_ID = 1;
 const DEFAULT_PRUNE_CHECK_DROPBOX_DIR = "prune_r2_check";
 const DROPBOX_TOKEN_URL = "https://api.dropbox.com/oauth2/token";
@@ -243,7 +234,6 @@ const HISTORY_SCHEMA_NAME = "observations";
 const HISTORY_SCHEMA_VERSION = 2;
 const WRITER_VERSION = "parquet-wasm-zstd-v2";
 const HISTORY_AQILEVELS_GRAIN = "hourly";
-const DEFAULT_RPC_SCHEMA = "uk_aq_public";
 
 export const HISTORY_OBSERVATIONS_COLUMNS_V1 = Object.freeze([
   "connector_id",
@@ -639,20 +629,9 @@ function toNullableIsoTimestamp(value) {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
-function readResponseTextLimit(text, limit = 1000) {
-  if (typeof text !== "string") {
-    return "";
-  }
-  return text.length <= limit ? text : `${text.slice(0, limit)}...`;
-}
-
 async function readResponseText(response, limit = 1000) {
   const raw = await response.text();
   return raw.length <= limit ? raw : raw.slice(0, limit);
-}
-
-function normalizeBaseUrl(raw) {
-  return String(raw || "").trim().replace(/\/+$/, "");
 }
 
 function normalizeDropboxPath(raw) {
@@ -864,56 +843,6 @@ function normalizeTimeseriesRowCountsMap(raw) {
   return Object.keys(out).length ? out : null;
 }
 
-function summarizeAqilevelPartRows(rows) {
-  let minTimeseriesId = null;
-  let maxTimeseriesId = null;
-  let minTimestampHourUtc = null;
-  let maxTimestampHourUtc = null;
-  const pollutantCodes = [];
-  const timeseriesRowCounts = new Map();
-
-  for (const row of rows) {
-    const timeseriesId = Number(row.timeseries_id);
-    if (Number.isFinite(timeseriesId) && timeseriesId > 0) {
-      const normalizedTimeseriesId = Math.trunc(timeseriesId);
-      if (minTimeseriesId === null || normalizedTimeseriesId < minTimeseriesId) {
-        minTimeseriesId = normalizedTimeseriesId;
-      }
-      if (maxTimeseriesId === null || normalizedTimeseriesId > maxTimeseriesId) {
-        maxTimeseriesId = normalizedTimeseriesId;
-      }
-      timeseriesRowCounts.set(
-        normalizedTimeseriesId,
-        (timeseriesRowCounts.get(normalizedTimeseriesId) || 0) + 1,
-      );
-    }
-    const timestampHourUtc = typeof row.timestamp_hour_utc === "string"
-      ? row.timestamp_hour_utc
-      : null;
-    if (timestampHourUtc) {
-      minTimestampHourUtc = minIso(minTimestampHourUtc, timestampHourUtc);
-      maxTimestampHourUtc = maxIso(maxTimestampHourUtc, timestampHourUtc);
-    }
-    const pollutantCode = String(row.pollutant_code || "").trim().toLowerCase();
-    if (pollutantCode) {
-      pollutantCodes.push(pollutantCode);
-    }
-  }
-
-  return {
-    min_timeseries_id: minTimeseriesId,
-    max_timeseries_id: maxTimeseriesId,
-    min_timestamp_hour_utc: minTimestampHourUtc,
-    max_timestamp_hour_utc: maxTimestampHourUtc,
-    pollutant_codes: uniqueSorted(pollutantCodes),
-    timeseries_row_counts: Object.fromEntries(
-      Array.from(timeseriesRowCounts.entries())
-        .sort(([left], [right]) => left - right)
-        .map(([timeseriesId, count]) => [String(timeseriesId), count]),
-    ),
-  };
-}
-
 function uniqueSorted(values) {
   return Array.from(new Set(values)).sort((a, b) => a.localeCompare(b));
 }
@@ -1053,262 +982,6 @@ async function withPgClient(
   } finally {
     await client.end();
   }
-}
-
-async function postgrestRpc({ baseUrl, privilegedKey, rpcSchema, rpcName, payload, signal = undefined }) {
-  const endpoint = `${normalizeBaseUrl(baseUrl)}/rest/v1/rpc/${encodeURIComponent(rpcName)}`;
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      apikey: privilegedKey,
-      Authorization: `Bearer ${privilegedKey}`,
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      "Accept-Profile": rpcSchema,
-      "Content-Profile": rpcSchema,
-    },
-    body: JSON.stringify(payload ?? {}),
-    signal,
-  });
-
-  const text = await response.text();
-  let parsed = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
-    }
-  }
-
-  if (!response.ok) {
-    const message = parsed && typeof parsed === "object" && parsed.message
-      ? String(parsed.message)
-      : readResponseTextLimit(text);
-    throw new Error(`PostgREST RPC ${rpcName} failed (${response.status}): ${message}`);
-  }
-
-  return parsed;
-}
-
-class PhaseBPmContextError extends Error {
-  constructor(message, diagnostics, code = "PHASE_B_PM_CONTEXT_INCOMPLETE") {
-    super(message);
-    this.name = "PhaseBPmContextError";
-    this.code = code;
-    this.pm_context_diagnostics = diagnostics;
-  }
-}
-
-function pmContextWindowForDay(dayUtc) {
-  return {
-    start_utc: `${shiftIsoDay(dayUtc, -1)}T01:00:00.000Z`,
-    end_utc: `${dayUtc}T00:00:00.000Z`,
-  };
-}
-
-function obsAqidbRetentionBoundaryUtc(nowUtc, retentionDays) {
-  const now = new Date(nowUtc);
-  if (Number.isNaN(now.getTime())) {
-    throw new Error(`Invalid Phase B now_utc for ObsAQIDB retention guard: ${String(nowUtc)}`);
-  }
-  const boundary = new Date(Date.UTC(
-    now.getUTCFullYear(),
-    now.getUTCMonth(),
-    now.getUTCDate() - retentionDays,
-    0,
-    0,
-    0,
-    0,
-  ));
-  return boundary.toISOString();
-}
-
-function normalizePmContextRow(raw, { connectorId, windowStartUtc, windowEndUtc }) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("PM context RPC returned a non-object row");
-  }
-  const row = raw;
-  const rowConnectorId = toNullablePositiveInteger(row.connector_id);
-  const stationId = toNullablePositiveInteger(row.station_id);
-  const timeseriesId = toNullablePositiveInteger(row.timeseries_id);
-  const pollutantCode = String(row.pollutant_code || "").trim().toLowerCase();
-  const timestampHourUtc = toNullableIsoTimestamp(row.timestamp_hour_utc);
-  const hourlyMean = toNullableNumber(row.hourly_mean_ugm3);
-  const sampleCount = toNullablePositiveInteger(row.sample_count);
-  if (rowConnectorId !== connectorId || !stationId || !timeseriesId) {
-    throw new Error("PM context RPC returned an invalid connector, station or timeseries identifier");
-  }
-  if (pollutantCode !== "pm25" && pollutantCode !== "pm10") {
-    throw new Error("PM context RPC returned a non-PM pollutant");
-  }
-  if (!timestampHourUtc || timestampHourUtc < windowStartUtc || timestampHourUtc >= windowEndUtc) {
-    throw new Error("PM context RPC returned a row outside the requested context window");
-  }
-  const timestampDate = new Date(timestampHourUtc);
-  if (
-    timestampDate.getUTCMinutes() !== 0 || timestampDate.getUTCSeconds() !== 0 ||
-    timestampDate.getUTCMilliseconds() !== 0
-  ) {
-    throw new Error("PM context RPC returned a non-hour-aligned timestamp");
-  }
-  if (hourlyMean === null || hourlyMean < 0 || !sampleCount) {
-    throw new Error("PM context RPC returned an invalid hourly aggregate");
-  }
-  return {
-    connector_id: rowConnectorId,
-    station_id: stationId,
-    timeseries_id: timeseriesId,
-    pollutant_code: pollutantCode,
-    timestamp_hour_utc: timestampHourUtc,
-    hourly_mean_ugm3: hourlyMean,
-    sample_count: sampleCount,
-  };
-}
-
-function comparePmContextCursor(left, right) {
-  if (left.timeseries_id !== right.timeseries_id) {
-    return left.timeseries_id - right.timeseries_id;
-  }
-  return left.timestamp_hour_utc.localeCompare(right.timestamp_hour_utc);
-}
-
-async function fetchPmHourlyContext({ runtime, dayUtc, connectorId, targetPmTimeseries }) {
-  const window = pmContextWindowForDay(dayUtc);
-  const diagnostics = {
-    pm_context_source: "obs_aqidb",
-    pm_context_window_start_utc: window.start_utc,
-    pm_context_window_end_utc: window.end_utc,
-    pm_context_requested_connector_id: connectorId,
-    pm_context_target_timeseries_count: targetPmTimeseries.size,
-    pm_context_rows_fetched: 0,
-    pm_context_rows_accepted: 0,
-    pm_context_rows_discarded: 0,
-    pm_context_page_count: 0,
-    pm_context_complete: false,
-  };
-
-  if (targetPmTimeseries.size === 0) {
-    return { rows: [], diagnostics: { ...diagnostics, pm_context_complete: true } };
-  }
-
-  const source = runtime.observs_source || {};
-  if (
-    !String(source.base_url || "").trim() || !String(source.privileged_key || "").trim() ||
-    !String(source.rpc_schema || "").trim() || !String(source.pm_context_rpc || "").trim()
-  ) {
-    throw new PhaseBPmContextError(
-      "Phase B PM context requires ObsAQIDB service-role RPC configuration.",
-      diagnostics,
-      "PHASE_B_PM_CONTEXT_CONFIG_MISSING",
-    );
-  }
-
-  const retentionBoundaryUtc = obsAqidbRetentionBoundaryUtc(
-    runtime.now_utc,
-    runtime.observs_retention_days,
-  );
-  if (window.start_utc < retentionBoundaryUtc) {
-    throw new PhaseBPmContextError(
-      `PM context window starts before ObsAQIDB retention boundary: start=${window.start_utc} boundary=${retentionBoundaryUtc}`,
-      { ...diagnostics, pm_context_retention_boundary_utc: retentionBoundaryUtc },
-      "PHASE_B_PM_CONTEXT_OUTSIDE_RETENTION",
-    );
-  }
-
-  const rows = [];
-  const seenKeys = new Set();
-  let afterTimeseriesId = null;
-  let afterTimestampHourUtc = null;
-  let previousCursor = null;
-  try {
-    for (;;) {
-      assertBudget(runtime, "pm_context_fetch", {
-        day_utc: dayUtc,
-        connector_id: connectorId,
-        ...diagnostics,
-      }, PHASE_B_STAGE_MIN_MS.observation_segment);
-      if (diagnostics.pm_context_page_count >= runtime.pm_context_max_pages) {
-        throw new Error(`PM context RPC exceeded max pages (${runtime.pm_context_max_pages}) before completion`);
-      }
-      const payload = await postgrestRpc({
-        baseUrl: source.base_url,
-        privilegedKey: source.privileged_key,
-        rpcSchema: source.rpc_schema,
-        rpcName: source.pm_context_rpc,
-        payload: {
-          p_connector_id: connectorId,
-          p_start_utc: window.start_utc,
-          p_end_utc: window.end_utc,
-          p_after_timeseries_id: afterTimeseriesId,
-          p_after_timestamp_hour_utc: afterTimestampHourUtc,
-          p_limit: runtime.pm_context_page_size,
-        },
-        signal: AbortSignal.timeout(Math.max(1, (remainingBudgetMs(runtime) ?? 60_000) - 1_000)),
-      });
-      if (!Array.isArray(payload)) {
-        throw new Error("PM context RPC returned a non-array response");
-      }
-      diagnostics.pm_context_page_count += 1;
-      diagnostics.pm_context_rows_fetched += payload.length;
-      if (diagnostics.pm_context_rows_fetched > runtime.pm_context_max_rows) {
-        throw new Error(`PM context RPC exceeded max rows (${runtime.pm_context_max_rows})`);
-      }
-
-      let pageCursor = null;
-      for (const raw of payload) {
-        const row = normalizePmContextRow(raw, {
-          connectorId,
-          windowStartUtc: window.start_utc,
-          windowEndUtc: window.end_utc,
-        });
-        if (pageCursor && comparePmContextCursor(pageCursor, row) >= 0) {
-          throw new Error("PM context RPC cursor did not advance within page");
-        }
-        pageCursor = row;
-        if (previousCursor && comparePmContextCursor(previousCursor, row) >= 0) {
-          throw new Error("PM context RPC cursor did not advance across pages");
-        }
-        const key = `${row.timeseries_id}|${row.pollutant_code}|${row.timestamp_hour_utc}`;
-        if (seenKeys.has(key)) {
-          throw new Error("PM context RPC returned a duplicate hourly key");
-        }
-        seenKeys.add(key);
-        if (targetPmTimeseries.get(row.timeseries_id) === row.pollutant_code) {
-          rows.push(row);
-          diagnostics.pm_context_rows_accepted += 1;
-        } else {
-          diagnostics.pm_context_rows_discarded += 1;
-        }
-      }
-
-      if (payload.length < runtime.pm_context_page_size) {
-        diagnostics.pm_context_complete = true;
-        break;
-      }
-      if (!pageCursor) {
-        throw new Error("PM context RPC returned a full page without a cursor row");
-      }
-      previousCursor = pageCursor;
-      afterTimeseriesId = pageCursor.timeseries_id;
-      afterTimestampHourUtc = pageCursor.timestamp_hour_utc;
-      if (diagnostics.pm_context_rows_fetched >= runtime.pm_context_max_rows) {
-        throw new Error(`PM context RPC reached max rows (${runtime.pm_context_max_rows}) before completion`);
-      }
-    }
-  } catch (error) {
-    rethrowIfBudgetDeadlineReached(runtime, error, "pm_context_fetch", {
-      day_utc: dayUtc,
-      connector_id: connectorId,
-    });
-    if (error instanceof PhaseBPmContextError) throw error;
-    throw new PhaseBPmContextError(
-      error instanceof Error ? error.message : String(error),
-      diagnostics,
-    );
-  }
-
-  return { rows, diagnostics };
 }
 
 function toResumePartEntry(value, index) {
@@ -3366,143 +3039,6 @@ from uk_aq_ops.uk_aq_phase_b_history_compact_rows_v1(
   }
 }
 
-async function buildAqiRowsFromFrozenSource({ runtime, dayUtc, connectorId, frozenSourcePath }) {
-  const sourceRows = [];
-  let targetDaySupportedRowCount = 0;
-  let replayedRowCount = 0;
-  for await (const row of readFrozenSourceRows(frozenSourcePath)) {
-    replayedRowCount += 1;
-    if (replayedRowCount % 10_000 === 0) {
-      assertBudget(runtime, "aqi_calculation_replay", {
-        day_utc: dayUtc,
-        connector_id: connectorId,
-        replayed_row_count: replayedRowCount,
-      }, PHASE_B_STAGE_MIN_MS.observation_segment);
-    }
-    if (!AQI_SUPPORTED_POLLUTANTS.includes(row.pollutant_code)) continue;
-    if (!isObservationRowInDay(row, dayUtc)) {
-      throw new Error(`AQI target-day source contained an out-of-range row for day=${dayUtc} connector=${connectorId}`);
-    }
-    sourceRows.push(row);
-    targetDaySupportedRowCount += 1;
-    if (sourceRows.length > runtime.phase_b_observation_snapshot_max_rows) {
-      throw new Error(`AQI source row cap exceeded while replaying frozen source for day=${dayUtc} connector=${connectorId}`);
-    }
-  }
-  if (targetDaySupportedRowCount === 0) {
-    return {
-      status: "no_supported_aqi_source",
-      rows: [],
-      supported_source_row_count: sourceRows.length,
-      target_day_supported_source_row_count: targetDaySupportedRowCount,
-      pm_context: {
-        pm_context_source: "obs_aqidb",
-        pm_context_window_start_utc: null,
-        pm_context_window_end_utc: null,
-        pm_context_requested_connector_id: connectorId,
-        pm_context_target_timeseries_count: 0,
-        pm_context_rows_fetched: 0,
-        pm_context_rows_accepted: 0,
-        pm_context_rows_discarded: 0,
-        pm_context_page_count: 0,
-        pm_context_complete: true,
-      },
-      context_supported_aqi_hour_count: 0,
-      daqi_status_counts: {},
-      eaqi_status_counts: {},
-    };
-  }
-  assertBudget(runtime, "aqi_calculation_normalize", {
-    day_utc: dayUtc,
-    connector_id: connectorId,
-  }, PHASE_B_STAGE_MIN_MS.observation_segment);
-  const acceptedRows = dedupeSourceObservationRows(sourceRows);
-  const targetDayHourlyRows = sourceObservationsToNarrowRows(acceptedRows);
-  if (acceptedRows.length === 0 || targetDayHourlyRows.length === 0) {
-    throw new Error(`Phase B AQI source normalization produced zero output for day=${dayUtc} connector=${connectorId} despite ${targetDaySupportedRowCount} target-day supported source rows`);
-  }
-  const targetPmTimeseries = new Map(
-    targetDayHourlyRows
-      .filter((row) => row.pollutant_code === "pm25" || row.pollutant_code === "pm10")
-      .map((row) => [row.timeseries_id, row.pollutant_code]),
-  );
-  const pmContext = await fetchPmHourlyContext({
-    runtime,
-    dayUtc,
-    connectorId,
-    targetPmTimeseries,
-  });
-  const mergedHourlyRows = mergeAqiHourlyRowsPreferTargetDay({
-    contextRows: pmContext.rows,
-    targetDayRows: targetDayHourlyRows,
-  });
-  assertBudget(runtime, "aqi_calculation_finalize", {
-    day_utc: dayUtc,
-    connector_id: connectorId,
-  }, PHASE_B_STAGE_MIN_MS.observation_segment);
-  const rows = buildAqilevelHistoryRowsForDayFromHourlyRows(mergedHourlyRows, dayUtc);
-  if (rows.length === 0) {
-    throw new Error(`Phase B AQI hourly calculation produced zero output for day=${dayUtc} connector=${connectorId} despite ${targetDaySupportedRowCount} target-day supported source rows`);
-  }
-  const countStatuses = (field) => rows.reduce((counts, row) => {
-    const status = String(row[field] || "unknown");
-    counts[status] = (counts[status] || 0) + 1;
-    return counts;
-  }, {});
-  return {
-    status: "complete",
-    rows,
-    accepted_source_row_count: acceptedRows.length,
-    rejected_source_row_count: Math.max(sourceRows.length - acceptedRows.length, 0),
-    supported_source_row_count: sourceRows.length,
-    target_day_supported_source_row_count: targetDaySupportedRowCount,
-    pm_context: pmContext.diagnostics,
-    context_supported_aqi_hour_count: pmContext.rows.length,
-    daqi_status_counts: countStatuses("daqi_calculation_status"),
-    eaqi_status_counts: countStatuses("eaqi_calculation_status"),
-  };
-}
-
-async function writeEmptyAqilevelConnectorManifests({ runtime, dayUtc, connectorId, backedUpAtUtc }) {
-  const writeProfile = async ({ prefix, profile }) => {
-    const manifestKey = buildConnectorManifestKey(prefix, dayUtc, connectorId);
-    const manifest = buildHistoryV2ConnectorManifest({
-      domain: "aqilevels",
-      grain: HISTORY_AQILEVELS_GRAIN,
-      profile,
-      dayUtc,
-      connectorId,
-      runId: runtime.run_id,
-      manifestKey,
-      pollutantManifests: [],
-      writerGitSha: runtime.writer_git_sha,
-      backedUpAtUtc,
-    });
-    await r2PutObject({
-      r2: runtime.r2,
-      key: manifestKey,
-      body: Buffer.from(JSON.stringify(manifest, null, 2), "utf8"),
-      content_type: "application/json",
-    });
-    const head = await r2HeadObject({ r2: runtime.r2, key: manifestKey });
-    if (!head.exists) throw new Error(`AQI v2 ${profile} empty connector manifest missing after upload: ${manifestKey}`);
-    return manifest;
-  };
-  const connectorManifest = await writeProfile({ prefix: runtime.aqilevels_prefix, profile: "data" });
-  const debugConnectorManifest = await writeProfile({ prefix: runtime.aqilevels_hourly_debug_prefix_v2, profile: "debug" });
-  return {
-    status: "no_supported_aqi_source",
-    source_row_count: 0n,
-    file_count: 0,
-    total_bytes: 0n,
-    connector_manifest: connectorManifest,
-    manifest_key: connectorManifest.manifest_key,
-    debug_connector_manifest: debugConnectorManifest,
-    debug_file_count: 0,
-    debug_total_bytes: 0n,
-  };
-}
-
 async function writeCommittedV2PartAndCheckpoint({
   streamClient,
   runtime,
@@ -5418,57 +4954,6 @@ async function exportCandidateObservationsToR2({ candidate, runtime }) {
   }, { statementTimeoutMs: Math.max(1, (remainingBudgetMs(runtime) ?? 600_000) - 1_000) });
 }
 
-async function exportCandidateAqiFromFrozenSource({ candidate, runtime, observationResult }) {
-  const dayUtc = candidate.day_utc;
-  const connectorId = candidate.connector_id;
-  const counts = observationResult.frozen_source_counts;
-  const aqiBuild = await runBudgetedPhaseBStage({
-    runtime,
-    operation: "aqi_calculation",
-    fields: { day_utc: dayUtc, connector_id: connectorId },
-    minMs: PHASE_B_STAGE_MIN_MS.aqi_calculation,
-    adapter: async () => await buildAqiRowsFromFrozenSource({
-      runtime,
-      dayUtc,
-      connectorId,
-      frozenSourcePath: observationResult.frozen_source_temp.ndjsonPath,
-    }),
-  });
-  const aqiResult = await runBudgetedPhaseBStage({
-    runtime,
-    operation: "aqi_object_write",
-    fields: { day_utc: dayUtc, connector_id: connectorId },
-    minMs: PHASE_B_STAGE_MIN_MS.aqi_object_write,
-    adapter: async () => aqiBuild.status !== "no_supported_aqi_source"
-      ? await exportAqilevelConnectorRowsToR2({
-        runtime,
-        dayUtc,
-        connector: { connector_id: connectorId, expected_row_count: BigInt(aqiBuild.rows.length), min_timeseries_id: null, max_timeseries_id: null },
-        rows: aqiBuild.rows,
-      })
-      : await writeEmptyAqilevelConnectorManifests({ runtime, dayUtc, connectorId, backedUpAtUtc: nowIso() }),
-  });
-  return {
-    status: aqiBuild.status,
-    frozen_source_row_count: counts.frozen_source_row_count,
-    frozen_source_bytes: counts.frozen_source_bytes,
-    supported_aqi_source_row_count: counts.supported_aqi_source_row_count,
-    target_day_supported_aqi_source_row_count: aqiBuild.target_day_supported_source_row_count ?? counts.target_day_supported_aqi_source_row_count,
-    accepted_aqi_source_row_count: aqiBuild.accepted_source_row_count ?? 0,
-    rejected_aqi_source_row_count: aqiBuild.rejected_source_row_count ?? 0,
-    supported_pollutant_counts: counts.supported_pollutant_counts,
-    ...(aqiBuild.pm_context || {}),
-    context_supported_aqi_hour_count: aqiBuild.context_supported_aqi_hour_count ?? 0,
-    daqi_status_counts: aqiBuild.daqi_status_counts ?? {},
-    eaqi_status_counts: aqiBuild.eaqi_status_counts ?? {},
-    output_row_count: aqiBuild.rows?.length || 0,
-    manifest_key: aqiResult.manifest_key || aqiResult.connector_manifest?.manifest_key || null,
-    debug_manifest_key: aqiResult.debug_connector_manifest?.manifest_key || null,
-    file_count: aqiResult.file_count || 0,
-    debug_file_count: aqiResult.debug_file_count || 0,
-  };
-}
-
 async function runCandidateAqilevelsStage({
   runtime,
   candidate,
@@ -6486,213 +5971,6 @@ export function normalizeAqilevelHistoryRowForTest(row, connectorIdFallback = nu
   return normalizeAqilevelHistoryRow(row, connectorIdFallback);
 }
 
-async function exportAqilevelConnectorRowsToR2({ runtime, dayUtc, connector, rows: sourceRows }) {
-  if (runtime.history_write_version !== "v2" || !Array.isArray(sourceRows)) {
-    throw new Error("Phase B AQI connector output requires observation-derived rows and canonical v2 history");
-  }
-  const connectorId = Number(connector.connector_id);
-  const expectedRowCount = connector.expected_row_count;
-  const fileEntries = [];
-  const debugFileEntries = [];
-  let partIndex = 0;
-  let pendingRows = [];
-  let observedRows = 0n;
-  let totalBytes = 0n;
-  let debugTotalBytes = 0n;
-  let minTimestampHourUtc = null;
-  let maxTimestampHourUtc = null;
-  const normalizedSourceRows = [...sourceRows].sort((left, right) => {
-      const leftKey = `${left.timeseries_id || 0}|${left.timestamp_hour_utc || ""}`;
-      const rightKey = `${right.timeseries_id || 0}|${right.timestamp_hour_utc || ""}`;
-      return leftKey.localeCompare(rightKey);
-    });
-
-  const flushPart = async () => {
-    if (!pendingRows.length) {
-      return;
-    }
-    const partRows = pendingRows;
-    pendingRows = [];
-
-      const groupedRows = groupRowsByPollutant(partRows);
-      logPhaseB(runtime, "INFO", "phase_b_aqilevels_v2_pollutant_plan", {
-        day_utc: dayUtc,
-        connector_id: connectorId,
-        pollutant_codes: groupedRows.map(([pollutantCode]) => pollutantCode),
-        pollutant_count: groupedRows.length,
-        row_count: partRows.length,
-      });
-
-      for (const [pollutantCode, pollutantRows] of groupedRows) {
-        const partSummary = summarizeAqilevelPartRows(pollutantRows);
-        const writeProfilePart = async ({ prefix, profile, toParquetBuffer, targetFileEntries }) => {
-          assertBudget(runtime, "aqi_object_write", {
-            day_utc: dayUtc,
-            connector_id: connectorId,
-            pollutant_code: pollutantCode,
-            profile,
-          }, PHASE_B_STAGE_MIN_MS.aqi_object_write);
-          const partKey = buildHistoryV2PartKey(prefix, dayUtc, connectorId, pollutantCode, partIndex);
-          const parquetBuffer = toParquetBuffer(
-            pollutantRows,
-            parquetWriterProperties(
-              runtime.aqilevels_row_group_size,
-              HISTORY_R2_V2_WRITER_VERSION,
-            ),
-          );
-          const putResult = await r2PutObject({
-            r2: runtime.r2,
-            key: partKey,
-            body: parquetBuffer,
-            content_type: "application/octet-stream",
-          });
-          const head = await r2HeadObject({ r2: runtime.r2, key: partKey });
-          if (!head.exists) {
-            throw new Error(`Missing AQI v2 ${profile} committed object after write: ${partKey}`);
-          }
-          const bytes = typeof head.bytes === "number" && Number.isFinite(head.bytes)
-            ? Math.trunc(head.bytes)
-            : Math.trunc(putResult.bytes);
-          const etagOrHash = head.etag || putResult.etag || null;
-          targetFileEntries.push({
-            key: partKey,
-            row_count: pollutantRows.length,
-            bytes,
-            etag_or_hash: etagOrHash,
-            pollutant_code: pollutantCode,
-            min_timeseries_id: partSummary.min_timeseries_id,
-            max_timeseries_id: partSummary.max_timeseries_id,
-            min_timestamp_hour_utc: partSummary.min_timestamp_hour_utc,
-            max_timestamp_hour_utc: partSummary.max_timestamp_hour_utc,
-            timeseries_row_counts: partSummary.timeseries_row_counts,
-          });
-          return bytes;
-        };
-        const dataBytes = await writeProfilePart({ prefix: runtime.aqilevels_prefix, profile: "data", toParquetBuffer: rowsToAqilevelDataV2ParquetBuffer, targetFileEntries: fileEntries });
-        const debugBytes = await writeProfilePart({ prefix: runtime.aqilevels_hourly_debug_prefix_v2, profile: "debug", toParquetBuffer: rowsToAqilevelDebugV2ParquetBuffer, targetFileEntries: debugFileEntries });
-        totalBytes += BigInt(dataBytes);
-        debugTotalBytes += BigInt(debugBytes);
-      }
-      partIndex += 1;
-      observedRows += BigInt(partRows.length);
-      return;
-  };
-
-  for (const row of normalizedSourceRows) {
-      if (!minTimestampHourUtc || row.timestamp_hour_utc < minTimestampHourUtc) {
-        minTimestampHourUtc = row.timestamp_hour_utc;
-      }
-      if (!maxTimestampHourUtc || row.timestamp_hour_utc > maxTimestampHourUtc) {
-        maxTimestampHourUtc = row.timestamp_hour_utc;
-      }
-      pendingRows.push({ ...row, connector_id: connectorId });
-      if (pendingRows.length >= runtime.aqilevels_part_max_rows) {
-        await flushPart();
-      }
-  }
-
-  if (pendingRows.length > 0) {
-    await flushPart();
-  }
-
-  if (observedRows !== expectedRowCount) {
-    throw new Error(
-      `AQI row count mismatch for day=${dayUtc} connector=${connectorId}: expected=${expectedRowCount.toString()} observed=${observedRows.toString()}`,
-    );
-  }
-
-  const backedUpAtUtc = nowIso();
-  let connectorManifestKey = buildConnectorManifestKey(runtime.aqilevels_prefix, dayUtc, connectorId);
-  let connectorManifest;
-  let debugConnectorManifestKey = null;
-  let debugConnectorManifest = null;
-    const createAndUploadProfileConnectorManifest = async ({ prefix, profile, profileFileEntries }) => {
-      const pollutantManifests = [];
-      const partsByPollutant = new Map();
-      for (const fileEntry of profileFileEntries) {
-        const pollutantCode = normalizePollutantCodeForPath(fileEntry.pollutant_code);
-        if (!partsByPollutant.has(pollutantCode)) partsByPollutant.set(pollutantCode, []);
-        partsByPollutant.get(pollutantCode).push(fileEntry);
-      }
-      for (const [pollutantCode, pollutantParts] of Array.from(partsByPollutant.entries()).sort(([left], [right]) => left.localeCompare(right))) {
-        assertBudget(runtime, "aqi_object_write", {
-          day_utc: dayUtc,
-          connector_id: connectorId,
-          pollutant_code: pollutantCode,
-          profile,
-        }, PHASE_B_STAGE_MIN_MS.aqi_object_write);
-        const pollutantManifestKey = buildHistoryV2PollutantManifestKey(prefix, dayUtc, connectorId, pollutantCode);
-        const pollutantManifest = buildHistoryV2PollutantManifest({
-          domain: "aqilevels", grain: HISTORY_AQILEVELS_GRAIN, profile, dayUtc, connectorId, pollutantCode,
-          runId: runtime.run_id, manifestKey: pollutantManifestKey,
-          sourceRowCount: pollutantParts.reduce((sum, part) => sum + Number(part.row_count || 0), 0),
-          fileEntries: pollutantParts, writerGitSha: runtime.writer_git_sha, backedUpAtUtc,
-        });
-        await r2PutObject({ r2: runtime.r2, key: pollutantManifestKey, body: Buffer.from(JSON.stringify(pollutantManifest, null, 2), "utf8"), content_type: "application/json" });
-        const pollutantManifestHead = await r2HeadObject({ r2: runtime.r2, key: pollutantManifestKey });
-        if (!pollutantManifestHead.exists) throw new Error(`AQI v2 ${profile} pollutant manifest missing after upload: ${pollutantManifestKey}`);
-        pollutantManifests.push(pollutantManifest);
-      }
-      const profileConnectorManifestKey = buildConnectorManifestKey(prefix, dayUtc, connectorId);
-      return { key: profileConnectorManifestKey, manifest: buildHistoryV2ConnectorManifest({
-        domain: "aqilevels", grain: HISTORY_AQILEVELS_GRAIN, profile, dayUtc, connectorId,
-        runId: runtime.run_id, manifestKey: profileConnectorManifestKey, pollutantManifests,
-        writerGitSha: runtime.writer_git_sha, backedUpAtUtc,
-      }) };
-    };
-    const dataProfile = await createAndUploadProfileConnectorManifest({ prefix: runtime.aqilevels_prefix, profile: "data", profileFileEntries: fileEntries });
-    connectorManifestKey = dataProfile.key;
-    connectorManifest = dataProfile.manifest;
-    const debugProfile = await createAndUploadProfileConnectorManifest({ prefix: runtime.aqilevels_hourly_debug_prefix_v2, profile: "debug", profileFileEntries: debugFileEntries });
-    debugConnectorManifestKey = debugProfile.key;
-    debugConnectorManifest = debugProfile.manifest;
-  assertBudget(runtime, "aqi_object_write", {
-    day_utc: dayUtc,
-    connector_id: connectorId,
-    profile: "connector_manifest",
-  }, PHASE_B_STAGE_MIN_MS.aqi_object_write);
-  await r2PutObject({
-    r2: runtime.r2,
-    key: connectorManifestKey,
-    body: Buffer.from(JSON.stringify(connectorManifest, null, 2), "utf8"),
-    content_type: "application/json",
-  });
-
-  const manifestHead = await r2HeadObject({ r2: runtime.r2, key: connectorManifestKey });
-  if (!manifestHead.exists) {
-    throw new Error(`AQI connector manifest missing after upload: ${connectorManifestKey}`);
-  }
-
-    assertBudget(runtime, "aqi_object_write", {
-      day_utc: dayUtc,
-      connector_id: connectorId,
-      profile: "debug_connector_manifest",
-    }, PHASE_B_STAGE_MIN_MS.aqi_object_write);
-    await r2PutObject({ r2: runtime.r2, key: debugConnectorManifestKey, body: Buffer.from(JSON.stringify(debugConnectorManifest, null, 2), "utf8"), content_type: "application/json" });
-    const debugManifestHead = await r2HeadObject({ r2: runtime.r2, key: debugConnectorManifestKey });
-    if (!debugManifestHead.exists) {
-      throw new Error(`AQI debug connector manifest missing after upload: ${debugConnectorManifestKey}`);
-    }
-
-  return {
-    connector_id: connectorId,
-    manifest_key: connectorManifestKey,
-    source_row_count: observedRows,
-    file_count: fileEntries.length,
-    total_bytes: totalBytes,
-    connector_manifest: {
-      ...connectorManifest,
-      manifest_key: connectorManifestKey,
-    },
-    debug_file_count: debugFileEntries.length,
-    debug_total_bytes: debugTotalBytes,
-    debug_connector_manifest: debugConnectorManifest ? {
-      ...debugConnectorManifest,
-      manifest_key: debugConnectorManifestKey,
-    } : null,
-  };
-}
-
 export function summarizeFrozenObservationSourceForAqi({ rows = [], dayUtc, maxRows = DEFAULT_PHASE_B_OBSERVATION_SNAPSHOT_MAX_ROWS } = {}) {
   const dayStart = Date.parse(`${dayUtc}T00:00:00.000Z`);
   const prevStart = dayStart - DAY_MS;
@@ -7381,12 +6659,6 @@ export function resolvePhaseBRuntimeConfig(env = process.env) {
   );
 
   const allowedPollutantCodes = [];
-  const observsSource = {
-    base_url: String(env.OBS_AQIDB_SUPABASE_URL || "").trim(),
-    privileged_key: String(env.OBS_AQIDB_SECRET_KEY || "").trim(),
-    rpc_schema: String(env.UK_AQ_PUBLIC_SCHEMA || DEFAULT_RPC_SCHEMA).trim() || DEFAULT_RPC_SCHEMA,
-    pm_context_rpc: String(env.UK_AQ_PHASE_B_PM_CONTEXT_RPC || DEFAULT_PHASE_B_PM_CONTEXT_RPC).trim(),
-  };
   const jsongenPendingSource = { enabled: historyWriteVersion === "v3" &&
     parseBoolean(env.UK_AQ_JSONGEN_PRUNE_PENDING_SOURCE_ENABLED, false) };
   if (jsongenPendingSource.enabled) {
@@ -7464,30 +6736,6 @@ export function resolvePhaseBRuntimeConfig(env = process.env) {
       1,
       2_147_483_647,
     ),
-    observs_retention_days: parsePositiveInt(
-      env.OBS_AQIDB_OBSERVS_RETENTION_DAYS,
-      DEFAULT_OBSAQIDB_OBSERVS_RETENTION_DAYS,
-      1,
-      3650,
-    ),
-    pm_context_page_size: parsePositiveInt(
-      env.UK_AQ_PHASE_B_PM_CONTEXT_PAGE_SIZE,
-      DEFAULT_PHASE_B_PM_CONTEXT_PAGE_SIZE,
-      1,
-      5_000,
-    ),
-    pm_context_max_pages: parsePositiveInt(
-      env.UK_AQ_PHASE_B_PM_CONTEXT_MAX_PAGES,
-      DEFAULT_PHASE_B_PM_CONTEXT_MAX_PAGES,
-      1,
-      1_000,
-    ),
-    pm_context_max_rows: parsePositiveInt(
-      env.UK_AQ_PHASE_B_PM_CONTEXT_MAX_ROWS,
-      DEFAULT_PHASE_B_PM_CONTEXT_MAX_ROWS,
-      1,
-      250_000,
-    ),
     max_candidates_per_run: parsePositiveInt(
       env.UK_AQ_R2_HISTORY_MAX_CANDIDATES_PER_RUN,
       DEFAULT_MAX_CANDIDATES_PER_RUN,
@@ -7527,7 +6775,6 @@ export function resolvePhaseBRuntimeConfig(env = process.env) {
       app_secret: String(env.DROPBOX_APP_SECRET || "").trim(),
       refresh_token: String(env.DROPBOX_REFRESH_TOKEN || "").trim(),
     },
-    observs_source: observsSource,
     writer_git_sha: String(env.GITHUB_SHA || "").trim() || null,
   };
 }

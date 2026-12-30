@@ -1,0 +1,224 @@
+# Canonical job configuration for the ops Cloudflare cron scheduler.
+# Times in UTC
+
+config_version = 1
+scheduler_name = "uk-aq-cron-scheduler-ops"
+
+[jobs.uk_aq_observs_partition_maintenance]
+enabled = true
+cron_expr = "0 3 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_observs_partition_maintenance.yml"
+github_ref = "main"
+dry_run = false
+github_dispatch_retry_enabled = true
+notes = "Observations partition maintenance via GitHub Actions"
+
+[jobs.uk_aq_prune_daily]
+enabled = true
+cron_expr = "30 2 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_prune_daily.yml"
+github_ref = "main"
+dry_run = false
+notes = "Prune Daily via GitHub Actions"
+
+[jobs.uk_aq_chart_metrics]
+enabled = true
+cron_expr = "0 2 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_chart_metrics.yml"
+github_ref = "main"
+dry_run = false
+notes = "Standalone chart metrics cleanup and daily refresh"
+
+[jobs.uk_aq_supabase_db_dump_backup]
+enabled = true
+cron_expr = "55 0 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_supabase_db_dump_backup.yml"
+github_ref = "main"
+dry_run = false
+notes = "Supabase logical database dumps to Dropbox"
+
+[jobs.uk_aq_supabase_db_dump_backup.github_inputs]
+trigger_mode = "scheduler"
+
+[jobs.uk_aq_r2_core_snapshot]
+enabled = true
+cron_expr = "15 4 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_r2_core_snapshot.yml"
+github_ref = "main"
+dry_run = false
+notes = "R2 core snapshot"
+
+[jobs.uk_aq_who_2021_daily]
+enabled = true
+cron_expr = "30 4,9 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_who_2021_daily.yml"
+github_ref = "main"
+dry_run = false
+notes = "WHO 2021 hourly recalculation and readiness window via GitHub Actions"
+
+[jobs.uk_aq_who_2021_daily.github_inputs]
+run_mode = "daily"
+trigger_mode = "scheduler"
+publish_json = "configured"
+write_parquet = "configured"
+
+[jobs.uk_aq_r2_history_dropbox_backup]
+enabled = true
+cron_expr = "35 4 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_r2_history_dropbox_backup.yml"
+github_ref = "main"
+dry_run = false
+notes = "R2 history Dropbox backup"
+
+[jobs.uk_aq_r2_history_dropbox_backup_morning]
+enabled = true
+cron_expr = "30 9 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_r2_history_dropbox_backup.yml"
+github_ref = "main"
+dry_run = false
+notes = "Second daily R2 history Dropbox backup"
+
+[jobs.uk_aq_r2_history_dropbox_backup_morning.github_inputs]
+backup_slot = "morning"
+
+[jobs.uk_aq_r2_history_dropbox_backup_force_prune_recheck]
+enabled = true
+cron_expr = "0 22 * * SUN"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_r2_history_dropbox_backup.yml"
+github_ref = "main"
+dry_run = false
+notes = "Weekly forced prune recheck"
+
+[jobs.uk_aq_r2_history_dropbox_backup_force_prune_recheck.github_inputs]
+force_prune_recheck = "true"
+
+[jobs.uk_aq_dropbox_prune_raw]
+enabled = true
+cron_expr = "49 5 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_dropbox_prune_raw.yml"
+github_ref = "main"
+dry_run = false
+notes = "Dropbox raw-data pruning"
+
+# Both email sends are explicitly enabled; the Actions variable must also be true.
+[jobs.uk_aq_daily_task_health_email_morning]
+enabled = true
+cron_expr = "0 7 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_daily_task_health_email.yml"
+github_ref = "main"
+dry_run = false
+notes = "07:00 UTC Daily Task Health morning email"
+
+[jobs.uk_aq_daily_task_health_email_morning.github_inputs]
+send_email = "true"
+report_type = "morning"
+trigger_mode = "scheduler"
+
+[jobs.uk_aq_daily_task_health_email_supplement]
+enabled = true
+cron_expr = "0 10 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_daily_task_health_email.yml"
+github_ref = "main"
+dry_run = false
+notes = "10:00 UTC Daily Task Health supplement email"
+
+[jobs.uk_aq_daily_task_health_email_supplement.github_inputs]
+send_email = "true"
+report_type = "supplement"
+trigger_mode = "scheduler"
+
+[jobs.uk_aq_media_discovery]
+enabled = true
+cron_expr = "0 */2 * * *"
+target_type = "worker_http"
+worker_http_url_managed_by_deploy = true
+worker_http_secret_binding = "UK_AQ_MEDIA_WORKER_HTTP_SECRET"
+dry_run = false
+notes = "UK AQ Media discovery"
+
+[jobs.uk_aq_media_gdelt]
+enabled = true
+cron_expr = "10 * * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-media"
+github_workflow_file = "uk_aq_media_gdelt.yml"
+github_ref = "main"
+dry_run = false
+notes = "GDELT Web NGrams Media discovery"
+
+[jobs.uk_aq_blog_refresh]
+enabled = false
+cron_expr = "20 6 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/TEST-uk-aq.github.io"
+github_workflow_file = "pages.yml"
+github_ref = "main"
+dry_run = false
+notes = "Refresh UK AQ Blog from Substack and deploy Pages"
+
+[jobs.uk_aq_blog_refresh.github_inputs]
+refresh_blog_feed = "true"
+
+# Future TEST activation only: enable after schema, Queue, Worker and OAuth SMTP readiness.
+# Pro is an optional fallback, not a scheduler dependency.
+[jobs.uk_aq_media_news_email]
+enabled = true
+cron_expr = "*/5 * * * *"
+target_type = "worker_http"
+# The actual endpoint is owned by the destination environment's scheduler D1 settings.
+worker_http_url_managed_by_deploy = true
+worker_http_secret_binding = "UK_AQ_MEDIA_EMAIL_WORKER_HTTP_SECRET"
+dry_run = false
+notes = "AQ NEWS Daily/recovery; separate credential; Media owns due selection and bounded Queue work"
+
+# UK-AIR annual CSVs are reconciled before rebuilding the public profile.
+# This is TEST-owned operational configuration; do not copy jobs.toml to LIVE.
+[jobs.uk_aq_ukair_bc_daily]
+enabled = true
+cron_expr = "0 8 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_ukair_bc_daily.yml"
+github_ref = "main"
+dry_run = false
+recovery_lookback_minutes = 360
+notes = "08:00 UTC BC/UV370 14-day R2 reconciliation followed by 2024-onwards diurnal publication"
+
+[jobs.uk_aq_hosted_billing_collect]
+enabled = true
+cron_expr = "0 13 * * *"
+target_type = "github_workflow"
+github_repo = "TEST-uk-aq/uk-aq-ops"
+github_workflow_file = "uk_aq_hosted_billing_collect.yml"
+github_ref = "main"
+dry_run = false
+github_dispatch_retry_enabled = false
+notes = "Independent hosted GCP Billing. Operator enables after TEST acceptance."
+
+[jobs.uk_aq_hosted_billing_collect.github_inputs]
+mode = "incremental"
+source = "both"

@@ -4,16 +4,19 @@
 config_version = 1
 scheduler_name = "uk-aq-cron-scheduler-ops"
 
+# Retired (TEST, ObsAQIDB observation copy retirement, stage 5). The workflow has
+# been removed. Keep this entry disabled: config sync only upserts, so removing it
+# would leave the existing scheduler row enabled.
 [jobs.uk_aq_observs_partition_maintenance]
-enabled = true
+enabled = false
 cron_expr = "0 3 * * *"
 target_type = "github_workflow"
 github_repo = "TEST-uk-aq/uk-aq-ops"
 github_workflow_file = "uk_aq_observs_partition_maintenance.yml"
 github_ref = "main"
 dry_run = false
-github_dispatch_retry_enabled = true
-notes = "Observations partition maintenance via GitHub Actions"
+github_dispatch_retry_enabled = false
+notes = "Retired: ObsAQIDB observations partition maintenance (workflow removed)"
 
 [jobs.uk_aq_prune_daily]
 enabled = true

@@ -391,7 +391,7 @@ INDEX_HISTORY_VERSION_RAW="$(trim "${UK_AQ_R2_HISTORY_VERSION:-}")"
 SOS_SOURCE_ACQUISITION_MODE="$(trim "${UK_AQ_BACKFILL_SOS_SOURCE_ACQUISITION_MODE:-}")"
 
 case "${RUN_MODE}" in
-  local_to_aqilevels|obs_aqi_to_r2|source_to_r2|r2_history_obs_to_aqilevels) ;;
+  local_to_aqilevels|source_to_r2|r2_history_obs_to_aqilevels) ;;
   *)
     echo "Invalid UK_AQ_BACKFILL_RUN_MODE: ${RUN_MODE}" >&2
     exit 2
@@ -463,7 +463,7 @@ fi
 if [[
   "${DRY_RUN}" == "false" &&
   "${REBUILD_R2_HISTORY_INDEX}" == "true" &&
-  ( "${RUN_MODE}" == "source_to_r2" || "${RUN_MODE}" == "obs_aqi_to_r2" || "${RUN_MODE}" == "r2_history_obs_to_aqilevels" )
+  ( "${RUN_MODE}" == "source_to_r2" || "${RUN_MODE}" == "r2_history_obs_to_aqilevels" )
 ]]; then
   case "${INDEX_HISTORY_VERSION}" in
     ""|v1|v2) ;;
@@ -601,7 +601,7 @@ if [[ "${#failures[@]}" -gt 0 ]]; then
   exit 1
 fi
 
-if [[ "${DRY_RUN}" == "false" && ( "${RUN_MODE}" == "source_to_r2" || "${RUN_MODE}" == "obs_aqi_to_r2" || "${RUN_MODE}" == "r2_history_obs_to_aqilevels" ) ]]; then
+if [[ "${DRY_RUN}" == "false" && ( "${RUN_MODE}" == "source_to_r2" || "${RUN_MODE}" == "r2_history_obs_to_aqilevels" ) ]]; then
   if [[ "${REBUILD_R2_HISTORY_INDEX}" != "true" ]]; then
     echo "Skipping final full R2 history index rebuild (UK_AQ_BACKFILL_REBUILD_R2_HISTORY_INDEX=${REBUILD_R2_HISTORY_INDEX})."
     echo "All windows completed successfully."
