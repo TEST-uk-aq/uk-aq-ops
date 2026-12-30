@@ -457,7 +457,7 @@
         const response = await fetch(url, { cache: "no-store" });
         const payload = await response.json().catch(() => ({}));
         if (!response.ok) {
-          const msg = payload && payload.error ? payload.error : `HTTP ${response.status}`;
+          const msg = payload?.error?.message || payload?.error || `HTTP ${response.status}`;
           throw new Error(msg);
         }
         renderSnapshot(payload);

@@ -2279,7 +2279,7 @@ export async function getDirectSnapshotPayload(env: WorkerEnv, search: URLSearch
   const obsLimit = parseSnapshotObsLimit(obsLimitRaw);
   const rpc = "uk_aq_station_snapshot";
 
-  const rows = await fetchJsonArray(
+  const payload = await fetchJsonObject(
     buildUrl(restBase, `rpc/${rpc}`),
     {
       method: "POST",
@@ -2299,7 +2299,6 @@ export async function getDirectSnapshotPayload(env: WorkerEnv, search: URLSearch
     "station snapshot RPC",
     env,
   );
-  const payload = rows[0];
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return { error: "Station not found.", station: null };
   }
