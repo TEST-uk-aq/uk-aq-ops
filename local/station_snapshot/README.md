@@ -2,6 +2,8 @@
 
 This directory holds the migrated station snapshot local backend API.
 
+It shows IngestDB data only. It does not read ObsAQIDB, so it needs no ObsAQIDB settings.
+
 Primary file:
 
 - `server/uk_aq_station_snapshot_local.py`

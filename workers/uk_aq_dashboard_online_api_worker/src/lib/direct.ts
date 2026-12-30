@@ -2309,8 +2309,6 @@ export async function getDirectSnapshotPayload(env: WorkerEnv, search: URLSearch
   response.observations_all = Array.isArray(response.observations_all) ? response.observations_all : [...observations];
   delete response.obs_aqidb_observations;
   delete response.obs_aqidb_observations_all;
-  response.obs_aqidb_timeseries_aqi_hourly = Array.isArray(response.obs_aqidb_timeseries_aqi_hourly) ? response.obs_aqidb_timeseries_aqi_hourly : [];
-  response.obs_aqidb_timeseries_aqi_daily = Array.isArray(response.obs_aqidb_timeseries_aqi_daily) ? response.obs_aqidb_timeseries_aqi_daily : [];
   return response;
 }
 

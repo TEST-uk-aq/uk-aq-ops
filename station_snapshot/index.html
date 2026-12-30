@@ -164,7 +164,7 @@
 <body>
   <main>
     <section class="card">
-      <h1>Station Snapshot Dashboard (Local: ingestdb + ObsAQIDB)</h1>
+      <h1>Station Snapshot Dashboard (Local: ingestdb)</h1>
       <div class="row controls">
         <div class="control">
           <label for="edgeUrl">Edge URL (fallback/info)</label>
@@ -253,16 +253,6 @@
       <h2>ingestdb observations (all station timeseries, newest first)</h2>
       <div class="table-wrap"><table id="observationAllTable"></table></div>
     </section>
-
-    <section class="card">
-      <h2>ObsAQIDB AQI hourly (uk_aq_aqilevels.timeseries_aqi_hourly)</h2>
-      <div class="table-wrap"><table id="obsAqidbAqiHourlyTable"></table></div>
-    </section>
-
-    <section class="card">
-      <h2>ObsAQIDB AQI daily (uk_aq_aqilevels.timeseries_aqi_daily)</h2>
-      <div class="table-wrap"><table id="obsAqidbAqiDailyTable"></table></div>
-    </section>
   </main>
 
   <script>
@@ -289,8 +279,6 @@
       timeseriesCheckpointTable: document.getElementById("timeseriesCheckpointTable"),
       observationTable: document.getElementById("observationTable"),
       observationAllTable: document.getElementById("observationAllTable"),
-      obsAqidbAqiHourlyTable: document.getElementById("obsAqidbAqiHourlyTable"),
-      obsAqidbAqiDailyTable: document.getElementById("obsAqidbAqiDailyTable"),
     };
 
     function setStatus(message, isError = false) {
@@ -392,8 +380,6 @@
         ["timeseries_checkpoints", (snapshot.timeseries_checkpoints || []).length],
         ["ingest_obs_selected", (snapshot.observations || []).length],
         ["ingest_obs_all", (snapshot.observations_all || []).length],
-        ["obs_aqidb_aqi_hourly", (snapshot.obs_aqidb_timeseries_aqi_hourly || []).length],
-        ["obs_aqidb_aqi_daily", (snapshot.obs_aqidb_timeseries_aqi_daily || []).length],
       ];
       el.counts.innerHTML = data
         .map(([label, value]) => `<span class="pill">${label}: ${value}</span>`)
@@ -438,8 +424,6 @@
       renderRowsTable(el.timeseriesCheckpointTable, snapshot.timeseries_checkpoints || []);
       renderRowsTable(el.observationTable, snapshot.observations || []);
       renderRowsTable(el.observationAllTable, snapshot.observations_all || []);
-      renderRowsTable(el.obsAqidbAqiHourlyTable, snapshot.obs_aqidb_timeseries_aqi_hourly || []);
-      renderRowsTable(el.obsAqidbAqiDailyTable, snapshot.obs_aqidb_timeseries_aqi_daily || []);
       renderTimeseriesSelect(snapshot);
     }
 

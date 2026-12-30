@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # trigger deploy 2026-03-11
-"""Run a local Station Snapshot dashboard with ingestdb + ObsAQIDB data."""
+"""Run a local Station Snapshot dashboard with ingestdb data."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import argparse
 import base64
 import json
 import os
-import subprocess
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -97,22 +96,6 @@ def _env_service_key() -> str:
     return (
         os.getenv("SB_SECRET_KEY")
         or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-        or ""
-    ).strip()
-
-
-def _env_obs_service_key() -> str:
-    return (
-        os.getenv("OBS_AQIDB_SECRET_KEY")
-        or os.getenv("SBASE_HISTORY_SB_SECRET")
-        or ""
-    ).strip()
-
-
-def _env_obs_db_url() -> str:
-    return (
-        os.getenv("OBS_AQIDB_SUPABASE_DB_URL")
-        or os.getenv("SBASE_HISTORY_DB_URL")
         or ""
     ).strip()
 
@@ -509,8 +492,6 @@ def _build_snapshot_from_ingest_postgrest(
         "selected_timeseries_id": None,
         "observations": [],
         "observations_all": [],
-        "obs_aqidb_timeseries_aqi_hourly": [],
-        "obs_aqidb_timeseries_aqi_daily": [],
         "meta": {
             "window": window,
             "window_start": window_start_iso,
@@ -519,7 +500,6 @@ def _build_snapshot_from_ingest_postgrest(
             "default_timeseries_rule": "lowest_timeseries_id_for_station",
             "station_resolution": "resolved" if station else "not_found",
             "ingest_source": "service_role_postgrest",
-            "obs_aqidb_source": "unavailable",
         },
     }
 
@@ -640,237 +620,6 @@ def _build_snapshot_from_ingest_postgrest(
     return payload
 
 
-def _sql_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _psql_query_json_rows(obs_db_url: str, inner_select_sql: str) -> List[Dict[str, Any]]:
-    sql = (
-        "select coalesce(json_agg(t), '[]'::json) "
-        "from (" + inner_select_sql + ") t"
-    )
-    command = [
-        "psql",
-        obs_db_url,
-        "-X",
-        "-q",
-        "-t",
-        "-A",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-c",
-        sql,
-    ]
-    completed = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "psql query failed")
-    stdout = (completed.stdout or "").strip()
-    if not stdout:
-        return []
-    try:
-        payload = json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Failed to parse psql JSON output: {exc}") from exc
-    if not isinstance(payload, list):
-        return []
-    return [row for row in payload if isinstance(row, dict)]
-
-
-def _fetch_obs_aqidb_snapshot_via_psql(
-    obs_db_url: str,
-    timeseries_ids: List[int],
-    window_start_iso: str,
-    window_end_iso: str,
-    window_start_day: str,
-    window_end_day: str,
-    max_rows: int,
-) -> Tuple[Dict[str, Any], bool]:
-    ids_sql = ",".join(str(ts_id) for ts_id in sorted(set(timeseries_ids)))
-    has_timeseries = bool(ids_sql)
-    aqi_limit_clause = f" limit {max_rows}"
-
-    aqi_hourly_rows: List[Dict[str, Any]] = []
-    aqi_daily_rows: List[Dict[str, Any]] = []
-    truncated = False
-
-    if has_timeseries:
-        aqi_hourly_rows = _psql_query_json_rows(
-            obs_db_url,
-            (
-                "select timeseries_id, station_id, connector_id, pollutant_code, timestamp_hour_utc, "
-                "no2_hourly_mean_ugm3, pm25_hourly_mean_ugm3, pm10_hourly_mean_ugm3, "
-                "pm25_rolling24h_mean_ugm3, pm10_rolling24h_mean_ugm3, hourly_sample_count, "
-                "daqi_index_level, eaqi_index_level, daqi_no2_index_level, "
-                "daqi_pm25_rolling24h_index_level, daqi_pm10_rolling24h_index_level, "
-                "eaqi_no2_index_level, eaqi_pm25_index_level, eaqi_pm10_index_level, updated_at "
-                "from uk_aq_aqilevels.timeseries_aqi_hourly "
-                f"where timeseries_id = any(array[{ids_sql}]::integer[]) "
-                f"and timestamp_hour_utc >= {_sql_literal(window_start_iso)}::timestamptz "
-                f"and timestamp_hour_utc <= {_sql_literal(window_end_iso)}::timestamptz "
-                "order by timestamp_hour_utc desc, timeseries_id asc"
-                + aqi_limit_clause
-            ),
-        )
-        if len(aqi_hourly_rows) >= max_rows:
-            truncated = True
-
-        aqi_daily_rows = _psql_query_json_rows(
-            obs_db_url,
-            (
-                "select timeseries_id, station_id, connector_id, observed_day, standard_code, pollutant_code, "
-                "index_level_hour_counts, valid_hour_count, max_index_level, updated_at "
-                "from uk_aq_aqilevels.timeseries_aqi_daily "
-                f"where timeseries_id = any(array[{ids_sql}]::integer[]) "
-                f"and observed_day >= {_sql_literal(window_start_day)}::date "
-                f"and observed_day <= {_sql_literal(window_end_day)}::date "
-                "order by observed_day desc, timeseries_id asc, standard_code asc, pollutant_code asc"
-                + aqi_limit_clause
-            ),
-        )
-        if len(aqi_daily_rows) >= max_rows:
-            truncated = True
-
-    return {
-        "timeseries_aqi_hourly": aqi_hourly_rows,
-        "timeseries_aqi_daily": aqi_daily_rows,
-    }, truncated
-
-
-def _augment_snapshot_with_obs_aqidb(
-    payload: Dict[str, Any],
-    obs_rest_url: str,
-    obs_key: str,
-    obs_db_url: str,
-    page_size: int,
-    max_rows: int,
-) -> None:
-    station = payload.get("station")
-    if not isinstance(station, dict):
-        return
-    if not obs_db_url and (not obs_rest_url or not obs_key):
-        payload.setdefault("meta", {})["obs_aqidb_source"] = "unavailable"
-        payload.setdefault("meta", {})["obs_aqidb_error"] = (
-            "ObsAQIDB is not configured (set OBS_AQIDB_SUPABASE_DB_URL or OBS_AQIDB_SUPABASE_URL/OBS_AQIDB_SECRET_KEY)"
-        )
-        return
-
-    meta = payload.setdefault("meta", {})
-    window_start_iso = str(meta.get("window_start") or "")
-    window_end_iso = str(meta.get("window_end") or "")
-    window_start_day = window_start_iso[:10] if len(window_start_iso) >= 10 else ""
-    window_end_day = window_end_iso[:10] if len(window_end_iso) >= 10 else ""
-
-    timeseries_rows = payload.get("timeseries")
-    timeseries_ids: List[int] = []
-    if isinstance(timeseries_rows, list):
-        for row in timeseries_rows:
-            if not isinstance(row, dict):
-                continue
-            try:
-                timeseries_ids.append(int(row.get("id")))
-            except (TypeError, ValueError):
-                continue
-
-    payload["obs_aqidb_timeseries_aqi_hourly"] = []
-    payload["obs_aqidb_timeseries_aqi_daily"] = []
-
-    obs_aqidb_errors: List[str] = []
-    obs_aqidb_truncated = False
-
-    if obs_db_url:
-        try:
-            sql_payload, sql_truncated = _fetch_obs_aqidb_snapshot_via_psql(
-                obs_db_url=obs_db_url,
-                timeseries_ids=timeseries_ids,
-                window_start_iso=window_start_iso,
-                window_end_iso=window_end_iso,
-                window_start_day=window_start_day,
-                window_end_day=window_end_day,
-                max_rows=max_rows,
-            )
-            payload["obs_aqidb_timeseries_aqi_hourly"] = sql_payload["timeseries_aqi_hourly"]
-            payload["obs_aqidb_timeseries_aqi_daily"] = sql_payload["timeseries_aqi_daily"]
-            obs_aqidb_truncated = sql_truncated
-            meta["obs_aqidb_source"] = "direct_sql_psql"
-        except Exception as exc:
-            obs_aqidb_errors.append(str(exc))
-
-    if (not payload["obs_aqidb_timeseries_aqi_hourly"] and not payload["obs_aqidb_timeseries_aqi_daily"]) and obs_rest_url and obs_key and timeseries_ids:
-        try:
-            timeseries_filter = "in.(" + ",".join(str(ts_id) for ts_id in sorted(set(timeseries_ids))) + ")"
-            aqi_hourly_rows, aqi_hourly_truncated = _fetch_postgrest_all(
-                rest_url=obs_rest_url,
-                api_key=obs_key,
-                schema="uk_aq_public",
-                table="uk_aq_timeseries_aqi_hourly",
-                base_params=[
-                    ("timeseries_id", timeseries_filter),
-                    ("timestamp_hour_utc", f"gte.{window_start_iso}"),
-                    ("timestamp_hour_utc", f"lte.{window_end_iso}"),
-                    ("select", "*"),
-                ],
-                order="timestamp_hour_utc.desc",
-                limit=None,
-                page_size=page_size,
-                max_rows=max_rows,
-            )
-
-            aqi_daily_rows, aqi_daily_truncated = _fetch_postgrest_all(
-                rest_url=obs_rest_url,
-                api_key=obs_key,
-                schema="uk_aq_public",
-                table="uk_aq_timeseries_aqi_daily",
-                base_params=[
-                    ("timeseries_id", timeseries_filter),
-                    ("observed_day", f"gte.{window_start_day}"),
-                    ("observed_day", f"lte.{window_end_day}"),
-                    ("select", "*"),
-                ],
-                order="observed_day.desc,timeseries_id.asc,standard_code.asc,pollutant_code.asc",
-                limit=None,
-                page_size=page_size,
-                max_rows=max_rows,
-            )
-            payload["obs_aqidb_timeseries_aqi_hourly"] = aqi_hourly_rows
-            payload["obs_aqidb_timeseries_aqi_daily"] = aqi_daily_rows
-            obs_aqidb_truncated = bool(
-                obs_aqidb_truncated
-                or aqi_hourly_truncated
-                or aqi_daily_truncated
-            )
-            if meta.get("obs_aqidb_source") != "direct_sql_psql":
-                meta["obs_aqidb_source"] = "service_role_postgrest_views"
-        except Exception as exc:
-            obs_aqidb_errors.append(str(exc))
-
-    if not any(
-        [
-            payload["obs_aqidb_timeseries_aqi_hourly"],
-            payload["obs_aqidb_timeseries_aqi_daily"],
-        ]
-    ):
-        if obs_aqidb_errors:
-            meta["obs_aqidb_source"] = "error"
-            meta["obs_aqidb_error"] = "; ".join(obs_aqidb_errors)
-        else:
-            meta["obs_aqidb_source"] = "unavailable"
-        return
-
-    meta["obs_aqidb_truncated"] = bool(obs_aqidb_truncated)
-    meta["obs_aqidb_counts"] = {
-        "timeseries_aqi_hourly": len(payload["obs_aqidb_timeseries_aqi_hourly"]),
-        "timeseries_aqi_daily": len(payload["obs_aqidb_timeseries_aqi_daily"]),
-    }
-    if obs_aqidb_errors:
-        meta["obs_aqidb_warning"] = "; ".join(obs_aqidb_errors)
-
-
 def _build_edge_snapshot_url(
     edge_url: str,
     station_id: Optional[int],
@@ -947,21 +696,15 @@ def _fetch_snapshot_via_edge(
     payload.setdefault("observations_all", list(payload.get("observations") or []))
     payload.pop("obs_aqidb_observations", None)
     payload.pop("obs_aqidb_observations_all", None)
-    payload.setdefault("obs_aqidb_timeseries_aqi_hourly", [])
-    payload.setdefault("obs_aqidb_timeseries_aqi_daily", [])
     meta = payload.setdefault("meta", {})
     if isinstance(meta, dict):
         meta["ingest_source"] = "edge_rpc"
-        meta["obs_aqidb_source"] = "unavailable"
     return payload
 
 
 def _build_snapshot_payload(
     ingest_rest_url: str,
     ingest_key: str,
-    obs_rest_url: str,
-    obs_key: str,
-    obs_db_url: str,
     edge_url: str,
     auth_state: Dict[str, str],
     auth_lock: threading.Lock,
@@ -974,7 +717,7 @@ def _build_snapshot_payload(
     max_rows: int,
 ) -> Dict[str, Any]:
     if ingest_rest_url and ingest_key:
-        payload = _build_snapshot_from_ingest_postgrest(
+        return _build_snapshot_from_ingest_postgrest(
             ingest_rest_url=ingest_rest_url,
             ingest_key=ingest_key,
             station_id=station_id,
@@ -985,27 +728,16 @@ def _build_snapshot_payload(
             page_size=page_size,
             max_rows=max_rows,
         )
-    else:
-        payload = _fetch_snapshot_via_edge(
-            edge_url=edge_url,
-            auth_state=auth_state,
-            auth_lock=auth_lock,
-            station_id=station_id,
-            station_ref=station_ref,
-            timeseries_id=timeseries_id,
-            window=window,
-            obs_limit=obs_limit,
-        )
-
-    _augment_snapshot_with_obs_aqidb(
-        payload=payload,
-        obs_rest_url=obs_rest_url,
-        obs_key=obs_key,
-        obs_db_url=obs_db_url,
-        page_size=page_size,
-        max_rows=max_rows,
+    return _fetch_snapshot_via_edge(
+        edge_url=edge_url,
+        auth_state=auth_state,
+        auth_lock=auth_lock,
+        station_id=station_id,
+        station_ref=station_ref,
+        timeseries_id=timeseries_id,
+        window=window,
+        obs_limit=obs_limit,
     )
-    return payload
 
 
 class StationSnapshotHandler(BaseHTTPRequestHandler):
@@ -1121,10 +853,6 @@ class StationSnapshotHandler(BaseHTTPRequestHandler):
                 "default_station_id": self.server.default_station_id,
                 "default_jwt": access_token,
                 "snapshot_mode": self.server.snapshot_mode,
-                "has_obs_aqidb": bool(
-                    self.server.obs_db_url
-                    or (self.server.obs_rest_url and self.server.obs_service_key)
-                ),
                 "default_obs_limit": "all",
             },
         )
@@ -1186,9 +914,6 @@ class StationSnapshotHandler(BaseHTTPRequestHandler):
             payload = _build_snapshot_payload(
                 ingest_rest_url=self.server.ingest_rest_url,
                 ingest_key=self.server.ingest_service_key,
-                obs_rest_url=self.server.obs_rest_url,
-                obs_key=self.server.obs_service_key,
-                obs_db_url=self.server.obs_db_url,
                 edge_url=self.server.edge_url,
                 auth_state=self.server.auth_state,
                 auth_lock=self.server.auth_lock,
@@ -1285,11 +1010,6 @@ def main() -> None:
     ingest_rest_url = _to_rest_url(supabase_url)
     ingest_service_key = _env_service_key()
 
-    obs_base_url = (os.getenv("OBS_AQIDB_SUPABASE_URL") or "").strip()
-    obs_rest_url = _to_rest_url(obs_base_url)
-    obs_service_key = _env_obs_service_key()
-    obs_db_url = _env_obs_db_url()
-
     edge_url = (args.edge_url or _default_edge_url()).strip()
 
     dev_jwt = (args.dev_jwt or "").strip()
@@ -1325,9 +1045,6 @@ def main() -> None:
     server.snapshot_mode = "service_role_postgrest" if service_mode_enabled else "edge_fallback"
     server.ingest_rest_url = ingest_rest_url
     server.ingest_service_key = ingest_service_key
-    server.obs_rest_url = obs_rest_url
-    server.obs_service_key = obs_service_key
-    server.obs_db_url = obs_db_url
     server.page_size = page_size
     server.max_rows = max_rows
 
@@ -1345,7 +1062,6 @@ def main() -> None:
     print(
         "mode="
         f"{server.snapshot_mode}, "
-        f"obs_aqidb={'enabled' if (obs_db_url or (obs_rest_url and obs_service_key)) else 'disabled'}, "
         f"page_size={page_size}, max_rows={max_rows}"
     )
     server.serve_forever()
