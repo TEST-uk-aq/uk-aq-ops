@@ -99,5 +99,6 @@ single-instance deployment boundary as scheduled processing.
 - v2 rows intentionally omit `station_network_memberships`, `network_memberships`, `network_name`, and `network_type`. Connector provenance fields such as `connector_code` and `connector_label` remain present.
 - The worker emits only the v2 scalar network contract.
 - Missing station/network metadata is counted as `missing_metadata_rows` and skipped instead of falling back to connector-derived network fields. Networks with `public_display_enabled=false` are skipped.
+- Series whose `timeseries.metadata.openaq_averaging.observed_interval` is over one hour are left out of the published rows by both builders (`latest_averaging_policy.mjs`). Their latest-state entries are kept. An absent or unreadable period stays visible.
 
 - Runtime and deploy workflow validation reject obvious cross-version standard paths: v2 cannot use `latest_snapshots/v1` for the snapshot prefix, manifest key, or runs prefix, and v1 cannot use `latest_snapshots/v2`. Custom non-versioned prefixes are still allowed.

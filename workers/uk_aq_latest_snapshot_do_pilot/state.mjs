@@ -141,7 +141,7 @@ export async function loadMetadata(r2, config, summary) {
   if (manifest.day_utc !== null && manifest.day_utc !== newest.day) throw new PilotError("core_manifest_day_mismatch");
   const document = {
     source_core_prefix: config.core,
-    schema_version: 2,
+    schema_version: 3,
     generated_at: null,
     source_day_utc: newest.day,
     source_core_manifest_version: newest.object.version,

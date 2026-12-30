@@ -10,7 +10,7 @@ import {
 
 function fixtureMetadata() {
   return buildMetadataIndex({
-    schema_version: 2,
+    schema_version: 3,
     generated_at: "2026-06-29T00:00:00.000Z",
     source_day_utc: "2026-06-29",
     connectors: [{
@@ -172,7 +172,7 @@ Deno.test("unmatched latest rows expose null canonical fields and one scalar sit
 
 Deno.test("older core metadata without station_matches remains a valid empty canonical projection", () => {
   const fixture = {
-    schema_version: 2,
+    schema_version: 3,
     generated_at: "2026-10-03T12:00:00.000Z",
     source_day_utc: "2026-10-03",
     connectors: [],
@@ -236,7 +236,7 @@ Deno.test("removed matched stations do not contribute current canonical membersh
   aurnStation.removed_at = "2026-10-01T00:00:00.000Z";
 
   const rebuilt = buildMetadataIndex({
-    schema_version: 2,
+    schema_version: 3,
     generated_at: "2026-06-29T00:00:00.000Z",
     source_day_utc: "2026-06-29",
     connectors: [...metadata.connectorsById.values()],
@@ -259,7 +259,7 @@ Deno.test("current canonical memberships exclude only the removed source network
   regionalStation.removed_at = "2026-10-01T00:00:00.000Z";
 
   const rebuilt = buildMetadataIndex({
-    schema_version: 2,
+    schema_version: 3,
     generated_at: "2026-06-29T00:00:00.000Z",
     source_day_utc: "2026-06-29",
     connectors: [...metadata.connectorsById.values()],

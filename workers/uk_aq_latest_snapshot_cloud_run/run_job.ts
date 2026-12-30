@@ -14,6 +14,10 @@ import {
   normalizeLatestMatrixPollutant,
 } from "./latest_value_policy.mjs";
 import {
+  coversMoreThanOneHour,
+  storedObservedInterval,
+} from "./latest_averaging_policy.mjs";
+import {
   applyEligibleRowsToLatestState,
   applyIntegrityCandidatesToLatestState,
   latestStateKey,
@@ -308,6 +312,7 @@ type MetadataTimeseries = {
   phenomenon_id: number | null;
   label: string | null;
   uom: string | null;
+  observed_interval?: string;
 };
 
 type MetadataPhenomenon = {
@@ -327,7 +332,7 @@ type MetadataObservedProperty = {
 
 type CoreMetadataCacheFile = {
   source_core_prefix?: string;
-  schema_version: 2;
+  schema_version: 3;
   generated_at: string;
   source_day_utc: string | null;
   connectors: MetadataConnector[];
@@ -1278,7 +1283,7 @@ function isMetadataCacheFresh(cache: CoreMetadataCacheFile): boolean {
 function normalizeCoreMetadataCacheFile(value: unknown): CoreMetadataCacheFile | null {
   if (!value || typeof value !== "object") return null;
   const cache = value as Record<string, unknown>;
-  if (!(cache.schema_version === 2 &&
+  if (!(cache.schema_version === 3 &&
     typeof cache.generated_at === "string" &&
     (cache.source_day_utc === null || typeof cache.source_day_utc === "string") &&
     Array.isArray(cache.connectors) &&
@@ -1434,6 +1439,7 @@ function mapTimeseriesRows(rows: Array<Record<string, unknown>>): MetadataTimese
       phenomenon_id: Number.isInteger(phenomenonId) && phenomenonId > 0 ? Math.trunc(phenomenonId) : null,
       label: normalizeNonEmptyText(String(row.label ?? "")),
       uom: normalizeNonEmptyText(String(row.uom ?? "")),
+      observed_interval: storedObservedInterval(row.metadata),
     });
   }
   return output;
@@ -1536,7 +1542,7 @@ async function loadMetadataIndex(): Promise<{
 
   const cachePayload: CoreMetadataCacheFile = {
     source_core_prefix: UK_AQ_LATEST_SNAPSHOT_CORE_METADATA_PREFIX,
-    schema_version: 2,
+    schema_version: 3,
     generated_at: utcNowIso(),
     source_day_utc: manifest.day_utc || latestManifestInfo.day_utc,
     connectors: mapConnectorRows(tableRows.get("connectors") || []),
@@ -1769,6 +1775,7 @@ function buildSourceRows(
       missingMetadata += 1;
       continue;
     }
+    if (coversMoreThanOneHour(series.observed_interval)) continue;
     const station = series.station_id ? metadata.stationsById.get(series.station_id) || null : null;
     const connectorId = series.connector_id || state.connector_id;
     const connector = connectorId ? metadata.connectorsById.get(connectorId) || null : null;
