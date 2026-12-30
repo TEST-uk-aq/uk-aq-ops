@@ -31,6 +31,7 @@ import path from "node:path";
 import os from "node:os";
 import readline from "node:readline";
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleepWithSignal } from "node:timers/promises";
 import { ORIGINAL_OPERATION_ASSERTION_MAX_MS, originalOperationError, isOriginalOperationError }
   from '../../scripts/operations/lib/uk_aq_prune_original_operation.mjs';
 import { uploadPrunePendingSource, uploadPruneEvidenceBundle, resolvePruneSignerConfig,
@@ -5552,30 +5553,79 @@ async function dropboxRefreshAccessToken(dropboxConfig, { signal = undefined } =
   return token;
 }
 
-async function uploadBytesToDropbox({ accessToken, path, body, contentType = "application/octet-stream", signal = undefined }) {
+// Same schedule as DROPBOX_WRITE_RETRY in scripts/backup_r2/sync_history_to_dropbox.mjs.
+const DROPBOX_UPLOAD_MAX_ATTEMPTS = 7;
+const DROPBOX_UPLOAD_INITIAL_DELAY_MS = 5_000;
+const DROPBOX_UPLOAD_MAX_DELAY_MS = 60_000;
+
+// The longer of the two waits Dropbox may ask for, or 0 if it gives neither.
+function dropboxRetryAfterMs(response, text) {
+  let bodySeconds = 0;
+  try {
+    bodySeconds = Number(JSON.parse(text)?.error?.retry_after) || 0;
+  } catch {
+    // A non-JSON body carries no retry_after.
+  }
+  const headerSeconds = Number(response.headers.get("retry-after")) || 0;
+  return Math.max(0, bodySeconds, headerSeconds) * 1000;
+}
+
+async function uploadBytesToDropbox({
+  accessToken,
+  path,
+  body,
+  contentType = "application/octet-stream",
+  signal = undefined,
+  runtime = undefined,
+  sleep = sleepWithSignal,
+}) {
   // Dropbox /2/files/upload rejects application/json; force JSON payloads to octet-stream.
   const normalizedContentType = /^application\/json\b/i.test(String(contentType || ""))
     ? "application/octet-stream"
     : contentType;
-  const response = await fetch(DROPBOX_UPLOAD_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": normalizedContentType,
-      "Dropbox-API-Arg": JSON.stringify({
-        path,
-        mode: "overwrite",
-        autorename: false,
-        mute: true,
-      }),
-    },
-    body,
-    signal,
-  });
-  if (!response.ok) {
+  let backoffMs = DROPBOX_UPLOAD_INITIAL_DELAY_MS;
+  for (let attempt = 1; ; attempt += 1) {
+    const response = await fetch(DROPBOX_UPLOAD_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": normalizedContentType,
+        "Dropbox-API-Arg": JSON.stringify({
+          path,
+          mode: "overwrite",
+          autorename: false,
+          mute: true,
+        }),
+      },
+      body,
+      signal,
+    });
+    if (response.ok) return;
     const text = await readResponseText(response);
-    throw new Error(`Dropbox upload failed (${response.status}) path=${path}: ${text}`);
+    if (response.status !== 429 || attempt >= DROPBOX_UPLOAD_MAX_ATTEMPTS) {
+      throw new Error(`Dropbox upload failed (${response.status}) path=${path}: ${text}`);
+    }
+    // The cap limits our own backoff only: never wait less than Dropbox asks.
+    const delayMs = Math.max(backoffMs, dropboxRetryAfterMs(response, text));
+    logPhaseB(runtime, "WARNING", "phase_b_history_dropbox_upload_retry", {
+      attempt,
+      max_attempts: DROPBOX_UPLOAD_MAX_ATTEMPTS,
+      delay_ms: delayMs,
+      path,
+    });
+    try {
+      await sleep(delayMs, undefined, { signal });
+    } catch (error) {
+      // Surface the signal's own reason, as an aborted fetch does.
+      signal?.throwIfAborted();
+      throw error;
+    }
+    backoffMs = Math.min(DROPBOX_UPLOAD_MAX_DELAY_MS, backoffMs * 2);
   }
+}
+
+export async function uploadBytesToDropboxForTest(args) {
+  return await uploadBytesToDropbox(args);
 }
 
 function normalizeManifestParquetKeys(manifest) {
@@ -6196,6 +6246,7 @@ async function exportPruneComparisonToDropbox({
       const dropboxPath = `${comparisonRoot}/${fileName}`;
       await uploadBytesToDropbox({
         accessToken,
+        runtime,
         path: dropboxPath,
         body: parquetBuffer,
         signal: externalSignal,
@@ -6293,6 +6344,7 @@ async function exportPruneComparisonToDropbox({
 
   await uploadBytesToDropbox({
     accessToken,
+    runtime,
     path: `${comparisonRoot}/prune_manifest.json`,
     body: Buffer.from(JSON.stringify(pruneManifest, null, 2), "utf8"),
     contentType: "application/json",
@@ -6300,6 +6352,7 @@ async function exportPruneComparisonToDropbox({
   });
   await uploadBytesToDropbox({
     accessToken,
+    runtime,
     path: `${comparisonRoot}/adopted_r2_manifest.json`,
     body: Buffer.from(JSON.stringify(adoptedManifest, null, 2), "utf8"),
     contentType: "application/json",
@@ -6307,6 +6360,7 @@ async function exportPruneComparisonToDropbox({
   });
   await uploadBytesToDropbox({
     accessToken,
+    runtime,
     path: `${comparisonRoot}/comparison_context.json`,
     body: Buffer.from(JSON.stringify(comparisonContext, null, 2), "utf8"),
     contentType: "application/json",
