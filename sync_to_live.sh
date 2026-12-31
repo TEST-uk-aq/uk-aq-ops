@@ -297,7 +297,7 @@ COMMON_EXCLUDES=(
   --exclude='scripts/R2_v2_implementation/tmp_r2_manifest_rebuild_*/'
   --exclude='scripts/aqi_gaps/r2_aqi_gap_check_*/'
   --exclude='scripts/aqe/'
-  --exclude='scripts/uk-aq-overnight-bughunt/'
+  --exclude='scripts/uk-aq-overnight/'
 
   # Legacy documentation is retained in TEST only.
   --exclude='system_docs_legacy/'
