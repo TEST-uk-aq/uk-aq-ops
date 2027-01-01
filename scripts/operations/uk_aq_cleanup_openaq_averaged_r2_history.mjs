@@ -38,8 +38,14 @@ const CONNECTOR_ID = 6;
 const KIND = "uk_aq_openaq_averaged_r2_history_cleanup";
 const OWNER = "openaq_averaged_r2_history_cleanup";
 const SHA256 = /^[a-f0-9]{64}$/;
+// A batch keeps its kept rows in memory and in one plan file, and is short
+// enough to APPLY before the next daily Prune changes the authority it pins.
+const MAX_BATCH_DAYS = 31;
+const SCAN_CONCURRENCY = 8;
+const PLAN_SCHEMA_VERSION = 2;
 const HELP = `OpenAQ averaged observation-history cleanup
-  PLAN             --output-dir <new-directory>
+  PLAN             --from-day <YYYY-MM-DD> --to-day <YYYY-MM-DD> --output-dir <new-directory>
+                   (inclusive UTC days, at most ${MAX_BATCH_DAYS})
   APPLY            --plan <plan.json> --expected-plan-sha256 <sha256>
   FINISH-DELETIONS --plan <plan.json> --expected-plan-sha256 <sha256>
   VERIFY           --plan <plan.json> --expected-plan-sha256 <sha256>`;
@@ -50,10 +56,24 @@ function requireThat(condition, message) {
   if (!condition) throw new CleanupError(message);
 }
 
-function argumentsFor(argv) {
+function isUtcDay(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const time = Date.parse(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(time) && new Date(time).toISOString().slice(0, 10) === value;
+}
+
+export function dayRange(from, to) {
+  requireThat(isUtcDay(from) && isUtcDay(to) && from <= to &&
+    (Date.parse(to) - Date.parse(from)) / 86_400_000 < MAX_BATCH_DAYS,
+  `--from-day and --to-day must be real UTC days, in order, covering at most ${MAX_BATCH_DAYS} days.`);
+  return { from_day: from, to_day: to };
+}
+
+export function argumentsFor(argv) {
   const [mode, ...flags] = argv;
-  if (mode === "PLAN" && flags.length === 2 && flags[0] === "--output-dir" && flags[1]) {
-    return { mode, outputDir: path.resolve(flags[1]) };
+  if (mode === "PLAN" && flags.length === 6 && flags[0] === "--from-day" && flags[2] === "--to-day" &&
+      flags[4] === "--output-dir" && flags[5]) {
+    return { mode, range: dayRange(flags[1], flags[3]), outputDir: path.resolve(flags[5]) };
   }
   if (["APPLY", "FINISH-DELETIONS", "VERIFY"].includes(mode) && flags.length === 4 && flags[0] === "--plan" &&
       flags[1] && flags[2] === "--expected-plan-sha256" && SHA256.test(flags[3])) {
@@ -181,30 +201,58 @@ function scopeIdentity(scope) {
   return `${scope.day_utc}/${scope.pollutant_code}`;
 }
 
-function checkExactSelector(object, descriptor, rows) {
+function readSelector(object, descriptor, rowCount) {
   const selector = JSON.parse(object.body);
   requireThat(sha256Hex(object.body) === descriptor.sha256 && object.body.length === descriptor.byte_size &&
     selector.day_utc === descriptor.day_utc && selector.connector_id === CONNECTOR_ID &&
     selector.pollutant_code === descriptor.pollutant_code &&
-    selector.coverage?.row_count === rows.length && selector.leaves_by_timeseries_id,
+    selector.coverage?.row_count === rowCount && selector.leaves_by_timeseries_id,
   `Exact selector disagrees with canonical R2 history: ${descriptor.key}`);
-  const ids = [...new Set(rows.map(row => row.timeseries_id))].sort((a, b) => a - b);
-  requireThat(isDeepStrictEqual(Object.keys(selector.leaves_by_timeseries_id).map(Number).sort((a, b) => a - b), ids),
+  const ids = Object.keys(selector.leaves_by_timeseries_id).map(Number).sort((a, b) => a - b);
+  requireThat(ids.every(id => Number.isSafeInteger(id) && id > 0) && (ids.length > 0 || rowCount === 0),
+    `Exact selector series are invalid: ${descriptor.key}`);
+  return { selector, ids };
+}
+
+function checkExactSelector(object, descriptor, rows) {
+  const { selector, ids } = readSelector(object, descriptor, rows.length);
+  const rowIds = [...new Set(rows.map(row => row.timeseries_id))].sort((a, b) => a - b);
+  requireThat(isDeepStrictEqual(ids, rowIds),
     `Exact selector series disagree with canonical Parquet: ${descriptor.key}`);
   return selector;
 }
 
-async function scan(context, snapshot, catalogue, latest) {
+// Results keep input order. The first failure stops new items starting, and
+// nothing is still running when it is thrown, so no read outlives the lock.
+export async function mapLimit(items, limit, work) {
+  const results = new Array(items.length);
+  let next = 0;
+  let failure = null;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (!failure && next < items.length) {
+      const index = next++;
+      try {
+        results[index] = await work(items[index], index);
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  }));
+  if (failure) throw failure.error;
+  return results;
+}
+
+async function scan(context, snapshot, catalogue, latest, range) {
   const { generation } = context;
   const selected = new Set(catalogue.selected.map(row => row.timeseries_id));
   const rootsByDay = new Map();
   for (const root of latest.roots) {
-    if (root.connector_id !== CONNECTOR_ID) continue;
+    if (root.connector_id !== CONNECTOR_ID || root.day_utc < range.from_day || root.day_utc > range.to_day) continue;
     if (!rootsByDay.has(root.day_utc)) rootsByDay.set(root.day_utc, new Map());
     rootsByDay.get(root.day_utc).set(root.pollutant_code, root);
   }
-  const changes = [];
-  for (const [day, roots] of rootsByDay) {
+  const progress = { days: 0, scopesRead: 0, scopesSkipped: 0 };
+  const perDay = await mapLimit([...rootsByDay], SCAN_CONCURRENCY, async ([day, roots]) => {
     const connector = await currentConnectorManifest({
       r2: snapshot.r2, generation, scope: { day_utc: day, connector_id: CONNECTOR_ID },
       cache: snapshot.connectorCache, dayCache: snapshot.dayCache,
@@ -212,21 +260,34 @@ async function scan(context, snapshot, catalogue, latest) {
     requireThat(connector?.pollutant_manifests.length === roots.size &&
       connector.pollutant_manifests.every(child => roots.has(child.pollutant_code)),
     `Canonical connector and exact latest list different OpenAQ scopes on ${day}.`);
+    const changes = [];
     for (const [pollutant, descriptor] of roots) {
       const scope = { day_utc: day, connector_id: CONNECTOR_ID, pollutant_code: pollutant };
+      // The exact index lists the series in a scope and is what the history API
+      // reads, so a scope listing no selected series needs no Parquet read.
+      const { ids } = readSelector(await snapshot.get(descriptor.key), descriptor, descriptor.row_count);
+      if (!ids.some(id => selected.has(id))) {
+        progress.scopesSkipped++;
+        continue;
+      }
       const current = await readCurrentPollutantState({
         r2: snapshot.r2, generation, scope, dayCache: snapshot.dayCache, connectorCache: snapshot.connectorCache,
       });
       requireThat(current.manifest && current.rows.length === descriptor.row_count,
         `Exact latest row count differs from canonical Parquet for ${scopeIdentity(scope)}.`);
+      progress.scopesRead++;
       const removed = current.rows.filter(row => selected.has(row.timeseries_id));
       if (!removed.length) continue;
       const kept = current.rows.filter(row => !selected.has(row.timeseries_id));
       changes.push({ scope, kept, descriptor, removed,
         removedIds: [...new Set(removed.map(row => row.timeseries_id))].sort((a, b) => a - b) });
     }
-  }
-  return changes;
+    progress.days++;
+    process.stderr.write(`Scanned ${progress.days}/${rootsByDay.size} days (${day}); ` +
+      `scopes read ${progress.scopesRead}, skipped by index ${progress.scopesSkipped}.\n`);
+    return changes;
+  });
+  return { changes: perDay.flat(), daysScanned: rootsByDay.size };
 }
 
 async function assertCanonicalParents(context, snapshot, day) {
@@ -294,13 +355,13 @@ function totals(scopes) {
     readings_kept: 0, replace: 0, remove_scope: 0, stale_index_keys: 0 });
 }
 
-async function inspect(context, snapshot, client) {
+async function inspect(context, snapshot, client, range) {
   const { generation } = context;
   const latest = parseV3Latest(await snapshot.get(generation.observations_timeseries_latest_key));
   await snapshot.get(generation.observations_root_key);
   const control = await snapshot.get(generation.observations_publication_state_key, { optional: true });
   const catalogue = await averagedSeries(client);
-  return { latest, control, catalogue, changes: await scan(context, snapshot, catalogue, latest) };
+  return { latest, control, catalogue, ...await scan(context, snapshot, catalogue, latest, range) };
 }
 
 function publicationBlocker(tracking, control, hasChanges) {
@@ -312,9 +373,9 @@ function publicationBlocker(tracking, control, hasChanges) {
   return "";
 }
 
-async function buildPlan(context, snapshot, client, writerSha, backup) {
+async function buildPlan(context, snapshot, client, writerSha, range, backup) {
   const { environment, generation, tracking, target } = context;
-  const { latest, control, catalogue, changes } = await inspect(context, snapshot, client);
+  const { latest, control, catalogue, changes, daysScanned } = await inspect(context, snapshot, client, range);
   const partitions = [];
   const removedScopes = [];
   const reports = [];
@@ -384,7 +445,8 @@ async function buildPlan(context, snapshot, client, writerSha, backup) {
   }
   const readSet = [...snapshot.pins].sort(([left], [right]) => left.localeCompare(right));
   return {
-    kind: KIND, schema_version: 1, environment, generation: generation.version, target,
+    kind: KIND, schema_version: PLAN_SCHEMA_VERSION, environment, generation: generation.version, target,
+    day_range: range, days_scanned: daysScanned,
     writer_git_sha: writerSha, publication_tracking: tracking, catalogue,
     authority_sha256: sha256Hex(JSON.stringify(readSet)), scopes: reports, totals: totals(reports),
     partitions, removed_scopes: removedScopes, stale_index_keys: [...deleteKeys].sort(),
@@ -418,12 +480,13 @@ async function loadApprovedPlan(args, context) {
   const body = await fs.readFile(args.planPath).catch(() => null);
   requireThat(body && sha256Hex(body) === args.expectedSha256, "The plan file is missing or its SHA-256 differs.");
   const plan = JSON.parse(body);
-  requireThat(plan?.kind === KIND && plan.schema_version === 1 &&
+  requireThat(plan?.kind === KIND && plan.schema_version === PLAN_SCHEMA_VERSION &&
     plan.environment === context.environment && plan.generation === context.generation.version &&
     isDeepStrictEqual(plan.target, context.target) &&
     ["objects", "scopes", "partitions", "removed_scopes", "stale_index_keys", "preservation", "apply_blockers"]
       .every(field => Array.isArray(plan[field])),
   "The plan is not for this environment, IngestDB and v3 R2 target.");
+  dayRange(plan.day_range?.from_day, plan.day_range?.to_day);
   return plan;
 }
 
@@ -594,8 +657,9 @@ export async function publishStaleIndexDeletions({
 
 async function verifyPlan(context, snapshot, client, plan) {
   const { generation } = context;
-  const { latest, catalogue, changes } = await inspect(context, snapshot, client);
-  requireThat(changes.length === 0, "A fresh scan still finds averaged OpenAQ readings in exact latest.");
+  const { latest, catalogue, changes } = await inspect(context, snapshot, client, plan.day_range);
+  requireThat(changes.length === 0,
+    "A fresh scan of the plan's days still finds averaged OpenAQ readings in exact latest.");
   const latestByScope = new Map(latest.roots.filter(root => root.connector_id === CONNECTOR_ID)
     .map(root => [scopeIdentity(root), root]));
   const partitions = new Map(plan.partitions.map(entry => [scopeIdentity(entry.scope), entry.rows]));
@@ -655,7 +719,8 @@ async function verifyPlan(context, snapshot, client, plan) {
     `Unselected scope or parent authority differs from the reviewed plan on ${item.day}.`);
   }
   await assertCurrentAuthority(context, snapshot, client, catalogue);
-  return { mode: "VERIFY", ok: true, remaining_readings_to_remove: 0, verified_scopes: verified,
+  return { mode: "VERIFY", ok: true, day_range: plan.day_range, remaining_readings_to_remove: 0,
+    verified_scopes: verified,
     stale_index_keys_absent: plan.stale_index_keys.length };
 }
 
@@ -693,27 +758,31 @@ async function main() {
         const writerSha = writerRevision();
         if (args.mode === "PLAN") {
           await fs.mkdir(args.outputDir, { mode: 0o700 });
-          const plan = await buildPlan(context, snapshot, client, writerSha,
+          const plan = await buildPlan(context, snapshot, client, writerSha, args.range,
             (key, body) => saveBackup(args.outputDir, key, body));
           await assertCurrentAuthority(context, snapshot, client, plan.catalogue);
-          const bytes = Buffer.from(`${JSON.stringify(plan, null, 2)}\n`);
+          const bytes = Buffer.from(`${JSON.stringify(plan)}\n`);
           const planPath = path.join(args.outputDir, "plan.json");
           const temporary = path.join(args.outputDir, "plan.json.tmp");
           await fs.writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
           await fs.rename(temporary, planPath);
           return { mode: "PLAN", plan: planPath, plan_sha256: sha256Hex(bytes),
+            day_range: plan.day_range, days_scanned: plan.days_scanned,
             selected_series: plan.catalogue.selected.length, unreadable_intervals: plan.catalogue.unreadable,
-            scopes: plan.scopes, totals: plan.totals, apply_blockers: plan.apply_blockers };
+            scopes: plan.scopes.map(scope => `${scopeIdentity(scope)} ${scope.action} ` +
+              `removed=${scope.readings_removed} kept=${scope.readings_kept}`),
+            totals: plan.totals, apply_blockers: plan.apply_blockers };
         }
 
-        const current = await buildPlan(context, snapshot, client, writerSha);
+        const current = await buildPlan(context, snapshot, client, writerSha, approved.day_range);
         requireThat(current.apply_blockers.length === 0, current.apply_blockers.join(" "));
         requireThat(isDeepStrictEqual(current, approved),
           "Current R2 authority, averaging eligibility or writer revision differs from the reviewed plan.");
         await assertCurrentAuthority(context, snapshot, client, current.catalogue);
         if (current.scopes.length) await writeApprovedChanges(context, current, lock, identity, operation);
         if (current.stale_index_keys.length) await finishDeletions(context, current, lock, operation);
-        return { mode: "APPLY", ok: true, plan_sha256: args.expectedSha256, totals: current.totals };
+        return { mode: "APPLY", ok: true, plan_sha256: args.expectedSha256, day_range: current.day_range,
+          totals: current.totals };
       }), { applicationName: OWNER });
   console.log(JSON.stringify(result, null, 2));
 }
