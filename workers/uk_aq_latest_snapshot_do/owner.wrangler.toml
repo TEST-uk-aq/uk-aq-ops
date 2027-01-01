@@ -40,5 +40,5 @@ binding = "CORE_METADATA"
 bucket_name = "__CFLARE_R2_BUCKET__"
 
 [[r2_buckets]]
-binding = "PILOT_OUTPUT"
+binding = "SNAPSHOT_OUTPUT"
 bucket_name = "__CFLARE_R2_BUCKET__"

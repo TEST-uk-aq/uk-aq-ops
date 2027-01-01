@@ -2,6 +2,11 @@
 
 Builds latest map snapshots from a dedicated Pub/Sub observation subscription and publishes deterministic JSON to Cloudflare R2.
 
+TEST retains this implementation and its manual deployment workflow for recovery
+on demand. Use the [owner handover runbook](../uk_aq_latest_snapshot_do/OWNER_MIGRATION.md)
+before deploying this service as the sole writer. The Durable Object also imports
+the shared state, value and averaging policies from this directory.
+
 ## Purpose
 
 - Pull latest observation messages every 60 seconds (via Cloud Scheduler + dedicated Pub/Sub subscription).

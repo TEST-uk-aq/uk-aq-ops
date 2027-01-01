@@ -28,6 +28,7 @@ Cloudflare edge workers in this repo:
 - `workers/uk_aq_observs_history_r2_api_worker/worker.mjs`
 - `workers/uk_aq_postcode_lookup_r2_api_worker/worker.mjs`
 - `workers/uk_aq_cache_proxy/src/index.ts`
+- [Latest Snapshot Durable Object owner](workers/uk_aq_latest_snapshot_do/README.md)
 
 Cloudflare deploy model (Option A):
 

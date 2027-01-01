@@ -1,0 +1,86 @@
+name: Deploy Latest Snapshot Durable Object
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "workers/uk_aq_latest_snapshot_do/**"
+      - "workers/uk_aq_latest_snapshot_cloud_run/latest_averaging_policy.mjs"
+      - "workers/uk_aq_latest_snapshot_cloud_run/latest_state_core.mjs"
+      - "workers/uk_aq_latest_snapshot_cloud_run/latest_value_policy.mjs"
+      - "workers/shared/uk_aq_observation_history_generation.mjs"
+      - "workers/shared/uk_aq_r2_history_version.mjs"
+      - ".github/workflows/uk_aq_latest_snapshot_do_deploy.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: uk-aq-latest-snapshot-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-owner:
+    runs-on: ubuntu-latest
+    env:
+      CFLARE_R2_BUCKET: ${{ vars.CFLARE_R2_BUCKET }}
+      GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID: ${{ vars.UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID }}
+      UK_AQ_R2_HISTORY_VERSION: ${{ vars.UK_AQ_R2_HISTORY_VERSION }}
+      UK_AQ_LATEST_SNAPSHOT_DO_WORKER_NAME: ${{ vars.UK_AQ_LATEST_SNAPSHOT_DO_WORKER_NAME }}
+      UK_AQ_LATEST_SNAPSHOT_OWNER: ${{ vars.UK_AQ_LATEST_SNAPSHOT_OWNER }}
+      UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION: ${{ vars.UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION }}
+      UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS: ${{ vars.UK_AQ_LATEST_SNAPSHOT_METADATA_REFRESH_SECONDS }}
+      UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_MODE: ${{ vars.UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_MODE }}
+      UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_ENABLED: ${{ vars.UK_AQ_LATEST_SNAPSHOT_RUN_REPORTS_ENABLED }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup patched Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Render owner config
+        working-directory: workers/uk_aq_latest_snapshot_do
+        env:
+          UK_AQ_R2_CLOUDFLARE_API_TOKEN: ${{ secrets.UK_AQ_R2_CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in CFLARE_R2_BUCKET GCP_PROJECT_ID UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID \
+            UK_AQ_R2_CLOUDFLARE_API_TOKEN UK_AQ_R2_HISTORY_VERSION UK_AQ_LATEST_SNAPSHOT_DO_WORKER_NAME \
+            UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION; do
+            if [[ -z "${!name}" ]]; then
+              echo "Missing $name."
+              exit 1
+            fi
+          done
+          if [[ ! "$UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID" =~ ^[a-f0-9]{32}$ ||
+                ! "$GCP_PROJECT_ID" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+            echo 'Invalid Cloudflare account ID or GCP project ID.'
+            exit 1
+          fi
+          flags=()
+          case "$UK_AQ_LATEST_SNAPSHOT_OWNER" in
+            cloudflare) flags+=(--enable-cron) ;;
+            off|cloud-run) ;;
+            *) echo 'UK_AQ_LATEST_SNAPSHOT_OWNER must be cloudflare, off or cloud-run.'; exit 1 ;;
+          esac
+
+          source ./owner-settings.sh
+          resolve_owner_settings "$UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION" "$UK_AQ_R2_HISTORY_VERSION"
+          export UK_AQ_LATEST_SNAPSHOT_PUBSUB_SUBSCRIPTION="$subscription"
+          export UK_AQ_LATEST_SNAPSHOT_CORE_METADATA_PREFIX="$core_prefix"
+          node render-owner-config.mjs "${flags[@]}" > "$RUNNER_TEMP/latest-snapshot-owner.toml"
+
+      - name: Deploy Worker
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0
+        with:
+          apiToken: ${{ secrets.UK_AQ_R2_CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ env.UK_AQ_R2_CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: workers/uk_aq_latest_snapshot_do
+          command: deploy --config ${{ runner.temp }}/latest-snapshot-owner.toml

@@ -267,6 +267,21 @@ def gcp_secret_value(project, alias, version):
     return value.decode().rstrip("\r\n")
 
 
+def gcp_service_exists(project, region, service):
+    rows = jrun(["gcloud", "run", "services", "list", "--project", project,
+                 "--region", region, "--format=json(metadata.name)"],
+                "Cloud Run service inventory")
+    require(isinstance(rows, list), "Invalid Cloud Run service inventory")
+    names = set()
+    for row in rows:
+        metadata = row.get("metadata") if isinstance(row, dict) else None
+        name = metadata.get("name") if isinstance(metadata, dict) else None
+        require(isinstance(name, str) and SAFE_ID.fullmatch(name),
+                "Invalid Cloud Run service inventory name")
+        names.add(name)
+    return service in names
+
+
 def gcp_service(project, region, service, aliases):
     obj = jrun(["gcloud", "run", "services", "describe", service] +
                gcp_flags(project, region) + ["--format=json"],
@@ -527,6 +542,7 @@ def main():
     require(cache["TEST"][:2] != cache["LIVE"][:2], "Cache Worker targets overlap")
     metrics = None
     project = region = service = None
+    latest_snapshot_service_present = False
     aliases = {}
     ingest = sibling(ops[scope], "uk-aq-ingest")
     ingest_slug = slug(ingest)
@@ -574,7 +590,9 @@ def main():
     cache_version = cf_preflight(cache[scope], (EDGE,))
     metric_version = cf_preflight(metrics, PAIR) if metrics else None
     if scope == "TEST":
-        gcp_service(project, region, service, aliases)
+        latest_snapshot_service_present = gcp_service_exists(project, region, service)
+        if latest_snapshot_service_present:
+            gcp_service(project, region, service, aliases)
         backup_idle()
     targets = {"repos": [list(x[:2]) for x in gh],
                "files": [str(x[1]) for x in files],
@@ -652,7 +670,10 @@ def main():
     print("Cache Worker:", cache[scope][1])
     if metrics:
         print("Metrics Worker:", metrics[1])
-        print("Cloud Run:", project, region, service)
+        if latest_snapshot_service_present:
+            print("Cloud Run:", project, region, service)
+        else:
+            print("Latest Snapshot Cloud Run skipped: service absent in the regional inventory.")
         print("Local TEST backup JSON and rclone configuration")
     for _, path, file_keys in files:
         print("Local:", path.parent.name, path.name, ", ".join(file_keys))
@@ -669,8 +690,9 @@ def main():
     if scope == "TEST":
         step(state, state_path, "R2 Metrics Worker " + metrics[1],
              lambda: cf_rotate(metrics, {k: state["new"][k] for k in PAIR}, metric_version))
-        step(state, state_path, "Latest Snapshot Cloud Run",
-             lambda: gcp_rotate(project, region, service, aliases, state, state_path))
+        if latest_snapshot_service_present:
+            step(state, state_path, "Latest Snapshot Cloud Run",
+                 lambda: gcp_rotate(project, region, service, aliases, state, state_path))
         step(state, state_path, "Local history backup configuration",
              lambda: backup_files(state))
     for repo, path, file_keys in files:

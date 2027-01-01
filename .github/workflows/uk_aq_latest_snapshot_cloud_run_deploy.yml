@@ -453,10 +453,21 @@ jobs:
         run: |
           set -euo pipefail
 
+          if ! job_names="$(gcloud scheduler jobs list --project "${PROJECT_ID}" --location "${REGION}" \
+              --format='value(name)' 2>/dev/null)"; then
+            echo 'Cloud Scheduler job inventory failed.'
+            exit 1
+          fi
+          job_present=false
+          if grep -Fxq -e "${SCHEDULER_JOB_NAME}" \
+              -e "projects/${PROJECT_ID}/locations/${REGION}/jobs/${SCHEDULER_JOB_NAME}" <<< "$job_names"; then
+            job_present=true
+          fi
+
           enabled="$(printf '%s' "${SCHEDULER_ENABLED}" | tr '[:upper:]' '[:lower:]')"
           if [ "${enabled}" != "true" ] && [ "${enabled}" != "1" ] && [ "${enabled}" != "yes" ]; then
-            if gcloud scheduler jobs describe "${SCHEDULER_JOB_NAME}" --location "${REGION}" >/dev/null 2>&1; then
-              gcloud scheduler jobs pause "${SCHEDULER_JOB_NAME}" --location "${REGION}" || true
+            if [[ "$job_present" == true ]]; then
+              gcloud scheduler jobs pause "${SCHEDULER_JOB_NAME}" --location "${REGION}"
               echo "Paused existing scheduler job ${SCHEDULER_JOB_NAME} (SCHEDULER_ENABLED=${SCHEDULER_ENABLED})."
             else
               echo "Scheduler job ${SCHEDULER_JOB_NAME} not found; nothing to pause."
@@ -473,7 +484,7 @@ jobs:
             --member "serviceAccount:${scheduler_sa}" \
             --role "roles/run.invoker" >/dev/null
 
-          if gcloud scheduler jobs describe "${SCHEDULER_JOB_NAME}" --location "${REGION}" >/dev/null 2>&1; then
+          if [[ "$job_present" == true ]]; then
             gcloud scheduler jobs update http "${SCHEDULER_JOB_NAME}" \
               --location "${REGION}" \
               --schedule "${SCHEDULER_CRON}" \
@@ -485,6 +496,13 @@ jobs:
               --oidc-service-account-email "${scheduler_sa}" \
               --oidc-token-audience "${service_uri}" \
               --max-retry-attempts "${SCHEDULER_MAX_RETRY_ATTEMPTS}"
+            scheduler_state="$(gcloud scheduler jobs describe "${SCHEDULER_JOB_NAME}" \
+              --location "${REGION}" --format='value(state)' 2>/dev/null)"
+            case "$scheduler_state" in
+              PAUSED) gcloud scheduler jobs resume "${SCHEDULER_JOB_NAME}" --location "${REGION}" ;;
+              ENABLED) ;;
+              *) echo 'Updated Cloud Scheduler job is neither ENABLED nor PAUSED.'; exit 1 ;;
+            esac
             echo "Updated Cloud Scheduler job: ${SCHEDULER_JOB_NAME}"
           else
             gcloud scheduler jobs create http "${SCHEDULER_JOB_NAME}" \
