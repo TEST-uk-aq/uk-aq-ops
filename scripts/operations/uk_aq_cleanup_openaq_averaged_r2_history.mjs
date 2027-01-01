@@ -41,7 +41,7 @@ const SHA256 = /^[a-f0-9]{64}$/;
 // A batch keeps its kept rows in memory and in one plan file, and is short
 // enough to APPLY before the next daily Prune changes the authority it pins.
 const MAX_BATCH_DAYS = 31;
-const SCAN_CONCURRENCY = 8;
+const READ_CONCURRENCY = 8;
 const PLAN_SCHEMA_VERSION = 2;
 const HELP = `OpenAQ averaged observation-history cleanup
   PLAN             --from-day <YYYY-MM-DD> --to-day <YYYY-MM-DD> --output-dir <new-directory>
@@ -252,7 +252,7 @@ async function scan(context, snapshot, catalogue, latest, range) {
     rootsByDay.get(root.day_utc).set(root.pollutant_code, root);
   }
   const progress = { days: 0, scopesRead: 0, scopesSkipped: 0 };
-  const perDay = await mapLimit([...rootsByDay], SCAN_CONCURRENCY, async ([day, roots]) => {
+  const perDay = await mapLimit([...rootsByDay], READ_CONCURRENCY, async ([day, roots]) => {
     const connector = await currentConnectorManifest({
       r2: snapshot.r2, generation, scope: { day_utc: day, connector_id: CONNECTOR_ID },
       cache: snapshot.connectorCache, dayCache: snapshot.dayCache,
@@ -434,15 +434,21 @@ async function buildPlan(context, snapshot, client, writerSha, range, backup) {
   const publicationError = publicationBlocker(tracking, control, changes.length > 0);
   if (publicationError) blockers.add(publicationError);
 
-  const objects = [];
-  for (const key of [...new Set([...writerKeys, ...deleteKeys])].sort()) {
+  // Every destination the writer may replace: thousands of small index objects
+  // in a month, so they are read several at a time.
+  const keys = [...new Set([...writerKeys, ...deleteKeys])].sort();
+  let keysRead = 0;
+  const objects = await mapLimit(keys, READ_CONCURRENCY, async key => {
     const object = await snapshot.get(key, { optional: !deleteKeys.has(key) });
     if (object && backup) await backup(key, object.body);
-    objects.push({ key, ...snapshot.pins.get(key), present: object !== null });
     if (object && writerKeys.has(key) && !isStrongR2Etag(object.etag)) {
       blockers.add("One or more existing writer destinations lack a strong R2 ETag.");
     }
-  }
+    if (++keysRead % 500 === 0 || keysRead === keys.length) {
+      process.stderr.write(`Read ${keysRead}/${keys.length} objects the plan may change.\n`);
+    }
+    return { key, ...snapshot.pins.get(key), present: object !== null };
+  });
   const readSet = [...snapshot.pins].sort(([left], [right]) => left.localeCompare(right));
   return {
     kind: KIND, schema_version: PLAN_SCHEMA_VERSION, environment, generation: generation.version, target,
@@ -663,8 +669,8 @@ async function verifyPlan(context, snapshot, client, plan) {
   const latestByScope = new Map(latest.roots.filter(root => root.connector_id === CONNECTOR_ID)
     .map(root => [scopeIdentity(root), root]));
   const partitions = new Map(plan.partitions.map(entry => [scopeIdentity(entry.scope), entry.rows]));
-  const verified = [];
-  for (const report of plan.scopes) {
+  let checked = 0;
+  const verified = await mapLimit(plan.scopes, READ_CONCURRENCY, async report => {
     const id = scopeIdentity(report);
     const current = await readCurrentPollutantState({
       r2: snapshot.r2, generation, scope: report, dayCache: snapshot.dayCache, connectorCache: snapshot.connectorCache,
@@ -701,8 +707,9 @@ async function verifyPlan(context, snapshot, client, plan) {
         plannedRows.filter(row => row.timeseries_id === sampleId).length,
       `The exact reader leaf for a kept series differs from canonical Parquet: ${id}`);
     }
-    verified.push({ day_utc: report.day_utc, pollutant_code: report.pollutant_code, readings_kept: report.readings_kept });
-  }
+    process.stderr.write(`Checked ${++checked}/${plan.scopes.length} changed scopes (${id}).\n`);
+    return { day_utc: report.day_utc, pollutant_code: report.pollutant_code, readings_kept: report.readings_kept };
+  });
   for (const key of plan.stale_index_keys) {
     requireThat(!await snapshot.get(key, { optional: true }), `Planned stale index key still exists: ${key}`);
   }
